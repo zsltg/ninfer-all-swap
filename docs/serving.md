@@ -334,7 +334,8 @@ starts one server process per model, every model here is an Engine in the one pr
   host, port and API key are the router's.
 
 All models marked `load-on-startup` must fit together. If their count exceeds a positive
-`--models-max`, the router fails before it loads the first model. Idle timers apply after
+`--models-max`, the router fails before it loads the first model. If a startup load fails, the
+router unloads the models that already loaded. Idle timers apply after
 the group finishes loading. Disabling autoload still permits explicit startup loads.
 
 A request names its model in the body's `model` field (POST) or in the `model` query parameter
@@ -343,12 +344,16 @@ loaded is loaded first, or woken when it sleeps, unless `--no-models-autoload` i
 `?autoload=0|1` overrides it; `--models-autoload` names the default); the request then fails with
 503 `model_not_loaded`. An unknown name
 is a 404 `model_not_found`, and a failed load a 503 `model_load_failed`.
-If several requests wait for the same load or wake and it fails, they receive
-the same failure. A later request can retry. The ten-minute wait for room
-does not limit how long callers wait for a load or wake already in progress.
+The router queues one load or wake per model. It processes the queue in arrival
+order, even when `--models-max` allows several resident models. A wake can wait
+behind a cold load. Requests for other resident models can continue during
+the load. If several callers join one attempt and it fails, they receive the
+same failure. A later request can retry. The ten-minute wait for room includes
+queue time. It excludes the eviction and load or wake that serve that attempt.
 
 To make room, the least recently used model without requests in flight goes to sleep when it was
-started with [`--model-suspend`](#model-suspend), and is unloaded otherwise. A sleeping model keeps
+started with [`--model-suspend`](#model-suspend), and is unloaded otherwise. If suspension fails
+for a reason other than a settling request, the router unloads the idle model instead. A sleeping model keeps
 its Engine, host caches and retained conversations and gives back its device memory; it wakes in
 about two seconds where a cold load takes over ten (27B, RTX 3090: 1.8 s against 11.6 s), and its
 retained conversations reuse their prefixes as before. A model with requests in flight is never put
@@ -364,7 +369,10 @@ model. `--sleep-idle-seconds N` puts a model idle for N seconds to sleep (it nee
 `--model-suspend`) and `--unload-idle-seconds N` unloads one; both apply to a single-model server
 too. If you suspend a model with `auto_resume: false`, the idle timer keeps it asleep
 until you explicitly resume or unload it. Polling a model's state (`/props`, `/metrics`, `/slots`) does not
-keep it awake. A model whose Engine fails Engine-wide is unloaded and loads again on its next request
+keep it awake. Once the router selects an idle model for eviction, it stops
+accepting new observations and waits for existing readers before releasing
+the service.
+A model whose Engine fails Engine-wide is unloaded and loads again on its next request
 (see [Stop the server](#stop-the-server)).
 
 On an RTX 3090 with Ternary Bonsai 2 27B and Qwen3.8-27B in the catalog (`--models-max 1

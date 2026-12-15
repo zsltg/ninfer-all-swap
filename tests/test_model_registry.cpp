@@ -20,6 +20,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -38,10 +39,44 @@ void expect(bool condition, const std::string& label) {
 }
 
 struct Journal {
+    mutable std::mutex mutex;
     std::vector<std::string> calls;
     std::map<std::string, int> alive;
     // Read by the registry's idle thread: entries exist before a service is loaded.
     std::map<std::string, std::atomic<bool>> failing;
+
+    void record(std::string call) {
+        std::lock_guard lock(mutex);
+        calls.push_back(std::move(call));
+    }
+
+    void adjust_alive(const std::string& id, int delta) {
+        std::lock_guard lock(mutex);
+        alive[id] += delta;
+    }
+
+    int alive_count(const std::string& id) const {
+        std::lock_guard lock(mutex);
+        const auto found = alive.find(id);
+        return found == alive.end() ? 0 : found->second;
+    }
+
+    std::vector<std::string> snapshot_calls() const {
+        std::lock_guard lock(mutex);
+        return calls;
+    }
+};
+
+struct Gate {
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::atomic<int> calls{0};
+
+    void wait_once() {
+        if (++calls != 1) { return; }
+        entered.set_value();
+        release.get_future().wait();
+    }
 };
 
 struct FirstAttemptGate {
@@ -57,30 +92,43 @@ struct FirstAttemptGate {
     }
 };
 
+struct FakeHooks {
+    FirstAttemptGate* resume_gate = nullptr;
+    Gate* suspend_gate            = nullptr;
+    Gate* resume_block            = nullptr;
+    std::function<void()> on_suspend;
+};
+
 class FakeService final : public ModelService {
 public:
     FakeService(std::string id, bool suspendable, Journal& journal,
-                FirstAttemptGate* resume_gate = nullptr)
+                FirstAttemptGate* resume_gate = nullptr, FakeHooks hooks = {})
         : id_(std::move(id)), suspendable_(suspendable), journal_(journal),
-          resume_gate_(resume_gate) {
-        journal_.calls.push_back("load " + id_);
-        ++journal_.alive[id_];
+          hooks_(std::move(hooks)) {
+        if (resume_gate != nullptr) { hooks_.resume_gate = resume_gate; }
+        journal_.record("load " + id_);
+        journal_.adjust_alive(id_, 1);
     }
 
     ~FakeService() override {
-        journal_.calls.push_back("unload " + id_);
-        --journal_.alive[id_];
+        journal_.record("unload " + id_);
+        journal_.adjust_alive(id_, -1);
     }
 
     GenerationService& service() override { throw std::logic_error("fake service"); }
 
     bool suspendable() const override { return suspendable_; }
 
-    void suspend() override { journal_.calls.push_back("sleep " + id_); }
+    void suspend() override {
+        journal_.record("sleep " + id_);
+        if (hooks_.suspend_gate != nullptr) { hooks_.suspend_gate->wait_once(); }
+        if (hooks_.on_suspend) { hooks_.on_suspend(); }
+    }
 
     void resume() override {
-        journal_.calls.push_back("wake " + id_);
-        if (resume_gate_ != nullptr) { resume_gate_->fail_first(); }
+        journal_.record("wake " + id_);
+        if (hooks_.resume_block != nullptr) { hooks_.resume_block->wait_once(); }
+        if (hooks_.resume_gate != nullptr) { hooks_.resume_gate->fail_first(); }
     }
 
     bool failed() const override {
@@ -92,7 +140,7 @@ private:
     std::string id_;
     bool suspendable_;
     Journal& journal_;
-    FirstAttemptGate* resume_gate_;
+    FakeHooks hooks_;
 };
 
 ModelDefinition model(std::string id, std::vector<std::string> aliases = {}) {
@@ -127,8 +175,29 @@ void startup_group() {
         try {
             registry.load_startup_models();
         } catch (const ModelLoadFailed&) { refused = true; }
-        expect(refused && journal.calls.empty(),
+        expect(refused && journal.snapshot_calls().empty(),
                "an impossible startup group fails before loading any model");
+    }
+    {
+        Journal partial_journal;
+        RegistryPolicy partial_policy;
+        partial_policy.models_max = 2;
+        ModelRegistry registry(
+            {a, b}, partial_policy,
+            [&](const ModelDefinition& definition) {
+                if (definition.id == "b") {
+                    throw std::runtime_error("second startup model failed");
+                }
+                return std::make_unique<FakeService>(definition.id, true, partial_journal);
+            },
+            true);
+        bool failed = false;
+        try {
+            registry.load_startup_models();
+        } catch (const ModelLoadFailed&) { failed = true; }
+        expect(failed && state_of(registry, "a") == ModelState::Unloaded &&
+                   partial_journal.alive_count("a") == 0,
+               "a startup failure unloads models that already loaded");
     }
     policy.models_max = 2;
     policy.autoload  = false;
@@ -170,11 +239,12 @@ void lifecycle_under_one_slot() {
         auto lease = registry.acquire("b");
         expect(state_of(registry, "c") == ModelState::Unloaded,
                "a model that cannot sleep is unloaded for room");
-        expect(journal.alive["c"] == 0, "its service is gone");
+        expect(journal.alive_count("c") == 0, "its service is gone");
     }
     const std::vector<std::string> expected{"load a",  "sleep a", "load b",   "sleep b", "wake a",
                                             "sleep a", "load c",  "unload c", "wake b"};
-    expect(journal.calls == expected, "the registry asked for exactly these transitions");
+    expect(journal.snapshot_calls() == expected,
+           "the registry asked for exactly these transitions");
     bool unknown = false;
     try {
         (void)registry.acquire("nope");
@@ -246,8 +316,58 @@ void busy_model_makes_way() {
     late.join();
     expect(served_b && served_a, "the waiting model is served, then the drained one again");
     const std::vector<std::string> expected{"load a", "sleep a", "load b", "sleep b", "wake a"};
-    expect(journal.calls == expected, "the room a drained model leaves goes to the waiting model");
+    expect(journal.snapshot_calls() == expected,
+           "the room a drained model leaves goes to the waiting model");
     expect(!registry.status("a")->draining, "a woken model takes requests again");
+}
+
+void queued_callers_share_timeout() {
+    Journal journal;
+    RegistryPolicy policy;
+    policy.models_max = 1;
+    policy.switch_after = std::chrono::seconds(0);
+    policy.room_timeout = std::chrono::seconds(2);
+    ModelRegistry registry({model("a"), model("b", {"alias"})}, policy, factory(journal), true);
+    auto active = registry.acquire("a");
+    const auto request = [&](const char* id) {
+        try {
+            (void)registry.acquire(id);
+        } catch (const ModelLoadFailed& error) { return std::string(error.what()); }
+        return std::string{};
+    };
+    auto leader = std::async(std::launch::async, request, "b");
+    expect(wait_for([&] { return registry.status("b")->waiting_for_room; },
+                    std::chrono::seconds(1)), "the first request waits for room");
+    auto follower = std::async(std::launch::async, request, "alias");
+    expect(wait_for([&] { return registry.status("b")->load_waiters == 1; },
+                    std::chrono::seconds(1)), "an alias joins the queued attempt");
+    const auto error = leader.get();
+    expect(!error.empty() && follower.get() == error, "both callers see the same room timeout");
+    const auto status = registry.status("b");
+    expect(!status->waiting_for_room && !status->failed && status->load_waiters == 0,
+           "a room timeout clears the queue without marking a load failure");
+    active = {};
+    registry.load("b");
+    expect(state_of(registry, "b") == ModelState::Loaded, "a later request can take the slot");
+}
+
+void another_slot_frees_during_drain() {
+    Journal journal;
+    RegistryPolicy policy;
+    policy.models_max = 2;
+    policy.switch_after = std::chrono::seconds(1);
+    policy.hold_min = std::chrono::seconds(0);
+    policy.room_timeout = std::chrono::seconds(6);
+    ModelRegistry registry({model("a"), model("b"), model("c")}, policy, factory(journal), true);
+    auto a = registry.acquire("a");
+    auto b = registry.acquire("b");
+    auto next = std::async(std::launch::async, [&] { return registry.acquire("c"); });
+    expect(wait_for([&] { return registry.status("a")->draining; }, std::chrono::seconds(4)),
+           "the oldest busy model drains first");
+    b = {};
+    auto c = next.get();
+    expect(!registry.status("a")->draining && state_of(registry, "b") == ModelState::Sleeping,
+           "a different victim releases the drain on the still busy model");
 }
 
 void hold_and_switch_off() {
@@ -307,7 +427,7 @@ void idle_sleep_and_events() {
     const std::vector<std::string> expected{"loading", "loaded", "unloading", "sleeping"};
     expect(states == expected, "the event stream reports every transition in order");
     registry.unload("a");
-    expect(state_of(registry, "a") == ModelState::Unloaded && journal.alive["a"] == 0,
+    expect(state_of(registry, "a") == ModelState::Unloaded && journal.alive_count("a") == 0,
            "unload destroys a sleeping model");
     registry.load("b");
     registry.sleep("b");
@@ -374,7 +494,8 @@ void failed_model_reloads() {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     const auto status = registry.status("a");
-    expect(status->state == ModelState::Unloaded && status->failed && journal.alive["a"] == 0,
+    expect(status->state == ModelState::Unloaded && status->failed &&
+               journal.alive_count("a") == 0,
            "a router unloads a model whose Engine failed and reports the failure");
     journal.failing["a"] = false;
     { auto lease = registry.acquire("a"); }
@@ -436,6 +557,215 @@ void waiting_requests_share_load_failure(bool waking) {
     if (!waking) {
         expect(factory_calls == 2, "the cold load factory runs once per operation");
     }
+}
+
+void observer_drains_before_eviction() {
+    Journal journal;
+    Gate suspend_gate;
+    RegistryPolicy policy;
+    policy.models_max   = 1;
+    policy.room_timeout = std::chrono::seconds(5);
+    ModelRegistry registry(
+        {model("a"), model("b")}, policy,
+        [&](const ModelDefinition& definition) {
+            FakeHooks hooks;
+            if (definition.id == "a") { hooks.suspend_gate = &suspend_gate; }
+            return std::make_unique<FakeService>(definition.id, true, journal, nullptr, hooks);
+        },
+        true);
+    registry.load("a");
+    auto observed = registry.observe("a");
+    expect(observed.has_value(), "an observer leases a loaded model");
+
+    auto next = std::async(std::launch::async, [&] { return registry.acquire("b"); });
+    expect(wait_for([&] { return state_of(registry, "a") == ModelState::Unloading; },
+                    std::chrono::seconds(2)),
+           "eviction marks the victim Unloading before waiting for observers");
+    expect(!registry.observe("a").has_value(),
+           "new observers are refused once eviction begins");
+    expect(suspend_gate.calls.load() == 0,
+           "suspend waits until existing observer leases end");
+
+    observed.reset();
+    expect(suspend_gate.entered.get_future().wait_for(std::chrono::seconds(2)) ==
+               std::future_status::ready,
+           "suspend starts once the last observer releases its lease");
+    bool visited_unloading = false;
+    registry.for_each_service([&](const std::string& id, GenerationService&) {
+        if (id == "a") { visited_unloading = true; }
+    });
+    expect(!visited_unloading, "for_each_service skips a model that is unloading");
+    suspend_gate.release.set_value();
+
+    auto lease_b = next.get();
+    expect(state_of(registry, "a") == ModelState::Sleeping &&
+               state_of(registry, "b") == ModelState::Loaded,
+           "eviction finishes and admits the waiting model after the observer ends");
+}
+
+void loads_serialize_under_multiple_slots() {
+    Journal journal;
+    Gate load_a;
+    std::atomic<int> active_loads{0};
+    std::atomic<int> max_concurrent_loads{0};
+    RegistryPolicy policy;
+    policy.models_max   = 2;
+    policy.room_timeout = std::chrono::seconds(5);
+    ModelRegistry registry(
+        {model("a"), model("b"), model("c")}, policy,
+        [&](const ModelDefinition& definition) {
+            const int active = ++active_loads;
+            int prev         = max_concurrent_loads.load();
+            while (active > prev && !max_concurrent_loads.compare_exchange_weak(prev, active)) {}
+            if (definition.id == "a") { load_a.wait_once(); }
+            auto service = std::make_unique<FakeService>(definition.id, true, journal);
+            --active_loads;
+            return service;
+        },
+        true);
+
+    auto first = std::async(std::launch::async, [&] { return registry.acquire("a"); });
+    expect(load_a.entered.get_future().wait_for(std::chrono::seconds(2)) ==
+               std::future_status::ready,
+           "the first cold load started");
+    auto second = std::async(std::launch::async, [&] { return registry.acquire("b"); });
+    expect(wait_for([&] { return registry.status("b")->waiting_for_room; },
+                    std::chrono::seconds(2)),
+           "the second cold load waits in the admission queue while the first loads");
+    expect(max_concurrent_loads.load() == 1,
+           "only one cold load runs at a time even when models_max > 1");
+    load_a.release.set_value();
+
+    auto lease_a = first.get();
+    auto lease_b = second.get();
+    expect(state_of(registry, "a") == ModelState::Loaded &&
+               state_of(registry, "b") == ModelState::Loaded &&
+               max_concurrent_loads.load() == 1,
+           "both models load sequentially and remain resident together");
+}
+
+void suspend_failure_falls_back_to_unload() {
+    Journal journal;
+    RegistryPolicy policy;
+    policy.models_max   = 1;
+    policy.room_timeout = std::chrono::seconds(5);
+    ModelRegistry registry(
+        {model("a"), model("b")}, policy,
+        [&](const ModelDefinition& definition) {
+            FakeHooks hooks;
+            if (definition.id == "a") {
+                hooks.on_suspend = [] { throw std::runtime_error("host RAM exhausted"); };
+            }
+            return std::make_unique<FakeService>(definition.id, true, journal, nullptr, hooks);
+        },
+        true);
+    registry.load("a");
+    const auto started = std::chrono::steady_clock::now();
+    auto lease_b       = registry.acquire("b");
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    expect(state_of(registry, "a") == ModelState::Unloaded && journal.alive_count("a") == 0 &&
+               state_of(registry, "b") == ModelState::Loaded,
+           "a non-transient suspend failure falls back to unloading the idle victim");
+    expect(elapsed < std::chrono::seconds(2),
+           "suspend fallback does not spin until room_timeout");
+}
+
+void eviction_time_excluded_from_room_timeout() {
+    Journal journal;
+    RegistryPolicy policy;
+    policy.models_max   = 1;
+    policy.room_timeout = std::chrono::seconds(1);
+    ModelRegistry registry(
+        {model("a"), model("b")}, policy,
+        [&](const ModelDefinition& definition) {
+            FakeHooks hooks;
+            if (definition.id == "a") {
+                hooks.on_suspend = [] {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+                };
+            }
+            return std::make_unique<FakeService>(definition.id, true, journal, nullptr, hooks);
+        },
+        true);
+    registry.load("a");
+    auto lease_b = registry.acquire("b");
+    expect(state_of(registry, "a") == ModelState::Sleeping &&
+               state_of(registry, "b") == ModelState::Loaded,
+           "eviction duration does not count against room_timeout");
+}
+
+void stop_aborts_sleep_and_unload_waiting_for_observer() {
+    {
+        Journal journal;
+        ModelRegistry registry({model("a")}, RegistryPolicy{}, factory(journal), true);
+        registry.load("a");
+        auto observed = registry.observe("a");
+        auto sleeping = std::async(std::launch::async, [&] {
+            try {
+                registry.sleep("a", true, true);
+                return false;
+            } catch (const ModelLoadFailed&) { return true; }
+        });
+        expect(wait_for([&] { return state_of(registry, "a") == ModelState::Unloading; },
+                        std::chrono::seconds(2)),
+               "sleep enters Unloading while waiting for an observer");
+        registry.stop();
+        expect(sleeping.get(), "stop aborts a pending sleep with ModelLoadFailed");
+        const auto status = registry.status("a");
+        expect(status->state == ModelState::Loaded && !status->held,
+               "an aborted sleep restores Loaded without setting held");
+        observed.reset();
+    }
+    {
+        Journal journal;
+        ModelRegistry registry({model("a")}, RegistryPolicy{}, factory(journal), true);
+        registry.load("a");
+        auto observed  = registry.observe("a");
+        auto unloading = std::async(std::launch::async, [&] {
+            try {
+                registry.unload("a");
+                return false;
+            } catch (const ModelLoadFailed&) { return true; }
+        });
+        expect(wait_for([&] { return state_of(registry, "a") == ModelState::Unloading; },
+                        std::chrono::seconds(2)),
+               "unload enters Unloading while waiting for an observer");
+        registry.stop();
+        expect(unloading.get(), "stop aborts a pending unload with ModelLoadFailed");
+        expect(state_of(registry, "a") == ModelState::Loaded,
+               "an aborted unload restores Loaded");
+        observed.reset();
+    }
+}
+
+void acquire_respects_manual_hold_during_suspend() {
+    Journal journal;
+    Gate suspend_gate;
+    ModelRegistry registry(
+        {model("a")}, RegistryPolicy{},
+        [&](const ModelDefinition& definition) {
+            FakeHooks hooks;
+            hooks.suspend_gate = &suspend_gate;
+            return std::make_unique<FakeService>(definition.id, true, journal, nullptr, hooks);
+        },
+        true);
+    registry.load("a");
+    auto hold_a = std::async(std::launch::async, [&] { registry.sleep("a", true, true); });
+    expect(suspend_gate.entered.get_future().wait_for(std::chrono::seconds(2)) ==
+               std::future_status::ready,
+           "manual held sleep entered suspend");
+    auto late_a = std::async(std::launch::async, [&] {
+        try {
+            (void)registry.acquire("a");
+            return false;
+        } catch (const ModelNotLoaded&) { return true; }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    suspend_gate.release.set_value();
+    hold_a.get();
+    expect(late_a.get(), "a request waiting during a held suspend respects the manual hold");
+    expect(state_of(registry, "a") == ModelState::Sleeping && registry.status("a")->held,
+           "the manually held sleeper stays asleep");
 }
 
 void single_model_mode() {
@@ -613,6 +943,8 @@ int main() {
         lifecycle_under_one_slot();
         leases_hold_models();
         busy_model_makes_way();
+        another_slot_frees_during_drain();
+        queued_callers_share_timeout();
         hold_and_switch_off();
         idle_sleep_and_events();
         idle_expiry_respects_manual_hold();
@@ -620,6 +952,12 @@ int main() {
         failed_model_reloads();
         waiting_requests_share_load_failure(false);
         waiting_requests_share_load_failure(true);
+        observer_drains_before_eviction();
+        loads_serialize_under_multiple_slots();
+        suspend_failure_falls_back_to_unload();
+        eviction_time_excluded_from_room_timeout();
+        stop_aborts_sleep_and_unload_waiting_for_observer();
+        acquire_respects_manual_hold_during_suspend();
         single_model_mode();
         copies_of_one_model();
         conversation_prefixes();

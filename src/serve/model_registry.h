@@ -5,11 +5,10 @@
 // unloading. A request leases a loaded model for as long as it runs; a model with leases is never
 // put to sleep or unloaded under it.
 //
-// A request for a model that is not loaded loads it, or wakes it, when autoload allows. Making room
-// follows the configured bounds: at most `models_max` models are loaded at once, and the least
-// recently used loaded model without leases makes way -- put to sleep when it was started with
-// model suspend (it then wakes in seconds, with its retained conversations), unloaded otherwise.
-// When every loaded model has leases, a request that has waited `switch_after` for room drains the
+// The router queues one load or wake per model. The least recently used model without requests
+// makes room for the first waiter when the router reaches `models_max`. Observers do not affect
+// that choice. They finish before the model goes to sleep or unloads.
+// When every loaded model has requests, a request that has waited `switch_after` for room drains the
 // least recently used of those loaded at least `hold_min`: it takes no new requests (they wait as
 // for a model that is not loaded), finishes the ones it runs, and then makes way. So a model under
 // constant load does not keep the others out for the whole room timeout.
@@ -70,8 +69,9 @@ struct ModelStatusSnapshot {
     bool failed = false;
     std::string last_error;
     std::uint32_t leases = 0;
-    // Requests waiting for the current load or wake operation.
+    // Callers that joined a queued or active load or wake.
     std::uint32_t load_waiters = 0;
+    bool waiting_for_room = false;
     std::chrono::steady_clock::time_point last_used{};
     bool held = false;
     // Takes no new requests until it has made way for a waiting model.
@@ -260,13 +260,16 @@ private:
     [[nodiscard]] std::size_t copy_locked(std::size_t index,
                                           const std::vector<PrefixMark>& marks) const;
     // Brings `index` to Loaded, releasing the lock while the service loads or wakes.
-    void make_loaded_locked(std::unique_lock<std::mutex>& lock, std::size_t index);
+    void make_loaded_locked(std::unique_lock<std::mutex>& lock, std::size_t index,
+                            bool respect_hold = false);
     // Frees one loaded slot other than `keep`, waiting for one to become idle and draining a busy
     // one after RegistryPolicy::switch_after; false on timeout.
     bool make_room_locked(std::unique_lock<std::mutex>& lock, std::size_t keep,
                           std::chrono::steady_clock::time_point deadline);
-    void put_to_sleep_locked(std::unique_lock<std::mutex>& lock, std::size_t index);
-    void unload_locked(std::unique_lock<std::mutex>& lock, std::size_t index);
+    bool begin_unload_locked(std::unique_lock<std::mutex>& lock, std::size_t index);
+    bool put_to_sleep_locked(std::unique_lock<std::mutex>& lock, std::size_t index,
+                             bool hold = false);
+    bool unload_locked(std::unique_lock<std::mutex>& lock, std::size_t index);
     void publish_locked(std::size_t index);
     void release(std::size_t index, bool use) noexcept;
     void idle_loop();
@@ -281,8 +284,8 @@ private:
     std::deque<ModelEvent> events_;
     std::uint64_t first_event_ = 1;
     bool stopping_             = false;
-    // While a busy model drains: the model whose request drained it, which takes the room first.
-    std::optional<std::size_t> reserved_;
+    // One entry per router model. The first waiter gets the slot it drains.
+    std::deque<std::size_t> admissions_;
     std::thread idle_thread_;
 };
 
