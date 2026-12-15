@@ -693,7 +693,8 @@ struct ExpertDelivery::Impl {
         const std::uint64_t remaining = available();
         // Automatic slots may use only whole physical granules inside the remaining budget.
         // An explicit request must preserve the same reserve, including VMM rounding.
-        const auto budget = options.cache_bytes.value_or(remaining / cache_granule * cache_granule);
+        auto budget = options.cache_bytes.value_or(remaining / cache_granule * cache_granule);
+        if (options.max_cache_bytes) { budget = std::min(budget, *options.max_cache_bytes); }
         const auto counts = fill_pools(budget, std::vector<std::uint32_t>(pools.size(), 0));
         std::uint64_t cache_bytes = 0, reserve = 0;
         std::int32_t first = 0;
@@ -2171,6 +2172,7 @@ struct ExpertDelivery::Impl {
                                        ? (free - options.keep_free_bytes) / g * g : 0;
         std::uint64_t budget     = before + room;
         if (options.cache_bytes) { budget = std::min(budget, *options.cache_bytes); }
+        if (options.max_cache_bytes) { budget = std::min(budget, *options.max_cache_bytes); }
         std::vector<std::uint32_t> counts;
         for (const auto& pool : pools) { counts.push_back(pool.count); }
         const auto target = fill_pools(budget, counts);
@@ -2472,6 +2474,11 @@ std::uint64_t ExpertDelivery::grow_cache() {
 void ExpertDelivery::set_keep_free_bytes(std::uint64_t bytes) {
     std::lock_guard lock(impl_->mutex);
     impl_->options.keep_free_bytes = bytes;
+}
+
+void ExpertDelivery::set_max_cache_bytes(std::optional<std::uint64_t> bytes) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->options.max_cache_bytes = bytes;
 }
 
 std::string ExpertDelivery::cpu_description() const {

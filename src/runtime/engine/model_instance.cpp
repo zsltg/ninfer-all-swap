@@ -950,14 +950,27 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         device.synchronize();
         // An automatic Host budget is sized now that the weights are in place, from what the host
         // still has; the media caches grow after startup, so they are reserved too.
+        if (options.memory_budget) {
+            // The router already subtracted global VRAM headroom once from memory_budget.
+            options.kv_capacity.automatic_headroom_bytes = 0;
+            if (options.memory_budget->multi_model_sizing &&
+                options.kv_capacity.mode == KvCapacityMode::Automatic) {
+                const std::uint64_t functional =
+                    static_cast<std::uint64_t>(options.max_context) *
+                    std::max<std::uint32_t>(1U, options.max_concurrency);
+                options.kv_capacity.mode = KvCapacityMode::Explicit;
+                options.kv_capacity.explicit_tokens = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(functional, std::numeric_limits<std::uint32_t>::max()));
+            }
+        }
         options.context_cache = requested_cache;
         if (options.context_cache.host_cache_auto) {
             const std::uint64_t media_bytes =
                 options.enable_vision
                     ? std::uint64_t(options.media_cache_bytes) + options.media_live_bytes
                     : 0U;
-            options.context_cache =
-                resolve_auto_host_cache_now(options.context_cache, media_bytes, device);
+            options.context_cache = resolve_auto_host_cache_now(
+                options.context_cache, media_bytes, device, options.memory_budget);
             // The checkpoint catalog sizes its Host pools from a nonzero budget; a host with no
             // memory to spare has none.
             if (options.context_cache.mode == ContextCacheMode::Legacy &&
@@ -989,6 +1002,21 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         free_by_rank = free_bytes_by_rank(device, kernel_reserve(options),
                                           options.wddm_evictable_budget,
                                           instance->model->storage_stats().device_capacity_bytes);
+        if (options.memory_budget) {
+            const auto& uploaded = instance->model->storage_stats().device_capacity_by_rank;
+            for (std::size_t rank = 0; rank < free_by_rank.size() && rank < device.size(); ++rank) {
+                const int ordinal = device.rank(rank).device;
+                for (const DeviceMemoryCeiling& ceiling : options.memory_budget->devices) {
+                    if (ceiling.device != ordinal) { continue; }
+                    const std::uint64_t used = rank < uploaded.size() ? uploaded[rank] : 0ULL;
+                    const std::uint64_t cap =
+                        ceiling.budget_bytes > used ? ceiling.budget_bytes - used : 0ULL;
+                    free_by_rank[rank] =
+                        std::min<std::size_t>(free_by_rank[rank], static_cast<std::size_t>(cap));
+                    break;
+                }
+            }
+        }
         if (!automatic_split || refits == 2) { break; }
         const auto& curve = planner->capacity_curve();
         const std::uint32_t context_pages =
@@ -1268,12 +1296,18 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         const std::uint64_t headroom =
             automatic_kv ? options.kv_capacity.automatic_headroom_bytes : 0;
         const auto& curve = planner->capacity_curve();
+        const std::optional<std::uint64_t> effective_expert_cache =
+            options.expert_cache_bytes
+                ? options.expert_cache_bytes
+                : (options.memory_budget && options.memory_budget->multi_model_sizing
+                       ? std::optional<std::uint64_t>{0ULL}
+                       : std::nullopt);
         reserved[0] = models::qwen3_5::native_expert_runtime_reservation(
-            automatic_kv, options.expert_cache_bytes, reserved[0],
+            automatic_kv, effective_expert_cache, reserved[0],
             curve.minimum_device_reservation_bytes) + headroom;
         for (std::size_t rank = 1; rank < reserved.size(); ++rank) {
             reserved[rank] = models::qwen3_5::native_expert_runtime_reservation(
-                automatic_kv, options.expert_cache_bytes, reserved[rank],
+                automatic_kv, effective_expert_cache, reserved[rank],
                 curve.extra_ranks[rank - 1].minimum_device_reservation_bytes) + headroom;
         }
         // The routing profile given, else the one recorded on this family's release.
@@ -1288,7 +1322,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         profile.record   = options.hybrid_experts.record_profile;
         profile.artifact = instance->model->info().artifact_id;
         experts          = std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
-            *instance->model, device, reserved, options.expert_cache_bytes, std::move(profile),
+            *instance->model, device, reserved, effective_expert_cache, std::move(profile),
             models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
                                                         options.hybrid_experts.cpu_threads},
             ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
@@ -1304,6 +1338,24 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         free_by_rank = free_bytes_by_rank(device, kernel_reserve(options),
                                           options.wddm_evictable_budget,
                                           instance->model->storage_stats().device_capacity_bytes);
+        if (options.memory_budget) {
+            const auto& uploaded = instance->model->storage_stats().device_capacity_by_rank;
+            for (std::size_t rank = 0; rank < free_by_rank.size() && rank < device.size(); ++rank) {
+                const int ordinal = device.rank(rank).device;
+                for (const DeviceMemoryCeiling& ceiling : options.memory_budget->devices) {
+                    if (ceiling.device != ordinal) { continue; }
+                    const auto emem = experts->memory(rank);
+                    const std::uint64_t used =
+                        (rank < uploaded.size() ? uploaded[rank] : 0ULL) + emem.cache_bytes +
+                        emem.bank_bytes + emem.metadata_bytes;
+                    const std::uint64_t cap =
+                        ceiling.budget_bytes > used ? ceiling.budget_bytes - used : 0ULL;
+                    free_by_rank[rank] =
+                        std::min<std::size_t>(free_by_rank[rank], static_cast<std::size_t>(cap));
+                    break;
+                }
+            }
+        }
         resolution = resolve_capacity();
     }
     auto sequence = std::move(*planner).finalize(resolution.main_page_groups, kv_host_pages);

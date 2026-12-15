@@ -21,9 +21,14 @@ resolve_auto_host_cache(const ContextCacheOptions& requested, std::uint64_t avai
 
 // resolve_auto_host_cache on this machine's memory now, within what shared GPU memory can still
 // lock on the devices of `device` where the platform reports it (pinnable_host_memory_bytes); the
-// options unchanged without host_cache_auto. Throws when the platform reports no available memory.
+// options unchanged without host_cache_auto. When `memory_budget` is supplied by the router:
+// multi_model_sizing sizes an automatic host cache to zero (functional minimum) so excess RAM
+// remains available for other models; otherwise the supplied net budget applies without
+// subtracting host_cache_reserve_bytes a second time. Throws when the platform reports no
+// available memory.
 [[nodiscard]] ContextCacheOptions
 resolve_auto_host_cache_now(const ContextCacheOptions& requested,
-                            std::uint64_t extra_reserve_bytes, const DeviceContext& device);
+                            std::uint64_t extra_reserve_bytes, const DeviceContext& device,
+                            const std::optional<EngineMemoryBudget>& memory_budget = std::nullopt);
 
 } // namespace ninfer::runtime

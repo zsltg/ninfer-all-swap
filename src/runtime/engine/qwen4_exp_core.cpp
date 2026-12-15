@@ -476,8 +476,13 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.iq1m_matrix     = options.iq1m_expert_matrix;
     executor.nvfp4_a4            = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.nvfp4_tc            = !options.nvfp4_w4a8_int;
+    const bool multi_model_auto_experts =
+        !options.expert_cache_bytes && options.memory_budget &&
+        options.memory_budget->multi_model_sizing;
     executor.expert_cache_bytes =
-        options.expert_cache_bytes.value_or(models::qwen4_exp::ExecutorOptions::kAutoExpertCache);
+        options.expert_cache_bytes.value_or(
+            multi_model_auto_experts ? std::uint64_t{0}
+                                     : models::qwen4_exp::ExecutorOptions::kAutoExpertCache);
     // Flash-Next and Edge0 keep their graphs with host or disk experts on every driver: Edge0's
     // host experts served with them on Windows (#357).
     executor.cuda_graphs = options.cuda_graph_mode != CudaGraphMode::Off;
@@ -675,8 +680,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             for (auto& hold : instance->holds) { instance->executor->size_snapshot(hold); }
         }
         // With --expert-cache-mib auto, what startup left free beyond a margin becomes expert
-        // slots; an explicit size is the cache's size.
-        if (!options.expert_cache_bytes) { instance->executor->grow_expert_cache(kGrowthMargin); }
+        // slots; an explicit size or multi-model routing keeps the planned ceiling.
+        if (!options.expert_cache_bytes && !multi_model_auto_experts) {
+            instance->executor->grow_expert_cache(kGrowthMargin);
+        }
         instance->executor->add_history_span(kHistorySpanMargin);
         warm.complete();
     }
@@ -1310,10 +1317,11 @@ struct Qwen4ExpCore::Impl {
         if (reuse_prefixes) {
             // An automatic budget is sized here, once the experts are pinned.
             const ContextCacheOptions sized = resolve_auto_host_cache_now(
-                cache, options.enable_vision ? std::uint64_t(options.media_cache_bytes) +
-                                                   options.media_live_bytes
-                                             : 0U,
-                device);
+                cache,
+                options.enable_vision ? std::uint64_t(options.media_cache_bytes) +
+                                            options.media_live_bytes
+                                      : 0U,
+                device, options.memory_budget);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             // The pages of two images of a whole context (where a prompt's turn closed and where

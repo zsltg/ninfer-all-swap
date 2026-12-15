@@ -98,6 +98,10 @@ struct ExpertDeliveryOptions {
     // Persistent cache only; the layer banks are separate. Both explicit and automatic cache keep
     // keep_free_bytes free after physical allocation rounding.
     std::optional<std::uint64_t> cache_bytes;
+    // Hard per-Engine ceiling for the persistent cache (initial allocation and elastic grow()).
+    // Enforced independently of keep_free_bytes so unloading another model on the same GPU
+    // never lets an elastic cache expand past its Engine's budget.
+    std::optional<std::uint64_t> max_cache_bytes;
     std::uint64_t keep_free_bytes = 512ULL << 20;
     std::uint64_t staging_bytes = 128ULL << 20; // disk only, two pinned halves
     // Disk only: a drive mirror and the direct path (core/expert_disk.h).
@@ -301,6 +305,8 @@ public:
     std::uint64_t grow_cache();
     // The free device memory grow_cache leaves (ExpertDeliveryOptions::keep_free_bytes).
     void set_keep_free_bytes(std::uint64_t bytes);
+    // Hard per-Engine byte ceiling enforced by grow_cache independently of device free memory.
+    void set_max_cache_bytes(std::optional<std::uint64_t> bytes);
 
 private:
     struct Impl;

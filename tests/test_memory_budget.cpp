@@ -267,10 +267,62 @@ void test_live_transition_estimates() {
 
 } // namespace
 
+void test_qwen4_fallback_sequence() {
+    const auto q4_dir = make_directory("Qwen4ExpForCausalLM",
+                                       /*text_bytes=*/4 * kGiB,
+                                       /*expert_bytes=*/6 * kGiB);
+    EngineOptions opts;
+    opts.device                = 0;
+    opts.max_context           = 65536;
+    opts.max_concurrency       = 4;
+    opts.expert_residency      = ExpertResidency::Host;
+    opts.context_cache.enabled = true;
+    opts.context_cache.host_cache_auto = true;
+
+    // 1. Generous GPU budget keeps snapshots on device without sharing.
+    EngineMemoryBudget generous;
+    generous.host_ram_bytes     = 32 * kGiB;
+    generous.host_pinned_bytes  = 24 * kGiB;
+    generous.devices            = {{.device = 0, .budget_bytes = 24 * kGiB}};
+    generous.multi_model_sizing = true;
+    const LoadMemoryEstimate direct = estimate_artifact_load(opts, q4_dir, generous);
+    expect(direct.fits && !direct.host_snapshots && !direct.shared_streamed_kv &&
+               !direct.shared_sparse_kv,
+           "Qwen4 keeps snapshots and KV unshared when GPU budget is generous");
+
+    // 2. Tighter GPU budget moves snapshots to pinned host RAM first.
+    EngineMemoryBudget snap_tight = generous;
+    snap_tight.devices = {{.device = 0, .budget_bytes = direct.devices[0].peak_bytes - 1}};
+    const LoadMemoryEstimate host_snap = estimate_artifact_load(opts, q4_dir, snap_tight);
+    expect(host_snap.host_snapshots && host_snap.fits &&
+               host_snap.host.pinned_buffer_bytes > direct.host.pinned_buffer_bytes,
+           "Qwen4 moves snapshots to pinned host RAM before evicting");
+
+    // 3. Even tighter GPU budget shares streamed and sparse KV pools on a single GPU.
+    EngineMemoryBudget pool_tight = generous;
+    pool_tight.devices = {{.device = 0, .budget_bytes = host_snap.devices[0].peak_bytes - 512 * kMiB}};
+    const LoadMemoryEstimate shared = estimate_artifact_load(opts, q4_dir, pool_tight);
+    expect(shared.host_snapshots && shared.shared_streamed_kv &&
+               shared.devices[0].kv_cache_bytes < host_snap.devices[0].kv_cache_bytes,
+           "Qwen4 shares streamed and sparse KV pools when GPU budget remains short");
+
+    // 4. Tensor parallelism disables KV pool sharing.
+    EngineOptions tp_opts = opts;
+    tp_opts.devices         = {0, 1};
+    tp_opts.tensor_parallel = true;
+    EngineMemoryBudget tp_tight = generous;
+    tp_tight.devices            = {{.device = 0, .budget_bytes = 3 * kGiB},
+                                   {.device = 1, .budget_bytes = 3 * kGiB}};
+    const LoadMemoryEstimate tp_est = estimate_artifact_load(tp_opts, q4_dir, tp_tight);
+    expect(!tp_est.shared_streamed_kv && !tp_est.shared_sparse_kv,
+           "Qwen4 keeps unshared KV pools under tensor parallelism");
+}
+
 int main() {
     test_windows_vram_and_headroom_rules();
     test_multi_gpu_and_host_admission();
     test_artifact_estimation_and_budget_fit();
+    test_qwen4_fallback_sequence();
     test_live_transition_estimates();
     if (failures == 0) { std::cout << "memory budget and load estimate tests passed\n"; }
     return failures == 0 ? 0 : 1;

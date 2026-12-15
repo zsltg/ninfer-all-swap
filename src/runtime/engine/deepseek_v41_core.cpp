@@ -330,7 +330,12 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.lookup_tokens      = lookup_drafts;
     executor.dspine             = dspine;
     executor.sampled_drafts     = dspark && options.gumbel_sampling;
-    executor.expert_cache_bytes = options.expert_cache_bytes;
+    executor.expert_cache_bytes =
+        options.expert_cache_bytes
+            ? options.expert_cache_bytes
+            : (options.memory_budget && options.memory_budget->multi_model_sizing
+                   ? std::optional<std::uint64_t>{0ULL}
+                   : std::nullopt);
     executor.expert_dma_share   = hybrid.dma_share;
     executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.expert_cpu_threads = hybrid.cpu_threads;
@@ -948,7 +953,8 @@ struct DeepSeekV41Core::Impl {
             // The host tier's budget, sized here once the weights are loaded when it is
             // automatic, and pinned now in whole pages.
             const ContextCacheOptions& cache = options.context_cache;
-            const ContextCacheOptions sized  = resolve_auto_host_cache_now(cache, 0U, device);
+            const ContextCacheOptions sized =
+                resolve_auto_host_cache_now(cache, 0U, device, options.memory_budget);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             auto* executor            = i.executor.get();

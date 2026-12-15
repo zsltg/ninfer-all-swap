@@ -488,10 +488,18 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         if (decoder->mtp_kv) { pools.push_back(&decoder->mtp_kv->page_pool()); }
         std::vector<std::uint32_t> margins;
         for (const DeviceKVPagePool* pool : pools) { margins.push_back(keep(*pool)); }
+        const std::uint64_t base_cache = experts->memory(0).cache_bytes;
         kv_expert_loan = std::make_unique<KvExpertLoan>(
             *kv_arena, std::move(pools), std::move(margins),
-            KvExpertLoan::Cache{[this] { return experts->grow_cache(); },
-                                [this](std::uint64_t bytes) { return experts->shrink_cache(bytes); }});
+            KvExpertLoan::Cache{
+                [this, base_cache] {
+                    if (kv_expert_loan) {
+                        experts->set_max_cache_bytes(
+                            base_cache + kv_expert_loan->stats().released_bytes);
+                    }
+                    return experts->grow_cache();
+                },
+                [this](std::uint64_t bytes) { return experts->shrink_cache(bytes); }});
     }
     state_images = std::make_unique<qwen3_5::StateImageDevicePool>(backings,
                                                                     plan.persistent.state_images);
