@@ -362,7 +362,8 @@ the others in after the switch delay plus its longest running request, and the h
 loaded models from changing places on every request. `--models-switch-seconds 0` never drains a
 model. `--sleep-idle-seconds N` puts a model idle for N seconds to sleep (it needs
 `--model-suspend`) and `--unload-idle-seconds N` unloads one; both apply to a single-model server
-too. Only requests count as use: polling a model's state (`/props`, `/metrics`, `/slots`) does not
+too. If you suspend a model with `auto_resume: false`, the idle timer keeps it asleep
+until you explicitly resume or unload it. Polling a model's state (`/props`, `/metrics`, `/slots`) does not
 keep it awake. A model whose Engine fails Engine-wide is unloaded and loads again on its next request
 (see [Stop the server](#stop-the-server)).
 

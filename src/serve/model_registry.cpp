@@ -593,7 +593,7 @@ void ModelRegistry::idle_loop() {
                            idle >= policy_.sleep_idle && slot.service->suspendable()) {
                     put_to_sleep_locked(lock, index);
                 } else if ((slot.state == ModelState::Loaded ||
-                            slot.state == ModelState::Sleeping) &&
+                            (slot.state == ModelState::Sleeping && !slot.held)) &&
                            policy_.unload_idle.count() > 0 && idle >= policy_.unload_idle) {
                     unload_locked(lock, index);
                 }

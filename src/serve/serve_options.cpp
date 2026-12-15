@@ -368,7 +368,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                instead of loading it (?autoload=1 overrides)\n"
            "  --sleep-idle-seconds N        put a model idle for N s to sleep (needs\n"
            "                                --model-suspend); also without a router\n"
-           "  --unload-idle-seconds N       unload a model idle for N s\n"
+           "  --unload-idle-seconds N       unload a model idle for N s unless held asleep\n"
            "  --models-switch-seconds N     after N s without room, the least recently used\n"
            "                                busy model takes no new requests and makes way\n"
            "                                once its own are done (default 30, 0 = never)\n"

@@ -316,6 +316,32 @@ void idle_sleep_and_events() {
     expect(state_of(registry, "b") == ModelState::Loaded, "an explicit load wakes it");
 }
 
+void idle_expiry_respects_manual_hold() {
+    Journal journal;
+    RegistryPolicy policy;
+    policy.models_max = 2;
+    policy.unload_idle = std::chrono::seconds(1);
+    ModelRegistry registry({model("held"), model("ordinary")}, policy, factory(journal), true);
+    registry.load("held");
+    registry.sleep("held", true);
+    registry.load("ordinary");
+    registry.sleep("ordinary");
+    // Both models pass the same idle deadline. The later one proves the sweep ran.
+    expect(wait_for([&] { return state_of(registry, "ordinary") == ModelState::Unloaded; },
+                    std::chrono::seconds(5)),
+           "idle expiry unloads an ordinary sleeper");
+    expect(state_of(registry, "held") == ModelState::Sleeping && registry.status("held")->held,
+           "idle expiry preserves a manually held sleeper");
+    bool refused = false;
+    try {
+        (void)registry.acquire("held");
+    } catch (const ModelNotLoaded&) { refused = true; }
+    expect(refused, "requests cannot bypass a manual hold after idle expiry");
+    registry.load("held");
+    expect(state_of(registry, "held") == ModelState::Loaded && !registry.status("held")->held,
+           "an explicit load releases the hold");
+}
+
 void observing_is_not_use() {
     Journal journal;
     RegistryPolicy policy;
@@ -589,6 +615,7 @@ int main() {
         busy_model_makes_way();
         hold_and_switch_off();
         idle_sleep_and_events();
+        idle_expiry_respects_manual_hold();
         observing_is_not_use();
         failed_model_reloads();
         waiting_requests_share_load_failure(false);
