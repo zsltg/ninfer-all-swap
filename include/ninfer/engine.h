@@ -243,6 +243,12 @@ public:
     // Idempotent and callable from any thread.
     void stop() noexcept;
 
+    // Begins an orderly stop for router eviction without resuming a suspended model on the GPU.
+    // Host-resident hybrid prefix cache data is still saved if configured. Any persistence tier
+    // that requires GPU state is skipped and reported through diagnostic_observer. When the model
+    // is not suspended, this behaves the same as stop().
+    void stop_for_eviction() noexcept;
+
     // Session persistence for one private context-cache catalog cell (slot_states().size()
     // cells). save_slot writes the cell's retained session to `path`; restore_slot rebuilds the
     // cell from a saved file, evicting what it held; erase_slot evicts the cell's session and

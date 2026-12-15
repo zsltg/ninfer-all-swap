@@ -172,14 +172,16 @@ HybridCachePersistence ProgramImpl::attach_hybrid_cache_file(const std::filesyst
     return loaded;
 }
 
-void ProgramImpl::save_hybrid_cache_for_shutdown() noexcept {
+void ProgramImpl::save_hybrid_cache_for_shutdown(bool device_suspended) noexcept {
     if (!hybrid_ || hybrid_file_.empty()) { return; }
     try {
         // Only Host-resident entries are saved, so every Host write must land before the slabs
-        // are read. Lanes still pinning a path do not matter: the save only reads.
-        device.synchronize();
-        if (device.transfer_stream != nullptr) {
-            CUDA_CHECK(ninfer::wait_for_stream(device.transfer_stream));
+        // are read. A suspended model completed all transfers before releasing device memory.
+        if (!device_suspended) {
+            device.synchronize();
+            if (device.transfer_stream != nullptr) {
+                CUDA_CHECK(ninfer::wait_for_stream(device.transfer_stream));
+            }
         }
         hybrid_->drain();
         // The product may abandon the save (a Ctrl+C during the stop). It counts as running only

@@ -318,6 +318,9 @@ public:
     // Begins the Engine's orderly stop: running and queued generations fail as Unavailable.
     void stop() noexcept { engine_->stop(); }
 
+    // Stops the Engine for router eviction without resuming a suspended model on the GPU.
+    void stop_for_eviction() noexcept { engine_->stop_for_eviction(); }
+
 private:
     // Throws std::invalid_argument for an option the loaded family does not implement.
     void refuse_family_options() const;

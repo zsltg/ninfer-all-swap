@@ -198,6 +198,8 @@ public:
                                                         service_->residency());
     }
 
+    void prepare_sleeping_eviction() override { service_->stop_for_eviction(); }
+
 private:
     std::unique_ptr<GenerationService> service_;
 };

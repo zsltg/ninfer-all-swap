@@ -992,6 +992,25 @@ public:
             core);
     }
 
+    void stop_for_eviction() noexcept {
+        if (stop_requested.exchange(true)) { return; }
+        if (persists_prefix_cache()) {
+            runtime::publish_diagnostic(
+                options.diagnostic_observer, DiagnosticLevel::Info, "saving the prefix cache to %s",
+                options.context_cache.hybrid.persistent_file.string().c_str());
+        }
+        std::visit(
+            [](auto& state) {
+                using CoreState = std::remove_cvref_t<decltype(state)>;
+                if constexpr (std::is_same_v<CoreState, std::unique_ptr<HybridGenerationCore>>) {
+                    state->stop_for_eviction();
+                } else if constexpr (!std::is_same_v<CoreState, std::monostate>) {
+                    state->stop();
+                }
+            },
+            core);
+    }
+
     [[nodiscard]] bool persists_prefix_cache() const noexcept {
         return std::holds_alternative<std::unique_ptr<HybridGenerationCore>>(core) &&
                !options.context_cache.hybrid.persistent_file.empty();
@@ -1968,6 +1987,10 @@ CurrentBackingSnapshot Engine::current_backing() const {
 
 void Engine::stop() noexcept {
     if (impl_ != nullptr) { impl_->stop(); }
+}
+
+void Engine::stop_for_eviction() noexcept {
+    if (impl_ != nullptr) { impl_->stop_for_eviction(); }
 }
 
 void Engine::reset_memory_peaks() noexcept {

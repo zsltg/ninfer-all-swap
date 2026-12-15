@@ -218,6 +218,16 @@ public:
         queue_cv_.notify_all();
     }
 
+    // Stops the worker for router eviction without resuming a suspended model on the GPU.
+    void stop_for_eviction() noexcept {
+        {
+            std::lock_guard lock(queue_mutex_);
+            evict_without_resume_ = true;
+            stopping_             = true;
+        }
+        queue_cv_.notify_all();
+    }
+
     EngineCore(const EngineCore&)            = delete;
     EngineCore& operator=(const EngineCore&) = delete;
 
@@ -3486,19 +3496,27 @@ private:
         Failure,
         // The orderly stop: the Program may persist what it caches before dropping it.
         Shutdown,
+        // Router eviction of a suspended model: save host-resident caches without resuming GPU.
+        SuspendedEviction,
     };
 
     // Drops every Program owner and the Engine's catalog of them. Reports when the Program had to
     // rebuild its context stores because an owner could not be released cleanly.
     void cleanup_program_locked(ProgramCleanup cleanup = ProgramCleanup::Failure) noexcept {
         // The cleanup frees physical state that work issued before a failure may still
-        // reference; wait for the device first. A device that cannot synchronize is freed anyway:
-        // the Engine is latching or shutting down at that point.
-        try { device_.synchronize(); } catch (...) {}
+        // reference; wait for the device first unless the model is already suspended for eviction.
+        if (cleanup != ProgramCleanup::SuspendedEviction) {
+            try { device_.synchronize(); } catch (...) {}
+        }
         decltype(instance_.program->fail_all_cleanup()) leaked;
         try {
-            leaked = cleanup == ProgramCleanup::Shutdown ? instance_.program->shutdown_cleanup()
-                                                         : instance_.program->fail_all_cleanup();
+            if (cleanup == ProgramCleanup::Shutdown) {
+                leaked = instance_.program->shutdown_cleanup();
+            } else if (cleanup == ProgramCleanup::SuspendedEviction) {
+                leaked = instance_.program->suspended_eviction_cleanup();
+            } else {
+                leaked = instance_.program->fail_all_cleanup();
+            }
         } catch (...) {}
         try { resources_.clear_after_program_cleanup(); } catch (...) {}
         if (leaked) {
@@ -3528,7 +3546,7 @@ private:
         try { materializing_.reset(); } catch (...) {}
         // An orderly stop saves the prefix cache during the Program cleanup, which takes seconds
         // for a large Host tier: answer every request first rather than after the save.
-        if (cleanup == ProgramCleanup::Shutdown) {
+        if (cleanup == ProgramCleanup::Shutdown || cleanup == ProgramCleanup::SuspendedEviction) {
             for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
                 if (slots_[lane] != nullptr) { answer_error(slots_[lane], error); }
             }
@@ -3694,23 +3712,33 @@ private:
                     }
                 }
                 if (stopping_) {
+                    const bool evict_without_resume = evict_without_resume_;
                     lock.unlock();
                     const auto error = std::make_exception_ptr(RequestError(
                         RequestErrorKind::Unavailable, "inference engine is shutting down"));
                     std::scoped_lock execution_lock(execution_mutex_);
-                    // The orderly cleanup reads device state to persist the caches. A model that
-                    // resumes on demand comes back for it when there is something to persist; one
-                    // held suspended -- or one whose resume fails -- is cleaned up without touching
-                    // the device, losing only what the device alone held.
+                    // The orderly cleanup reads device state to persist the caches. When the
+                    // router evicts a sleeping model, never resume it on the GPU: persist only
+                    // host-resident caches and skip GPU-dependent tiers with a diagnostic.
                     ProgramCleanup cleanup = ProgramCleanup::Shutdown;
                     if (suspended_.load(std::memory_order_acquire)) {
-                        cleanup = ProgramCleanup::Failure;
-                        if (auto_resume_.load(std::memory_order_acquire) &&
-                            instance_.program->shutdown_persists()) {
-                            try {
-                                resume_locked();
-                                cleanup = ProgramCleanup::Shutdown;
-                            } catch (...) {}
+                        if (evict_without_resume) {
+                            cleanup = ProgramCleanup::SuspendedEviction;
+                            if (instance_.program->has_disk_kv()) {
+                                publish_diagnostic(
+                                    diagnostics_, DiagnosticLevel::Warning,
+                                    "skipped disk KV persistence during sleeping eviction because "
+                                    "device state is not resident");
+                            }
+                        } else {
+                            cleanup = ProgramCleanup::Failure;
+                            if (auto_resume_.load(std::memory_order_acquire) &&
+                                instance_.program->shutdown_persists()) {
+                                try {
+                                    resume_locked();
+                                    cleanup = ProgramCleanup::Shutdown;
+                                } catch (...) {}
+                            }
                         }
                     }
                     fail_all_locked(error, cleanup);
@@ -3994,8 +4022,9 @@ private:
     std::vector<SlotDigestCacheEntry> slot_digest_cache_;
     std::string eviction_model_binding_;
     std::function<void(std::string, typename ModelContract::SessionSnapshot&&)> eviction_sink_;
-    bool stopping_ = false;
-    bool failed_   = false;
+    bool stopping_             = false;
+    bool evict_without_resume_ = false;
+    bool failed_               = false;
     static constexpr std::uint32_t kOomBackoffIterations = 4;
     static constexpr std::uint32_t kOomMaxRecoveries = 8;  // before failing all pending
     // Failures further apart than this do not form a streak; see RecoveryStreak.

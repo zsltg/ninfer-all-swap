@@ -1137,8 +1137,12 @@ ProgramImpl::fail_all_cleanup(ProgramCleanup cleanup) noexcept {
         invalidate_lane(lane);
     }
     if (hybrid_) {
-        if (cleanup == ProgramCleanup::Shutdown) { save_hybrid_cache_for_shutdown(); }
-        if (device.transfer_stream != nullptr) {
+        if (cleanup == ProgramCleanup::Shutdown) {
+            save_hybrid_cache_for_shutdown(/*device_suspended=*/false);
+        } else if (cleanup == ProgramCleanup::SuspendedEviction) {
+            save_hybrid_cache_for_shutdown(/*device_suspended=*/true);
+        }
+        if (cleanup != ProgramCleanup::SuspendedEviction && device.transfer_stream != nullptr) {
             (void)ninfer::wait_for_stream(device.transfer_stream);
         }
         hybrid_->clear();
