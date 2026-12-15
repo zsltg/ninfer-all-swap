@@ -161,7 +161,8 @@ Engine 是请求控制平面，拥有：
 - admission、prefill、decode、control、capture 和 terminal 的编排；
 - 模型提交、输出提交和 response publication 的顺序；
 - Engine-wide failure cleanup；
-- 可供 Gateway 读取的 Engine availability；其事实仍只由 EngineCore 的 failure/lifecycle 状态拥有。
+- 可供 Gateway 读取的 Engine availability；其事实仍只由 EngineCore 的 failure/lifecycle 状态拥有；
+- 启动前的只读加载内存估算（`Engine::estimate_load`）、每实例的内存上限（`EngineOptions::memory_budget`）、当前实占内存采样（`Engine::current_backing`）以及休眠模型淘汰时避免重新唤醒 GPU 的清理入口（`Engine::stop_for_eviction`）。
 
 Engine 理解请求、预算、finish reason 和可发布输出，不解释 transformer layer、KV plane 或 allocator。
 
