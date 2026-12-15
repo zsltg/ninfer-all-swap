@@ -172,11 +172,7 @@ bool ModelRegistry::memory_routing_active() const noexcept {
 std::vector<int> ModelRegistry::all_tracked_devices_locked() const {
     std::set<int> ordinals;
     for (const Slot& slot : models_) {
-        if (!slot.definition.options.devices.empty()) {
-            for (const int dev : slot.definition.options.devices) { ordinals.insert(dev); }
-        } else {
-            ordinals.insert(slot.definition.options.device);
-        }
+        if (slot.state != ModelState::Loaded && slot.state != ModelState::Sleeping) { continue; }
         for (const auto& peak : slot.guaranteed_device_peaks) { ordinals.insert(peak.device); }
     }
     for (const AdmissionEntry& entry : admissions_) {

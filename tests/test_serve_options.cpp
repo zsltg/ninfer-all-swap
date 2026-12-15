@@ -2572,5 +2572,59 @@ int main() {
     }
     failures += launch_configuration_tests();
 
+    // Router memory-aware CLI options (--models-max auto|N, --models-vram-reserve-mib,
+    // --models-ram-reserve-mib).
+    {
+        const auto router_auto = parse({"ninfer-serve", "--models-dir", "/models"});
+        failures += check(router_auto.router() && router_auto.models_max == 0 &&
+                              router_auto.models_memory_aware &&
+                              !router_auto.models_vram_reserve_bytes &&
+                              !router_auto.models_ram_reserve_bytes,
+                          "router mode must default to --models-max auto with memory awareness");
+
+        const auto router_explicit =
+            parse({"ninfer-serve", "--models-dir", "/models", "--models-max", "auto",
+                   "--models-vram-reserve-mib", "2048", "--models-ram-reserve-mib", "4096"});
+        failures += check(router_explicit.models_max == 0 && router_explicit.models_memory_aware &&
+                              router_explicit.models_vram_reserve_bytes == (2048ULL << 20) &&
+                              router_explicit.models_ram_reserve_bytes == (4096ULL << 20),
+                          "router reserve flags and --models-max auto did not parse");
+        bool reserve_leaked = false;
+        for (const auto& layer : router_explicit.model_layers) {
+            for (const std::string& arg : layer.arguments) {
+                reserve_leaked = reserve_leaked || arg == "--models-vram-reserve-mib" ||
+                                 arg == "--models-ram-reserve-mib" || arg == "--models-max";
+            }
+        }
+        failures += check(!reserve_leaked, "router reserve options leaked into model_layers");
+
+        const auto router_capped =
+            parse({"ninfer-serve", "--models-dir", "/models", "--models-max", "3"});
+        failures += check(router_capped.models_max == 3 && router_capped.models_memory_aware,
+                          "--models-max N must cap count while keeping memory awareness");
+
+        bool zero_rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "--models-dir", "/models", "--models-max", "0"});
+        } catch (const std::invalid_argument& err) {
+            zero_rejected = std::string(err.what()).find("auto") != std::string::npos;
+        }
+        failures += check(zero_rejected, "--models-max 0 must be rejected with migration guidance");
+
+        for (const auto& bad : std::vector<std::vector<std::string>>{
+                 {"ninfer-serve", "--models-dir", "/models", "--models-max", "-1"},
+                 {"ninfer-serve", "--models-dir", "/models", "--models-max", "bad"},
+                 {"ninfer-serve", "--models-dir", "/models", "--models-vram-reserve-mib", "-1"},
+                 {"ninfer-serve", "--models-dir", "/models", "--models-ram-reserve-mib", "abc"},
+                 {"ninfer-serve", "model.ninfer", "--models-vram-reserve-mib", "512"},
+                 {"ninfer-serve", "model.ninfer", "--models-ram-reserve-mib", "512"}}) {
+            bool rejected = false;
+            try {
+                (void)parse(bad);
+            } catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "invalid router memory option was accepted");
+        }
+    }
+
     return failures == 0 ? 0 : 1;
 }

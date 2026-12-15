@@ -1686,6 +1686,29 @@ int test_common_objects() {
                       "models list exposes the llama.cpp-compatible model meta");
     failures += check(models["data"][0]["status"]["value"] == "loaded",
                       "models list marks the resident model as loaded");
+    failures += check(!models["data"][0]["status"].contains("memory"),
+                      "models list omits memory telemetry when unset");
+    {
+        ModelDescription telemetry = vision;
+        telemetry.status                 = "sleeping";
+        telemetry.estimated_device_bytes = 6ULL << 30;
+        telemetry.estimated_ram_bytes    = 2ULL << 30;
+        telemetry.measured_device_bytes  = 0;
+        telemetry.measured_ram_bytes     = 4ULL << 30;
+        telemetry.last_load_seconds      = 1.25;
+        telemetry.last_evict_seconds     = 0.5;
+        telemetry.last_eviction_reason   = "vram";
+        const Json tel_json              = Json::parse(make_model_object(telemetry, 7));
+        const Json& st                   = tel_json["status"];
+        failures += check(st["value"] == "sleeping" &&
+                              st["memory"]["estimated_vram_bytes"] == (6ULL << 30) &&
+                              st["memory"]["estimated_ram_bytes"] == (2ULL << 30) &&
+                              st["memory"]["measured_vram_bytes"] == 0 &&
+                              st["memory"]["measured_ram_bytes"] == (4ULL << 30) &&
+                              st["last_load_ms"] == 1250.0 && st["last_evict_ms"] == 500.0 &&
+                              st["last_eviction_reason"] == "vram",
+                          "model status exposes router memory and eviction telemetry when set");
+    }
     const Json index = make_api_index("qwen");
     failures += check(index["object"] == "api_base" && index["model"] == "qwen",
                       "the API base index names the configured model alias");

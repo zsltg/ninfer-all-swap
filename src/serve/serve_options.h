@@ -156,7 +156,14 @@ struct ServeOptions {
     // load on demand. Every other option on the command line applies to each model.
     std::optional<std::filesystem::path> models_dir;
     std::optional<std::filesystem::path> models_preset;
-    std::uint32_t models_max = 1;
+    // Maximum models loaded at once; 0 means auto (bounded by VRAM and RAM budgets).
+    std::uint32_t models_max = 0;
+    // Enables VRAM- and RAM-aware model admission and eviction in router mode.
+    bool models_memory_aware = true;
+    // Optional global VRAM and host RAM reserves for router mode (--models-vram-reserve-mib,
+    // --models-ram-reserve-mib). Unset uses the Engine defaults (1 GiB VRAM, 3 GiB RAM).
+    std::optional<std::uint64_t> models_vram_reserve_bytes;
+    std::optional<std::uint64_t> models_ram_reserve_bytes;
     bool models_autoload     = true;
     // Seconds a model may sit idle before it is put to sleep (needs --model-suspend) or unloaded;
     // zero keeps it loaded. Both modes.

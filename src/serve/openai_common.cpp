@@ -283,6 +283,20 @@ Json model_status_json(const ModelDescription& model) {
     Json status = {{"value", model.status}};
     if (!model.args.empty()) { status["args"] = model.args; }
     if (model.draining) { status["draining"] = true; }
+    if (model.estimated_device_bytes != 0 || model.estimated_ram_bytes != 0 ||
+        model.measured_device_bytes != 0 || model.measured_ram_bytes != 0) {
+        status["memory"] = Json{{"estimated_vram_bytes", model.estimated_device_bytes},
+                                {"estimated_ram_bytes", model.estimated_ram_bytes},
+                                {"measured_vram_bytes", model.measured_device_bytes},
+                                {"measured_ram_bytes", model.measured_ram_bytes}};
+    }
+    if (model.last_load_seconds > 0.0) { status["last_load_ms"] = model.last_load_seconds * 1000.0; }
+    if (model.last_evict_seconds > 0.0) {
+        status["last_evict_ms"] = model.last_evict_seconds * 1000.0;
+    }
+    if (!model.last_eviction_reason.empty()) {
+        status["last_eviction_reason"] = model.last_eviction_reason;
+    }
     if (model.failed) {
         status["failed"] = true;
         if (!model.last_error.empty()) { status["error"] = model.last_error; }

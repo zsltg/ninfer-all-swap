@@ -195,7 +195,8 @@ constexpr std::string_view kContextCapacitySettings[] = {
 // Options of the router itself; every other option of a router's layers is each model's.
 bool router_option(std::string_view argument) {
     return argument == "--models-dir" || argument == "--models-preset" ||
-           argument == "--models-max" || argument == "--sleep-idle-seconds" ||
+           argument == "--models-max" || argument == "--models-vram-reserve-mib" ||
+           argument == "--models-ram-reserve-mib" || argument == "--sleep-idle-seconds" ||
            argument == "--unload-idle-seconds" || argument == "--models-switch-seconds" ||
            argument == "--models-hold-seconds";
 }
@@ -360,10 +361,17 @@ std::string serve_usage_text(const char* argv0) {
            "                                holding one) by its file or directory name\n"
            "  --models-preset FILE          INI presets: [id] sections with model = PATH and\n"
            "                                options without dashes; [*] applies to all\n"
-           "  --models-max N                models loaded at once (default 1, 0 = no limit);\n"
-           "                                the least recently used idle one sleeps (with\n"
-           "                                --model-suspend) or unloads to make room. All\n"
-           "                                startup models must fit within this limit.\n"
+           "  --models-max auto|N           models loaded at once (default auto: fit models by\n"
+           "                                available GPU VRAM and host RAM; positive N also caps\n"
+           "                                the loaded count). Idle least recently used models\n"
+           "                                sleep (with --model-suspend when RAM allows) or unload\n"
+           "                                to make room. All startup models must fit together.\n"
+           "  --models-vram-reserve-mib N   router-only global free VRAM reserve per GPU in MiB\n"
+           "                                (default 1024; effective reserve is max of global and\n"
+           "                                model headroom)\n"
+           "  --models-ram-reserve-mib N    router-only global free host RAM reserve in MiB\n"
+           "                                (default 3072; effective reserve is max of global and\n"
+           "                                model headroom)\n"
            "  --no-models-autoload          a request for a model that is not loaded fails\n"
            "                                instead of loading it (?autoload=1 overrides)\n"
            "  --sleep-idle-seconds N        put a model idle for N s to sleep (needs\n"
@@ -1818,8 +1826,39 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--models-max") {
-            options.models_max = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--models-max"), "models-max"));
+            const std::string value = require_value("--models-max");
+            if (value == "auto") {
+                options.models_max          = 0;
+                options.models_memory_aware = true;
+                continue;
+            }
+            const int parsed = parse_nonnegative_int(value.c_str(), "models-max");
+            if (parsed == 0) {
+                throw std::invalid_argument(
+                    "--models-max 0 is no longer accepted. Use --models-max auto for automatic "
+                    "memory-aware sizing or a positive integer N for an additional model-count "
+                    "cap.");
+            }
+            options.models_max          = static_cast<std::uint32_t>(parsed);
+            options.models_memory_aware = true;
+            continue;
+        }
+        if (arg == "--models-vram-reserve-mib") {
+            const std::uint64_t mib =
+                parse_u64(require_value("--models-vram-reserve-mib"), "models-vram-reserve-mib");
+            if (mib > std::numeric_limits<std::uint64_t>::max() / (1ULL << 20)) {
+                throw std::invalid_argument("--models-vram-reserve-mib is out of range");
+            }
+            options.models_vram_reserve_bytes = mib << 20;
+            continue;
+        }
+        if (arg == "--models-ram-reserve-mib") {
+            const std::uint64_t mib =
+                parse_u64(require_value("--models-ram-reserve-mib"), "models-ram-reserve-mib");
+            if (mib > std::numeric_limits<std::uint64_t>::max() / (1ULL << 20)) {
+                throw std::invalid_argument("--models-ram-reserve-mib is out of range");
+            }
+            options.models_ram_reserve_bytes = mib << 20;
             continue;
         }
         if (product::switch_option(arg, "models-autoload",
@@ -2382,6 +2421,13 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         throw std::invalid_argument(
             "router mode takes its models from --models-dir / --models-preset, not an artifact "
             "path");
+    }
+    if (artifact_given &&
+        (options.models_vram_reserve_bytes.has_value() ||
+         options.models_ram_reserve_bytes.has_value())) {
+        throw std::invalid_argument(
+            "--models-vram-reserve-mib and --models-ram-reserve-mib apply only to router mode, "
+            "not a single model or per-model preset section");
     }
     if (options.sleep_idle_seconds != 0 && !options.suspend.enabled && !options.router()) {
         throw product::OptionConflict({"sleep-idle-seconds", "model-suspend"},

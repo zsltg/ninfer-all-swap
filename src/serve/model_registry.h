@@ -134,6 +134,11 @@ struct MemoryControllerHooks {
     std::function<bool(const std::exception&)> is_oom_failure;
 };
 
+// Production memory probe, Engine::estimate_load callback, and CUDA/host OOM classifier for
+// router mode. Implemented in generation_service.cpp so test targets can build ModelRegistry
+// without CUDA runtime symbols.
+[[nodiscard]] MemoryControllerHooks make_router_memory_hooks();
+
 // A service the registry starts for a model, and how it is driven. Production builds a
 // GenerationService and warms it up; tests substitute a fake.
 class ModelService {

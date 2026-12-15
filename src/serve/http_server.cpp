@@ -1236,20 +1236,36 @@ void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) 
         // Requests name the model, not its copies (--copies).
         if (!status.copy_of.empty()) { continue; }
         if (auto lease = registry_->observe(status.id)) {
-            ModelDescription description = model_description(*lease);
-            description.args             = status.arguments;
-            description.failed           = status.failed;
-            description.last_error       = status.last_error;
+            ModelDescription description        = model_description(*lease);
+            description.args                    = status.arguments;
+            description.failed                  = status.failed;
+            description.last_error              = status.last_error;
+            description.draining                = status.draining;
+            description.estimated_device_bytes  = status.estimated_device_bytes;
+            description.estimated_ram_bytes     = status.estimated_ram_bytes;
+            description.measured_device_bytes   = status.measured_device_bytes;
+            description.measured_ram_bytes      = status.measured_ram_bytes;
+            description.last_load_seconds       = status.last_load_seconds;
+            description.last_evict_seconds      = status.last_evict_seconds;
+            description.last_eviction_reason    = status.last_eviction_reason;
             models.push_back(std::move(description));
             continue;
         }
-        models.push_back(ModelDescription{.id           = status.id,
-                                          .status       = model_state_name(status.state),
-                                          .loaded_facts = false,
-                                          .args         = status.arguments,
-                                          .aliases      = status.aliases,
-                                          .failed       = status.failed,
-                                          .last_error   = status.last_error});
+        models.push_back(ModelDescription{.id                     = status.id,
+                                          .status                 = model_state_name(status.state),
+                                          .loaded_facts           = false,
+                                          .args                   = status.arguments,
+                                          .aliases                = status.aliases,
+                                          .failed                 = status.failed,
+                                          .last_error             = status.last_error,
+                                          .draining               = status.draining,
+                                          .estimated_device_bytes = status.estimated_device_bytes,
+                                          .estimated_ram_bytes    = status.estimated_ram_bytes,
+                                          .measured_device_bytes  = status.measured_device_bytes,
+                                          .measured_ram_bytes     = status.measured_ram_bytes,
+                                          .last_load_seconds      = status.last_load_seconds,
+                                          .last_evict_seconds     = status.last_evict_seconds,
+                                          .last_eviction_reason   = status.last_eviction_reason});
     }
     res.set_content(make_models_list(models, unix_time_now()), "application/json");
 }
@@ -1399,6 +1415,10 @@ void HttpServer::handle_model_resume(const httplib::Request& req, httplib::Respo
     try {
         registry_->load(*resolved);
         handle_model_residency(req, res);
+    } catch (const ModelInsufficientMemory& error) {
+        fail_residency(res, 503, "model_insufficient_memory", error.what());
+    } catch (const ModelRoomTimeout& error) {
+        fail_residency(res, 503, "model_room_timeout", error.what());
     } catch (const ModelLoadFailed& error) {
         fail_residency(res, 500, "model_residency_error", error.what());
     } catch (const std::exception& error) {
@@ -1418,21 +1438,43 @@ void HttpServer::handle_model(const httplib::Request& req, httplib::Response& re
         write_openai_error(res, error);
         return;
     }
+    const auto status = registry_->status(*resolved);
     if (auto lease = registry_->observe(*resolved)) {
-        res.set_content(make_model_object(model_description(*lease), unix_time_now()),
-                        "application/json");
+        ModelDescription description = model_description(*lease);
+        if (status) {
+            description.args                   = status->arguments;
+            description.failed                 = status->failed;
+            description.last_error             = status->last_error;
+            description.draining               = status->draining;
+            description.estimated_device_bytes = status->estimated_device_bytes;
+            description.estimated_ram_bytes    = status->estimated_ram_bytes;
+            description.measured_device_bytes  = status->measured_device_bytes;
+            description.measured_ram_bytes     = status->measured_ram_bytes;
+            description.last_load_seconds      = status->last_load_seconds;
+            description.last_evict_seconds     = status->last_evict_seconds;
+            description.last_eviction_reason   = status->last_eviction_reason;
+        }
+        res.set_content(make_model_object(description, unix_time_now()), "application/json");
         return;
     }
-    const auto status = registry_->status(*resolved);
-    res.set_content(make_model_object(ModelDescription{.id     = *resolved,
-                                                       .status = model_state_name(status->state),
-                                                       .loaded_facts = false,
-                                                       .args         = status->arguments,
-                                                       .aliases      = status->aliases,
-                                                       .failed       = status->failed,
-                                                       .last_error   = status->last_error},
-                                      unix_time_now()),
-                    "application/json");
+    res.set_content(
+        make_model_object(ModelDescription{.id                     = *resolved,
+                                           .status                 = model_state_name(status->state),
+                                           .loaded_facts           = false,
+                                           .args                   = status->arguments,
+                                           .aliases                = status->aliases,
+                                           .failed                 = status->failed,
+                                           .last_error             = status->last_error,
+                                           .draining               = status->draining,
+                                           .estimated_device_bytes = status->estimated_device_bytes,
+                                           .estimated_ram_bytes    = status->estimated_ram_bytes,
+                                           .measured_device_bytes  = status->measured_device_bytes,
+                                           .measured_ram_bytes     = status->measured_ram_bytes,
+                                           .last_load_seconds      = status->last_load_seconds,
+                                           .last_evict_seconds     = status->last_evict_seconds,
+                                           .last_eviction_reason   = status->last_eviction_reason},
+                          unix_time_now()),
+        "application/json");
 }
 
 ModelRegistry::Lease HttpServer::lease_model(std::string_view model, const httplib::Request& req,
@@ -1463,6 +1505,22 @@ ModelRegistry::Lease HttpServer::lease_model(std::string_view model, const httpl
         api.type    = "server_error";
         api.param   = "model";
         api.code    = "model_not_loaded";
+        api.message = error.what();
+        throw ApiException(std::move(api));
+    } catch (const ModelInsufficientMemory& error) {
+        ApiError api;
+        api.status  = 503;
+        api.type    = "server_error";
+        api.param   = "model";
+        api.code    = "model_insufficient_memory";
+        api.message = error.what();
+        throw ApiException(std::move(api));
+    } catch (const ModelRoomTimeout& error) {
+        ApiError api;
+        api.status  = 503;
+        api.type    = "server_error";
+        api.param   = "model";
+        api.code    = "model_room_timeout";
         api.message = error.what();
         throw ApiException(std::move(api));
     } catch (const ModelLoadFailed& error) {
@@ -1563,6 +1621,10 @@ void HttpServer::handle_models_action(const httplib::Request& req, httplib::Resp
         fail_residency(res, 409, "model_busy", error.what());
     } catch (const ModelNotLoaded& error) {
         fail_residency(res, 400, "model_not_loaded", error.what());
+    } catch (const ModelInsufficientMemory& error) {
+        fail_residency(res, 503, "model_insufficient_memory", error.what());
+    } catch (const ModelRoomTimeout& error) {
+        fail_residency(res, 503, "model_room_timeout", error.what());
     } catch (const ModelLoadFailed& error) {
         fail_residency(res, 500, "model_load_failed", error.what());
     } catch (const std::exception& error) {
