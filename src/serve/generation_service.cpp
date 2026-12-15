@@ -378,6 +378,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.media_cache_bytes        = options.media_cache_bytes;
     engine_options.media_live_bytes         = options.media_live_bytes;
     engine_options.media_preprocess_threads = options.media_preprocess_threads;
+    engine_options.memory_budget            = options.memory_budget;
     return engine_options;
 }
 

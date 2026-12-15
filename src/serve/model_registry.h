@@ -21,6 +21,9 @@
 // choose_copy picks: the one that read the most of its conversation, unless it is busier than that
 // saves.
 
+#include "runtime/engine/load_estimate.h"
+#include "runtime/engine/memory_budget.h"
+#include "runtime/engine/peak_observations.h"
 #include "serve/conversation_homes.h"
 #include "serve/generation_service.h"
 
@@ -28,7 +31,9 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -77,11 +82,24 @@ struct ModelStatusSnapshot {
     // Takes no new requests until it has made way for a waiting model.
     bool draining = false;
     std::string copy_of;
+    // Memory observability (populated when memory-aware routing or live Engine stats apply).
+    std::uint64_t estimated_device_bytes = 0;
+    std::uint64_t estimated_ram_bytes    = 0;
+    std::uint64_t measured_device_bytes  = 0;
+    std::uint64_t measured_ram_bytes     = 0;
+    double last_load_seconds             = 0.0;
+    double last_evict_seconds            = 0.0;
+    std::string last_eviction_reason;
 };
 
 struct RegistryPolicy {
-    // Loaded models at once; zero means unbounded.
+    // Loaded models at once; zero means unbounded (used with memory_aware = true for auto).
     std::uint32_t models_max = 1;
+    // When true, admit and evict models from estimated and live GPU VRAM and host RAM budgets.
+    bool memory_aware = false;
+    // Global router reserves (unset uses Engine defaults: 1 GiB per GPU, 3 GiB host RAM).
+    std::optional<std::uint64_t> vram_reserve_bytes;
+    std::optional<std::uint64_t> ram_reserve_bytes;
     bool autoload            = true;
     // Zero disables each idle transition.
     std::chrono::seconds sleep_idle{0};
@@ -92,6 +110,28 @@ struct RegistryPolicy {
     std::chrono::seconds switch_after{30};
     // A model loaded or woken less than this long ago is not drained.
     std::chrono::seconds hold_min{60};
+};
+
+// Live (or simulated, in tests) system free memory sample used by memory-aware routing.
+struct SystemMemorySample {
+    // Effective free VRAM per GPU ordinal (already clamped to Windows/WSL local budget).
+    // Empty optional value means free VRAM on that GPU could not be determined.
+    std::map<int, std::optional<std::uint64_t>> device_free_bytes;
+    std::optional<std::uint64_t> host_ram_free_bytes;
+    std::optional<std::uint64_t> host_pinned_free_bytes;
+    bool os_vram_budget_unavailable = false;
+};
+
+using MemoryProbe = std::function<SystemMemorySample(const std::vector<int>& devices)>;
+using LoadEstimator = std::function<ninfer::LoadMemoryEstimate(
+    const ModelDefinition& definition, std::optional<ninfer::EngineMemoryBudget> budget)>;
+
+struct MemoryControllerHooks {
+    MemoryProbe probe;
+    LoadEstimator estimator;
+    // Optional callback deciding whether an exception thrown by load/resume is an external
+    // memory allocation failure eligible for re-measurement and retry.
+    std::function<bool(const std::exception&)> is_oom_failure;
 };
 
 // A service the registry starts for a model, and how it is driven. Production builds a
@@ -106,6 +146,15 @@ public:
 
     // The model's Engine failed Engine-wide and never recovers: only a reload serves it again.
     [[nodiscard]] virtual bool failed() const { return false; }
+
+    // Memory-aware routing hooks (overridden by EngineModelService and simulated test services).
+    [[nodiscard]] virtual ninfer::CurrentBackingSnapshot current_backing() const { return {}; }
+    [[nodiscard]] virtual ninfer::TransitionMemoryEstimate sleep_transition() const { return {}; }
+    [[nodiscard]] virtual ninfer::TransitionMemoryEstimate wake_transition() const { return {}; }
+    [[nodiscard]] virtual ninfer::TransitionMemoryEstimate unload_transition() const { return {}; }
+    // When true before destruction of a sleeping model, prevents EngineCore from resuming on GPU
+    // to persist caches (Phase 3).
+    virtual void prepare_sleeping_eviction() {}
 };
 
 using ModelServiceFactory =
@@ -130,6 +179,25 @@ public:
 
     [[nodiscard]] bool failed() const override { return service_->has_failed(); }
 
+    [[nodiscard]] ninfer::CurrentBackingSnapshot current_backing() const override {
+        return service_->current_backing();
+    }
+
+    [[nodiscard]] ninfer::TransitionMemoryEstimate sleep_transition() const override {
+        return ninfer::runtime::build_sleep_transition(service_->memory_summary(),
+                                                       service_->residency());
+    }
+
+    [[nodiscard]] ninfer::TransitionMemoryEstimate wake_transition() const override {
+        return ninfer::runtime::build_wake_transition(service_->memory_summary(),
+                                                      service_->residency());
+    }
+
+    [[nodiscard]] ninfer::TransitionMemoryEstimate unload_transition() const override {
+        return ninfer::runtime::build_unload_transition(service_->memory_summary(),
+                                                        service_->residency());
+    }
+
 private:
     std::unique_ptr<GenerationService> service_;
 };
@@ -147,7 +215,8 @@ public:
     // `router` is router mode (several models, GET /models lists them all); single-model mode has
     // exactly one model and its copies, loaded at startup and never unloaded by policy.
     ModelRegistry(std::vector<ModelDefinition> models, RegistryPolicy policy,
-                  ModelServiceFactory factory, bool router);
+                  ModelServiceFactory factory, bool router,
+                  MemoryControllerHooks memory_hooks = {});
     ~ModelRegistry();
 
     ModelRegistry(const ModelRegistry&)            = delete;
@@ -227,9 +296,34 @@ public:
     void stop() noexcept;
 
 private:
+    enum class LoadFailureKind : std::uint8_t {
+        None,
+        LoadFailed,
+        InsufficientMemory,
+        RoomTimeout,
+    };
+
     struct LoadAttempt {
-        std::uint32_t waiters = 0;
+        std::uint32_t waiters        = 0;
+        LoadFailureKind failure_kind = LoadFailureKind::None;
         std::string failure;
+    };
+
+    struct AdmissionEntry {
+        std::size_t index = 0;
+        bool waking       = false;
+        std::vector<ninfer::runtime::DeviceMemoryDemand> device_demands;
+        ninfer::runtime::HostMemoryFootprint host_demand;
+        std::uint64_t model_vram_headroom = 0;
+        std::uint64_t model_ram_headroom  = 0;
+    };
+
+    struct DrainReservation {
+        std::size_t owner = 0;
+        std::vector<std::size_t> victims;
+        std::map<int, std::uint64_t> reserved_device_bytes;
+        std::uint64_t reserved_ram_bytes    = 0;
+        std::uint64_t reserved_pinned_bytes = 0;
     };
 
     struct Slot {
@@ -251,6 +345,18 @@ private:
         // A model with copies: their slots, this one's first. Empty for every other model.
         std::vector<std::size_t> copies;
         ConversationHomes homes;
+        // Memory-aware tracking for this slot.
+        std::optional<ninfer::LoadMemoryEstimate> last_estimate;
+        std::vector<ninfer::DeviceMemoryCeiling> guaranteed_device_peaks;
+        std::uint64_t guaranteed_ram_peak    = 0;
+        std::uint64_t guaranteed_pinned_peak = 0;
+        std::uint64_t estimated_device_bytes = 0;
+        std::uint64_t estimated_ram_bytes    = 0;
+        std::uint64_t measured_device_bytes  = 0;
+        std::uint64_t measured_ram_bytes     = 0;
+        double last_load_seconds             = 0.0;
+        double last_evict_seconds            = 0.0;
+        std::string last_eviction_reason;
     };
 
     [[nodiscard]] ModelStatusSnapshot snapshot_locked(const Slot& slot) const;
@@ -262,30 +368,45 @@ private:
     // Brings `index` to Loaded, releasing the lock while the service loads or wakes.
     void make_loaded_locked(std::unique_lock<std::mutex>& lock, std::size_t index,
                             bool respect_hold = false);
-    // Frees one loaded slot other than `keep`, waiting for one to become idle and draining a busy
-    // one after RegistryPolicy::switch_after; false on timeout.
-    bool make_room_locked(std::unique_lock<std::mutex>& lock, std::size_t keep,
-                          std::chrono::steady_clock::time_point deadline);
+    // Frees room for `keep`, waiting for idle models and draining busy ones after
+    // RegistryPolicy::switch_after. Returns the resolved EngineMemoryBudget when memory-aware
+    // routing admitted the load; throws ModelInsufficientMemory or ModelRoomTimeout on refusal.
+    std::optional<ninfer::EngineMemoryBudget>
+    make_room_locked(std::unique_lock<std::mutex>& lock, std::size_t keep,
+                     std::chrono::steady_clock::time_point deadline,
+                     const std::optional<ninfer::LoadMemoryEstimate>& cold_estimate,
+                     const std::optional<ninfer::TransitionMemoryEstimate>& wake_transition);
     bool begin_unload_locked(std::unique_lock<std::mutex>& lock, std::size_t index);
     bool put_to_sleep_locked(std::unique_lock<std::mutex>& lock, std::size_t index,
-                             bool hold = false);
-    bool unload_locked(std::unique_lock<std::mutex>& lock, std::size_t index);
+                             bool hold = false, std::string reason = {});
+    bool unload_locked(std::unique_lock<std::mutex>& lock, std::size_t index,
+                       std::string reason = {});
     void publish_locked(std::size_t index);
     void release(std::size_t index, bool use) noexcept;
     void idle_loop();
     [[nodiscard]] std::size_t loaded_count_locked() const;
+    [[nodiscard]] bool memory_routing_active() const noexcept;
+    [[nodiscard]] std::vector<int> all_tracked_devices_locked() const;
+    void refresh_slot_backing_locked(std::size_t index);
 
     const RegistryPolicy policy_;
     const ModelServiceFactory factory_;
     const bool router_;
+    const MemoryControllerHooks memory_hooks_;
+    ninfer::runtime::PeakObservationCache peak_observations_;
     std::vector<Slot> models_;
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     std::deque<ModelEvent> events_;
     std::uint64_t first_event_ = 1;
     bool stopping_             = false;
-    // One entry per router model. The first waiter gets the slot it drains.
-    std::deque<std::size_t> admissions_;
+    // One entry per router model awaiting admission (separate from the single load/wake permit).
+    std::deque<AdmissionEntry> admissions_;
+    // Single transition permit (load, wake or eviction) held only during active work, never while
+    // waiting for room.
+    std::optional<std::size_t> permit_owner_;
+    // Active drain reservation owned by at most one blocked waiter at a time.
+    std::optional<DrainReservation> drain_reservation_;
     std::thread idle_thread_;
 };
 
@@ -294,6 +415,14 @@ struct ModelUnknown : std::invalid_argument {
 };
 
 struct ModelNotLoaded : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct ModelInsufficientMemory : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct ModelRoomTimeout : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 

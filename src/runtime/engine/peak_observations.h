@@ -100,6 +100,7 @@ public:
     // A lower observation never reduces an already recorded peak.
     void record(const PeakObservationKey& key, const PeakObservation& observed,
                 const std::map<int, std::uint64_t>& context_init_overhead_bytes = {}) {
+        if (key.artifact_path.empty()) { return; }
         std::lock_guard lock(mutex_);
         PeakObservation& entry = entries_[key];
         for (const auto& [device, bytes] : observed.device_peak_bytes) {
@@ -126,6 +127,7 @@ public:
     }
 
     [[nodiscard]] std::optional<PeakObservation> find(const PeakObservationKey& key) const {
+        if (key.artifact_path.empty()) { return std::nullopt; }
         std::lock_guard lock(mutex_);
         const auto found = entries_.find(key);
         if (found == entries_.end()) { return std::nullopt; }

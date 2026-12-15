@@ -272,6 +272,9 @@ struct ServeOptions {
     bool gumbel_sampling        = false; // --gumbel-sampling (EngineOptions::gumbel_sampling)
     product::LogLevel log_level = product::LogLevel::Info;
 
+    // Runtime memory ceilings assigned by the router when admitting a model.
+    std::optional<EngineMemoryBudget> memory_budget;
+
     // Exact process argv for the server-start record. Secret-bearing option values are redacted
     // while parsing; this is provenance only and never affects execution.
     std::vector<std::string> startup_argv;

@@ -202,6 +202,9 @@ public:
     }
 
     [[nodiscard]] ninfer::MemorySummary memory_summary() const { return engine_->memory_summary(); }
+    [[nodiscard]] ninfer::CurrentBackingSnapshot current_backing() const {
+        return engine_->current_backing();
+    }
 
     [[nodiscard]] ninfer::RuntimeStats runtime_stats() const { return engine_->runtime_stats(); }
 
