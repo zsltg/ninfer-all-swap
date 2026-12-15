@@ -1,0 +1,277 @@
+#include "runtime/engine/load_estimate.h"
+#include "runtime/engine/memory_budget.h"
+
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace ninfer;
+using namespace ninfer::runtime;
+
+constexpr std::uint64_t kMiB = std::uint64_t{1} << 20;
+constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
+
+int failures = 0;
+
+void expect(bool condition, const char* message) {
+    if (condition) { return; }
+    ++failures;
+    std::cerr << "FAIL: " << message << '\n';
+}
+
+artifact::Directory make_directory(const std::string& architecture,
+                                   std::uint64_t text_bytes,
+                                   std::uint64_t expert_bytes = 0,
+                                   std::uint64_t vision_bytes = 0,
+                                   std::uint64_t mtp_bytes    = 0,
+                                   std::uint64_t ngram_bytes  = 0) {
+    artifact::Directory dir;
+    artifact::Component text;
+    text.config = artifact::Json{
+        {"architectures", artifact::Json::array({architecture})},
+        {"num_hidden_layers", 32},
+        {"num_key_value_heads", 4},
+        {"head_dim", 128},
+        {"hidden_size", 2048},
+    };
+    dir.components.emplace("text", std::move(text));
+
+    auto add_tensor = [&](std::string id, std::uint64_t bytes) {
+        if (bytes == 0) { return; }
+        dir.objects.push_back(artifact::TensorObject{.id = std::move(id), .bytes = bytes});
+    };
+    add_tensor("model.layers.0.self_attn.q_proj.weight", text_bytes);
+    add_tensor("model.layers.0.mlp.experts.0.gate_proj.weight", expert_bytes);
+    add_tensor("vision.blocks.0.attn.qkv.weight", vision_bytes);
+    add_tensor("mtp.layers.0.self_attn.q_proj.weight", mtp_bytes);
+    add_tensor("ngram.table.weight", ngram_bytes);
+    return dir;
+}
+
+void test_windows_vram_and_headroom_rules() {
+    // Windows / WSL local video memory cap.
+    expect(effective_device_free_bytes(16 * kGiB, 10 * kGiB, 4 * kGiB) == 6 * kGiB,
+           "local video memory remainder caps CUDA free bytes");
+    expect(effective_device_free_bytes(4 * kGiB, 10 * kGiB, 4 * kGiB) == 4 * kGiB,
+           "smaller CUDA free bytes wins over larger OS local budget");
+    expect(effective_device_free_bytes(8 * kGiB, 4 * kGiB, 6 * kGiB) == 0,
+           "negative OS local budget remainder clamps to zero");
+    expect(effective_device_free_bytes(8 * kGiB, std::nullopt, std::nullopt) == 8 * kGiB,
+           "unavailable OS local budget falls back to CUDA free bytes");
+
+    // Global headroom applied once across participating models.
+    expect(effective_headroom_bytes(std::nullopt, kDefaultRouterDeviceHeadroomBytes, 0) == kGiB,
+           "unset router VRAM reserve uses 1 GiB Engine default");
+    expect(effective_headroom_bytes(2 * kGiB, kDefaultRouterDeviceHeadroomBytes, 512 * kMiB) ==
+               2 * kGiB,
+           "explicit router reserve overrides smaller model headroom");
+    expect(effective_headroom_bytes(2 * kGiB, kDefaultRouterDeviceHeadroomBytes, 3 * kGiB) ==
+               3 * kGiB,
+           "larger participating model headroom acts as floor applied once");
+
+    // Unbacked commitment delta.
+    expect(unbacked_commitment_bytes(10 * kGiB, 7 * kGiB) == 3 * kGiB,
+           "unbacked commitment charges guaranteed peak minus current backing");
+    expect(unbacked_commitment_bytes(10 * kGiB, 12 * kGiB) == 0,
+           "backing above nominal peak clamps unbacked commitment to zero");
+}
+
+void test_multi_gpu_and_host_admission() {
+    const std::vector<DeviceAdmissionBudget> devices{
+        {.device = 0,
+         .live_free_bytes = 12 * kGiB,
+         .pending_unbacked_bytes = 1 * kGiB,
+         .headroom_bytes = 1 * kGiB},
+        {.device = 1,
+         .live_free_bytes = 8 * kGiB,
+         .pending_unbacked_bytes = 1 * kGiB,
+         .headroom_bytes = 1 * kGiB},
+    };
+    const HostAdmissionBudget host{
+        .live_free_ram_bytes = 20 * kGiB,
+        .pending_unbacked    = {.ram_bytes = 2 * kGiB, .pinned_bytes = 1 * kGiB},
+        .headroom_bytes      = 3 * kGiB,
+        .pin_limit_bytes     = 10 * kGiB,
+    };
+
+    // Exact boundary fit on both GPUs and host.
+    const std::vector<DeviceMemoryDemand> exact_devs{
+        {.device = 0, .additional_peak_bytes = 10 * kGiB},
+        {.device = 1, .additional_peak_bytes = 6 * kGiB},
+    };
+    auto result = assess_memory_admission(devices, host, exact_devs,
+                                          {.ram_bytes = 15 * kGiB, .pinned_bytes = 9 * kGiB});
+    expect(result.admitted(), "exact boundary fit across two GPUs, RAM and pin limit is admitted");
+
+    // One byte over on GPU 1 reports GPU 1 VRAM shortage.
+    auto over_gpu1 = exact_devs;
+    over_gpu1[1].additional_peak_bytes += 1;
+    result = assess_memory_admission(devices, host, over_gpu1,
+                                     {.ram_bytes = 1 * kGiB, .pinned_bytes = 0});
+    expect(result.failure == MemoryAdmissionFailure::Vram && result.device == 1 &&
+               result.available_bytes == 6 * kGiB && result.required_bytes == 6 * kGiB + 1,
+           "one byte over GPU 1 reports GPU 1 as the limiting device");
+
+    // Missing probe for GPU 2 refuses with VramUnavailable.
+    const std::vector<DeviceMemoryDemand> missing_gpu{
+        {.device = 2, .additional_peak_bytes = 1 * kGiB},
+    };
+    result = assess_memory_admission(devices, host, missing_gpu, {});
+    expect(result.failure == MemoryAdmissionFailure::VramUnavailable && result.device == 2,
+           "a target GPU without a live probe refuses with VramUnavailable");
+
+    // Pin limit exhausted while total RAM still has room.
+    result = assess_memory_admission(devices, host, exact_devs,
+                                     {.ram_bytes = 10 * kGiB, .pinned_bytes = 9 * kGiB + 1});
+    expect(result.failure == MemoryAdmissionFailure::PinnedMemory &&
+               result.available_bytes == 9 * kGiB && result.required_bytes == 9 * kGiB + 1,
+           "exceeding pin limit while RAM fits reports PinnedMemory");
+
+    // EngineMemoryBudget reflects headroom and pending commitments once.
+    const EngineMemoryBudget engine_budget = build_engine_memory_budget(devices, host, true);
+    expect(engine_budget.multi_model_sizing && engine_budget.host_ram_bytes == 15 * kGiB &&
+               engine_budget.host_pinned_bytes == 9 * kGiB && engine_budget.devices.size() == 2 &&
+               engine_budget.devices[0].budget_bytes == 10 * kGiB &&
+               engine_budget.devices[1].budget_bytes == 6 * kGiB,
+           "build_engine_memory_budget produces net usable ceilings once");
+}
+
+void test_artifact_estimation_and_budget_fit() {
+    const auto dir = make_directory("Qwen3_5MoeForCausalLM",
+                                    /*text_bytes=*/4 * kGiB,
+                                    /*expert_bytes=*/8 * kGiB,
+                                    /*vision_bytes=*/1 * kGiB,
+                                    /*mtp_bytes=*/512 * kMiB,
+                                    /*ngram_bytes=*/2 * kGiB);
+
+    EngineOptions options;
+    options.device                        = 0;
+    options.max_context                   = 4096;
+    options.max_concurrency               = 1;
+    options.expert_residency              = ExpertResidency::Host;
+    options.expert_cache_bytes            = 1 * kGiB;
+    options.enable_vision                 = true;
+    options.vision_residency              = VisionResidency::Overlay;
+    options.speculative.backend           = SpeculativeBackend::Mtp;
+    options.ngram_table.residency         = NgramResidency::Ram;
+    options.context_cache.host_cache_auto = true;
+    options.suspend.enabled               = true;
+    options.suspend.snapshot_memory       = SuspendSnapshotMemory::Pinned;
+
+    EngineMemoryBudget generous;
+    generous.host_ram_bytes     = 32 * kGiB;
+    generous.host_pinned_bytes  = 24 * kGiB;
+    generous.devices            = {{.device = 0, .budget_bytes = 16 * kGiB}};
+    generous.multi_model_sizing = true;
+
+    const LoadMemoryEstimate ok = estimate_artifact_load(options, dir, generous);
+    expect(ok.architecture == "Qwen3_5MoeForCausalLM" && ok.suspend_supported && ok.fits,
+           "Qwen3.5 MoE with pinned suspend and host experts fits generous budget");
+    expect(ok.devices.size() == 1 && ok.devices[0].weights_bytes == 4 * kGiB + 512 * kMiB,
+           "device weights include text core plus active MTP drafter, excluding overlay vision");
+    expect(ok.host.expert_bytes == 8 * kGiB && ok.host.ngram_table_bytes == 2 * kGiB &&
+               ok.host.kv_cache_bytes == 0 && ok.host.suspend_reserved_bytes > 0 &&
+               ok.host.suspend_additional_ram_bytes == 0,
+           "host estimate accounts for pinned experts, RAM n-gram table, pinned suspend reserve and zero auto host cache minimum");
+    expect(ok.resolved_options.memory_budget.has_value() &&
+               ok.resolved_options.memory_budget->multi_model_sizing,
+           "estimate attaches the supplied EngineMemoryBudget onto resolved_options");
+
+    // Tight VRAM budget fails fit check while still returning the resolved plan and requirements.
+    EngineMemoryBudget tight = generous;
+    tight.devices            = {{.device = 0, .budget_bytes = 2 * kGiB}};
+    const LoadMemoryEstimate refused = estimate_artifact_load(options, dir, tight);
+    expect(!refused.fits && refused.refusal_reason.find("VRAM") != std::string::npos &&
+               refused.refusal_reason.find("device 0") != std::string::npos &&
+               !refused.devices.empty() && refused.devices[0].peak_bytes > 2 * kGiB,
+           "oversized model returns fits == false with VRAM diagnostic and minimum requirements");
+
+    // Non-Qwen3.5 families report suspend_supported == false and split across multiple GPUs.
+    const auto hy4_dir = make_directory("HYV4FlashForCausalLM", 6 * kGiB, 10 * kGiB);
+    EngineOptions hy4_opts;
+    hy4_opts.devices          = {0, 1};
+    hy4_opts.tensor_split     = {2.0, 1.0};
+    hy4_opts.expert_residency = ExpertResidency::Disk;
+    hy4_opts.suspend.enabled  = true;
+    const LoadMemoryEstimate hy4 = estimate_artifact_load(hy4_opts, hy4_dir);
+    expect(!hy4.suspend_supported && hy4.devices.size() == 2 &&
+               hy4.devices[0].weights_bytes == 4 * kGiB &&
+               hy4.devices[1].weights_bytes == 2 * kGiB && hy4.host.expert_bytes == 0,
+           "Hy4-Flash splits weights by tensor_split, keeps disk experts off host RAM and disables suspend");
+}
+
+void test_live_transition_estimates() {
+    MemorySummary mem;
+    mem.device                     = 0;
+    mem.weights.capacity_bytes     = 8 * kGiB;
+    mem.sequence.capacity_bytes    = 2 * kGiB;
+    mem.workspace.capacity_bytes   = 512 * kMiB;
+    mem.host_cache_budget_bytes    = 1 * kGiB;
+
+    // Case 1: pre-reserved pinned snapshot (host_reserved_bytes > 0).
+    ResidencyStatus pinned_res;
+    pinned_res.enabled                 = true;
+    pinned_res.state                   = ModelResidency::Resident;
+    pinned_res.releasable_device_bytes = 10 * kGiB;
+    pinned_res.host_reserved_bytes     = 2 * kGiB;
+
+    const auto pinned_sleep = build_sleep_transition(mem, pinned_res);
+    expect(pinned_sleep.additional_peak_ram_bytes == 0 &&
+               pinned_sleep.additional_peak_pinned_bytes == 0 &&
+               pinned_sleep.released_devices[0].budget_bytes == 10 * kGiB &&
+               pinned_sleep.source_ram_bytes == 3 * kGiB &&
+               pinned_sleep.target_ram_bytes == 3 * kGiB,
+           "pinned suspend requires zero additional host RAM and releases GPU bytes");
+
+    pinned_res.state               = ModelResidency::Suspended;
+    pinned_res.host_snapshot_bytes = 2 * kGiB;
+    const auto pinned_wake = build_wake_transition(mem, pinned_res);
+    expect(pinned_wake.additional_peak_ram_bytes == 0 && pinned_wake.released_ram_bytes == 0 &&
+               pinned_wake.additional_peak_devices[0].budget_bytes == 10 * kGiB,
+           "pinned wake does not charge the snapshot twice and keeps pinned reservation");
+
+    // Case 2: pageable snapshot (host_reserved_bytes == 0).
+    ResidencyStatus pageable_res;
+    pageable_res.enabled                 = true;
+    pageable_res.state                   = ModelResidency::Resident;
+    pageable_res.releasable_device_bytes = 10 * kGiB;
+    pageable_res.host_snapshot_bytes     = 2 * kGiB;
+
+    const auto pageable_sleep = build_sleep_transition(mem, pageable_res);
+    expect(pageable_sleep.additional_peak_ram_bytes == 2 * kGiB &&
+               pageable_sleep.additional_peak_pinned_bytes == 0 &&
+               pageable_sleep.source_ram_bytes == 1 * kGiB &&
+               pageable_sleep.target_ram_bytes == 3 * kGiB,
+           "pageable suspend charges newly allocated pageable host RAM");
+
+    pageable_res.state = ModelResidency::Suspended;
+    const auto pageable_wake = build_wake_transition(mem, pageable_res);
+    expect(pageable_wake.source_ram_bytes == 3 * kGiB &&
+               pageable_wake.additional_peak_ram_bytes == 0 &&
+               pageable_wake.released_ram_bytes == 2 * kGiB &&
+               pageable_wake.target_ram_bytes == 1 * kGiB,
+           "pageable wake does not double-charge snapshot and credits release on completion");
+
+    const auto sleeping_unload = build_unload_transition(mem, pageable_res);
+    expect(sleeping_unload.source_devices[0].budget_bytes == 512 * kMiB &&
+               sleeping_unload.released_devices[0].budget_bytes == 512 * kMiB &&
+               sleeping_unload.released_ram_bytes == 3 * kGiB &&
+               sleeping_unload.released_pinned_bytes == 1 * kGiB,
+           "unloading a sleeper credits only retained GPU bytes plus all Engine host memory");
+}
+
+} // namespace
+
+int main() {
+    test_windows_vram_and_headroom_rules();
+    test_multi_gpu_and_host_admission();
+    test_artifact_estimation_and_budget_fit();
+    test_live_transition_estimates();
+    if (failures == 0) { std::cout << "memory budget and load estimate tests passed\n"; }
+    return failures == 0 ? 0 : 1;
+}

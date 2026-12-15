@@ -555,6 +555,30 @@ struct NgramTableOptions {
     bool disabled = false;
 };
 
+// Per-device VRAM ceiling supplied by Engine::estimate_load or the router. When engaged,
+// the Engine sizes automatic pools within `budget_bytes` without subtracting a second global
+// headroom reserve, and caps elastic caches and lazy KV backing to this ceiling.
+struct DeviceMemoryCeiling {
+    int device                 = 0;
+    std::uint64_t budget_bytes = 0;
+};
+
+// Optional host and per-device memory ceilings supplied to Engine::estimate_load and
+// EngineOptions::memory_budget. When set, the router owns global headroom and has already
+// subtracted it once from each ceiling.
+struct EngineMemoryBudget {
+    // Remaining usable host RAM ceiling for this Engine (includes pinned bytes).
+    std::optional<std::uint64_t> host_ram_bytes;
+    // Remaining usable pinned host memory ceiling when the platform reports one.
+    std::optional<std::uint64_t> host_pinned_bytes;
+    // Per-GPU usable VRAM ceilings, keyed by CUDA device ordinal.
+    std::vector<DeviceMemoryCeiling> devices;
+    // True under multi-model routing (models_max != 1): automatic KV, expert and host
+    // caches size to functional minimums for the resolved context and concurrency instead
+    // of expanding to fill all remaining free memory.
+    bool multi_model_sizing = false;
+};
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
     std::filesystem::path chat_template_path;
@@ -841,9 +865,98 @@ struct EngineOptions {
     std::vector<ControlVectorSource> control_vectors;
     // Unset steers every layer a control vector names.
     std::optional<ControlVectorLayers> control_vector_layers;
+    // Optional memory ceilings from Engine::estimate_load or the router. Unset preserves
+    // single-model sizing and internal Engine headroom behavior.
+    std::optional<EngineMemoryBudget> memory_budget;
     StartupObserver startup_observer;
     DiagnosticObserver diagnostic_observer;
     SlotAutoSaveOptions slot_auto_save;
+};
+
+// Estimated steady-state, peak and releasable VRAM on one target GPU for an Engine load.
+struct DeviceMemoryEstimate {
+    int device                           = 0;
+    std::uint64_t weights_bytes          = 0;
+    std::uint64_t kv_cache_bytes         = 0;
+    std::uint64_t recurrent_state_bytes  = 0;
+    std::uint64_t workspace_bytes        = 0;
+    std::uint64_t cuda_graph_bytes       = 0;
+    std::uint64_t expert_cache_bytes     = 0;
+    std::uint64_t steady_bytes           = 0;
+    // Additional temporary device bytes required during loading, warmup or resume.
+    std::uint64_t transient_peak_bytes   = 0;
+    // Guaranteed steady + transient peak bytes this Engine requires on this GPU.
+    std::uint64_t peak_bytes             = 0;
+    // Device bytes released on suspend (0 if the family or options cannot suspend).
+    std::uint64_t suspend_release_bytes  = 0;
+    // Device bytes retained while sleeping.
+    std::uint64_t suspend_retained_bytes = 0;
+    // Device bytes released on full unload.
+    std::uint64_t unload_release_bytes   = 0;
+};
+
+// Estimated steady-state, peak and releasable host RAM (total and pinned subset).
+struct HostMemoryEstimate {
+    std::uint64_t expert_bytes                  = 0;
+    std::uint64_t kv_cache_bytes                = 0;
+    std::uint64_t state_cache_bytes             = 0;
+    std::uint64_t ngram_table_bytes             = 0;
+    std::uint64_t pinned_buffer_bytes           = 0;
+    // Pre-reserved pinned snapshot bytes allocated at initial load when
+    // suspend.snapshot_memory == SuspendSnapshotMemory::Pinned.
+    std::uint64_t suspend_reserved_bytes        = 0;
+    std::uint64_t steady_ram_bytes              = 0;
+    std::uint64_t steady_pinned_bytes           = 0;
+    std::uint64_t transient_ram_bytes           = 0;
+    std::uint64_t transient_pinned_bytes        = 0;
+    std::uint64_t peak_ram_bytes                = 0;
+    std::uint64_t peak_pinned_bytes             = 0;
+    // Additional pageable host RAM allocated during suspend (0 when pinned snapshot was
+    // pre-reserved or suspension is disabled).
+    std::uint64_t suspend_additional_ram_bytes  = 0;
+    // Host RAM retained while sleeping (total and pinned subset).
+    std::uint64_t suspend_retained_ram_bytes    = 0;
+    std::uint64_t suspend_retained_pinned_bytes = 0;
+};
+
+// Resource transition summary for load, sleep, wake or unload decisions.
+struct TransitionMemoryEstimate {
+    std::vector<DeviceMemoryCeiling> source_devices;
+    std::vector<DeviceMemoryCeiling> target_devices;
+    std::vector<DeviceMemoryCeiling> additional_peak_devices;
+    std::vector<DeviceMemoryCeiling> released_devices;
+    std::uint64_t source_ram_bytes              = 0;
+    std::uint64_t source_pinned_bytes           = 0;
+    std::uint64_t target_ram_bytes              = 0;
+    std::uint64_t target_pinned_bytes           = 0;
+    std::uint64_t additional_peak_ram_bytes     = 0;
+    std::uint64_t additional_peak_pinned_bytes  = 0;
+    std::uint64_t released_ram_bytes            = 0;
+    std::uint64_t released_pinned_bytes         = 0;
+};
+
+// Resolved plan and minimum memory requirements returned by Engine::estimate_load.
+// Returned even when the minimum requirements exceed the supplied budget (`fits == false`).
+struct LoadMemoryEstimate {
+    // Artifact architecture name (for example "Qwen3_5ForCausalLM" or "Qwen4ExpForCausalLM").
+    std::string architecture;
+    // Normalized options that construction will use, including resolved speculation,
+    // vision, cache defaults, device list and ceilings.
+    EngineOptions resolved_options;
+    std::vector<DeviceMemoryEstimate> devices;
+    HostMemoryEstimate host;
+    TransitionMemoryEstimate load_transition;
+    // Resolved family fallback flags (for example Qwen4 host snapshots or shared pools),
+    // included in the in-process peak observation key.
+    bool host_snapshots     = false;
+    bool shared_streamed_kv = false;
+    bool shared_sparse_kv   = false;
+    bool suspend_supported  = false;
+    // True when every GPU and host requirement fits within the supplied budget (or when
+    // no budget was supplied).
+    bool fits               = true;
+    // Diagnostic explaining the limiting resource when fits == false.
+    std::string refusal_reason;
 };
 
 } // namespace ninfer

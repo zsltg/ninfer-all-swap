@@ -19,6 +19,7 @@
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/diagnostics.h"
+#include "runtime/engine/load_estimate.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/deepseek_v41_core.h"
 #include "runtime/engine/flint_core.h"
@@ -1263,6 +1264,28 @@ private:
     bool writer_stop = false;
     std::thread writer;
 };
+
+LoadMemoryEstimate Engine::estimate_load(EngineOptions options,
+                                         std::optional<EngineMemoryBudget> budget) {
+    EngineOptions resolved = prepared_engine_options(std::move(options));
+    if (resolved.speculative.backend == SpeculativeBackend::DMtp &&
+        !runtime::is_qwen4_exp_artifact(resolved.artifact_path)) {
+        throw std::invalid_argument("--spec dmtp requires Qwen4-35B-A3B");
+    }
+    if (resolved.kv_page_budget_mib && !runtime::is_inkling2_artifact(resolved.artifact_path)) {
+        throw std::invalid_argument("--kv-page-budget requires Inkling 2");
+    }
+    if (resolved.vision_adaptive_video &&
+        (!resolved.enable_vision || !runtime::is_qwen4_exp_artifact(resolved.artifact_path))) {
+        throw std::invalid_argument(
+            "--vision-adaptive-video requires --vision on Qwen4/Flash-Next");
+    }
+    std::vector<std::filesystem::path> overlays;
+    if (!resolved.loop_depth.adapter.empty()) { overlays.push_back(resolved.loop_depth.adapter); }
+    const artifact::Reader reader(resolved.artifact_path, overlays);
+    return runtime::estimate_artifact_load(std::move(resolved), reader.directory(),
+                                           std::move(budget));
+}
 
 Engine::Engine(EngineOptions options) {
     // Opt out of Windows EcoQoS CPU/timer throttling before loading or spawning worker threads.

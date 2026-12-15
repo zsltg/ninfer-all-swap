@@ -85,6 +85,15 @@ inline constexpr std::size_t kMaximumGenerationBranches = 1024;
 
 class Engine {
 public:
+    // Resolves `options` (including automatic speculation, vision, adapters, tables, cache
+    // defaults and device splits) from artifact metadata and estimates the device and host
+    // memory required to load the Engine under an optional `budget`. Returns the resolved plan
+    // and its minimum requirements even when they exceed `budget` (`fits == false`). Runs on
+    // the host without allocating model VRAM.
+    [[nodiscard]] static LoadMemoryEstimate
+    estimate_load(EngineOptions options,
+                  std::optional<EngineMemoryBudget> budget = std::nullopt);
+
     explicit Engine(EngineOptions options);
     ~Engine();
 

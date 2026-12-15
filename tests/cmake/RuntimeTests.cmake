@@ -6,6 +6,9 @@ ninfer_add_test(ninfer_host_memory_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../te
 
 ninfer_add_test(ninfer_host_admission_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_admission.cpp")
 
+ninfer_add_test(ninfer_memory_budget_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_memory_budget.cpp"
+  LIBRARIES ninfer_runtime_support ninfer::json)
+
 ninfer_add_test(ninfer_context_cost_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_context_cost.cpp"
   LIBRARIES ninfer_runtime_support ninfer::json)
 
