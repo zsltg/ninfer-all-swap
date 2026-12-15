@@ -627,10 +627,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                           static_cast<unsigned long long>(room.at(r) >> 20U));
             // Leave room for pinned growth on both the host and the adapters.
             const HostAdmissionBudget host{
-                .live_free_ram_bytes = available_host_memory_bytes().value_or(
-                    std::numeric_limits<std::uint64_t>::max()),
-                .pending_unbacked = {.ram_bytes = kGrowthMargin, .pinned_bytes = kGrowthMargin},
-                .pin_limit_bytes = pinnable_host_memory_bytes(device),
+                .live_free_ram_bytes = available_host_memory_bytes(),
+                .headroom_bytes      = kGrowthMargin,
+                .pin_headroom_bytes  = kGrowthMargin,
+                .pin_limit_bytes     = pinnable_host_memory_bytes(device),
+                .allow_unknown_ram   = true,
             };
             if (assess_host_admission(host, {all_ranks, all_ranks}).admitted()) {
                 instance->executor->keep_snapshots_in_host();

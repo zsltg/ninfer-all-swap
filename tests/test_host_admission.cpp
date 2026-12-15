@@ -30,8 +30,26 @@ void test_ram_budget() {
     expect(result.admitted(), "a peak that exactly uses RAM after claims and headroom is admitted");
 
     result = assess_host_admission(budget, {.ram_bytes = 71, .pinned_bytes = 4});
-    expect(result.failure == HostAdmissionFailure::Ram,
-           "one byte over the RAM budget reports RAM as the limit");
+    expect(result.failure == HostAdmissionFailure::Ram && result.available_bytes == 70 &&
+               result.required_bytes == 71,
+           "one byte over the RAM budget reports RAM, available and required bytes");
+
+    HostAdmissionBudget unknown_ram = budget;
+    unknown_ram.live_free_ram_bytes = std::nullopt;
+    result = assess_host_admission(unknown_ram, {.ram_bytes = 1, .pinned_bytes = 0});
+    expect(result.failure == HostAdmissionFailure::RamUnavailable && result.required_bytes == 1,
+           "an unknown RAM probe refuses admission by default");
+
+    unknown_ram.allow_unknown_ram = true;
+    unknown_ram.pin_limit_bytes   = 10;
+    unknown_ram.pending_unbacked  = {};
+    unknown_ram.pin_headroom_bytes = 4;
+    result = assess_host_admission(unknown_ram, {.ram_bytes = 6, .pinned_bytes = 6});
+    expect(result.admitted(), "allow_unknown_ram permits unknown RAM when pin limit fits");
+    result = assess_host_admission(unknown_ram, {.ram_bytes = 7, .pinned_bytes = 7});
+    expect(result.failure == HostAdmissionFailure::PinnedMemory && result.available_bytes == 6 &&
+               result.required_bytes == 7,
+           "allow_unknown_ram still enforces pin_limit_bytes and pin_headroom_bytes");
 
     auto unavailable = budget;
     unavailable.live_free_ram_bytes = 9;
@@ -59,8 +77,18 @@ void test_pin_budget() {
     expect(result.admitted(), "pending and additional pins fit the remaining pin allowance");
 
     result = assess_host_admission(budget, {.ram_bytes = 85, .pinned_bytes = 13});
-    expect(result.failure == HostAdmissionFailure::PinnedMemory,
+    expect(result.failure == HostAdmissionFailure::PinnedMemory && result.available_bytes == 12 &&
+               result.required_bytes == 13,
            "a pin shortage reports pinned memory as the limit");
+
+    budget.pin_headroom_bytes = 2;
+    result = assess_host_admission(budget, {.ram_bytes = 85, .pinned_bytes = 10});
+    expect(result.admitted(), "separate pin headroom applies to the pin allowance");
+    result = assess_host_admission(budget, {.ram_bytes = 85, .pinned_bytes = 11});
+    expect(result.failure == HostAdmissionFailure::PinnedMemory && result.available_bytes == 10 &&
+               result.required_bytes == 11,
+           "pin headroom reduces remaining pinned allowance without altering pending claims");
+    budget.pin_headroom_bytes = 0;
 
     budget.pin_limit_bytes = 7;
     result = assess_host_admission(budget, {.ram_bytes = 0, .pinned_bytes = 0});
