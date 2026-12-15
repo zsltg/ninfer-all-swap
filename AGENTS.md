@@ -333,3 +333,5 @@ Compilation needs no GPU. Executing CUDA tests, benchmarks or perplexity runs ne
 
 Create commits only when requested. Commit subjects follow the
 [tests and tooling rules](CONTRIBUTING.md#tests-and-tooling).
+
+For every commit, follow the [orchestrator attribution rule](.agents/commits.md).
