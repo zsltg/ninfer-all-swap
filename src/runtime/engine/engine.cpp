@@ -1955,6 +1955,17 @@ ResidencyStatus Engine::residency() const {
         impl_->core);
 }
 
+CurrentBackingSnapshot Engine::current_backing() const {
+    const MemorySummary memory       = memory_summary();
+    const ResidencyStatus status     = residency();
+    const TransitionMemoryEstimate u = runtime::build_unload_transition(memory, status);
+    return CurrentBackingSnapshot{
+        .devices      = u.source_devices,
+        .ram_bytes    = u.source_ram_bytes,
+        .pinned_bytes = u.source_pinned_bytes,
+    };
+}
+
 void Engine::stop() noexcept {
     if (impl_ != nullptr) { impl_->stop(); }
 }

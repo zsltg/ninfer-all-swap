@@ -935,6 +935,14 @@ struct TransitionMemoryEstimate {
     std::uint64_t released_pinned_bytes         = 0;
 };
 
+// Snapshot of an Engine's currently backed device and host memory, sampled before probing
+// live free VRAM and RAM so unbacked commitments never open an under-counted gap.
+struct CurrentBackingSnapshot {
+    std::vector<DeviceMemoryCeiling> devices;
+    std::uint64_t ram_bytes    = 0;
+    std::uint64_t pinned_bytes = 0;
+};
+
 // Resolved plan and minimum memory requirements returned by Engine::estimate_load.
 // Returned even when the minimum requirements exceed the supplied budget (`fits == false`).
 struct LoadMemoryEstimate {

@@ -72,6 +72,7 @@ struct EngineOptions;
 struct DeviceMemoryEstimate;
 struct HostMemoryEstimate;
 struct TransitionMemoryEstimate;
+struct CurrentBackingSnapshot;
 struct LoadMemoryEstimate;
 
 // ninfer/request.h
