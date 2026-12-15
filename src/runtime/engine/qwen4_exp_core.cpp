@@ -40,6 +40,7 @@
 #include "runtime/engine/worker_recovery.h"
 #include "runtime/engine/effective_thinking_budget.h"
 #include "runtime/engine/generation_budget.h"
+#include "runtime/engine/host_admission.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/model_instance.h"
@@ -58,6 +59,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -623,11 +625,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                           family.c_str(), executor.sequences,
                           static_cast<unsigned long long>(need >> 20U), r,
                           static_cast<unsigned long long>(room.at(r) >> 20U));
-            std::optional<std::uint64_t> host = available_host_memory_bytes();
-            if (const auto pinnable = pinnable_host_memory_bytes(device)) {
-                host = host ? std::min(*host, *pinnable) : *pinnable;
-            }
-            if (!host || *host >= all_ranks + kGrowthMargin) {
+            // Leave room for pinned growth on both the host and the adapters.
+            const HostAdmissionBudget host{
+                .live_free_ram_bytes = available_host_memory_bytes().value_or(
+                    std::numeric_limits<std::uint64_t>::max()),
+                .pending_unbacked = {.ram_bytes = kGrowthMargin, .pinned_bytes = kGrowthMargin},
+                .pin_limit_bytes = pinnable_host_memory_bytes(device),
+            };
+            if (assess_host_admission(host, {all_ranks, all_ranks}).admitted()) {
                 instance->executor->keep_snapshots_in_host();
                 publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                    "%s; they stay in pinned host memory (%llu MiB)", what,
