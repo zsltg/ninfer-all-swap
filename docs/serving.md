@@ -343,6 +343,9 @@ loaded is loaded first, or woken when it sleeps, unless `--no-models-autoload` i
 `?autoload=0|1` overrides it; `--models-autoload` names the default); the request then fails with
 503 `model_not_loaded`. An unknown name
 is a 404 `model_not_found`, and a failed load a 503 `model_load_failed`.
+If several requests wait for the same load or wake and it fails, they receive
+the same failure. A later request can retry. The ten-minute wait for room
+does not limit how long callers wait for a load or wake already in progress.
 
 To make room, the least recently used model without requests in flight goes to sleep when it was
 started with [`--model-suspend`](#model-suspend), and is unloaded otherwise. A sleeping model keeps

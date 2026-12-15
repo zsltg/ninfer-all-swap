@@ -70,6 +70,8 @@ struct ModelStatusSnapshot {
     bool failed = false;
     std::string last_error;
     std::uint32_t leases = 0;
+    // Requests waiting for the current load or wake operation.
+    std::uint32_t load_waiters = 0;
     std::chrono::steady_clock::time_point last_used{};
     bool held = false;
     // Takes no new requests until it has made way for a waiting model.
@@ -225,10 +227,17 @@ public:
     void stop() noexcept;
 
 private:
+    struct LoadAttempt {
+        std::uint32_t waiters = 0;
+        std::string failure;
+    };
+
     struct Slot {
         ModelDefinition definition;
         ModelState state = ModelState::Unloaded;
         std::unique_ptr<ModelService> service;
+        // Waiters keep this result after the slot becomes retryable.
+        std::shared_ptr<LoadAttempt> load_attempt;
         std::uint32_t leases = 0;
         // The leases that are requests' (Lease::use_).
         std::uint32_t requests = 0;

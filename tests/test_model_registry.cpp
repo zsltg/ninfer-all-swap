@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -43,10 +44,25 @@ struct Journal {
     std::map<std::string, std::atomic<bool>> failing;
 };
 
+struct FirstAttemptGate {
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::atomic<int> calls{0};
+
+    void fail_first() {
+        if (++calls != 1) { return; }
+        entered.set_value();
+        release.get_future().wait();
+        throw std::runtime_error("controlled load failure");
+    }
+};
+
 class FakeService final : public ModelService {
 public:
-    FakeService(std::string id, bool suspendable, Journal& journal)
-        : id_(std::move(id)), suspendable_(suspendable), journal_(journal) {
+    FakeService(std::string id, bool suspendable, Journal& journal,
+                FirstAttemptGate* resume_gate = nullptr)
+        : id_(std::move(id)), suspendable_(suspendable), journal_(journal),
+          resume_gate_(resume_gate) {
         journal_.calls.push_back("load " + id_);
         ++journal_.alive[id_];
     }
@@ -62,7 +78,10 @@ public:
 
     void suspend() override { journal_.calls.push_back("sleep " + id_); }
 
-    void resume() override { journal_.calls.push_back("wake " + id_); }
+    void resume() override {
+        journal_.calls.push_back("wake " + id_);
+        if (resume_gate_ != nullptr) { resume_gate_->fail_first(); }
+    }
 
     bool failed() const override {
         const auto found = journal_.failing.find(id_);
@@ -73,6 +92,7 @@ private:
     std::string id_;
     bool suspendable_;
     Journal& journal_;
+    FirstAttemptGate* resume_gate_;
 };
 
 ModelDefinition model(std::string id, std::vector<std::string> aliases = {}) {
@@ -336,6 +356,62 @@ void failed_model_reloads() {
            "the next request loads the failed model again");
 }
 
+void waiting_requests_share_load_failure(bool waking) {
+    Journal journal;
+    FirstAttemptGate gate;
+    std::atomic<int> factory_calls{0};
+    RegistryPolicy policy;
+    ModelRegistry registry(
+        {model("a")}, policy,
+        [&](const ModelDefinition& definition) {
+            ++factory_calls;
+            if (!waking) { gate.fail_first(); }
+            return std::make_unique<FakeService>(definition.id, true, journal,
+                                                 waking ? &gate : nullptr);
+        },
+        true);
+    if (waking) {
+        registry.load("a");
+        registry.sleep("a");
+    }
+
+    const auto request = [&](std::string& error) {
+        try {
+            auto lease = registry.acquire("a");
+        } catch (const std::exception& failure) { error = failure.what(); }
+    };
+    std::string first_error;
+    std::thread first([&] { request(first_error); });
+    expect(gate.entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+           waking ? "the fake wake reached its failure gate" :
+                    "the fake cold load reached its failure gate");
+
+    std::string second_error;
+    std::thread second([&] { request(second_error); });
+    expect(wait_for([&] { return registry.status("a")->load_waiters == 1; }, std::chrono::seconds(5)),
+           "the second request joined the active load or wake");
+    gate.release.set_value();
+    first.join();
+    second.join();
+
+    expect(!first_error.empty() && first_error == second_error &&
+               first_error.find("controlled load failure") != std::string::npos,
+           waking ? "requests waiting on one wake share its failure" :
+                    "requests waiting on one cold load share its failure");
+    expect(gate.calls == 1,
+           "a request already waiting does not start an automatic retry");
+    {
+        auto retry = registry.acquire("a");
+        expect(state_of(registry, "a") == ModelState::Loaded,
+               "a later independent request retries the failed operation");
+    }
+    expect(gate.calls == 2,
+           "the later independent request starts exactly one new operation");
+    if (!waking) {
+        expect(factory_calls == 2, "the cold load factory runs once per operation");
+    }
+}
+
 void single_model_mode() {
     Journal journal;
     ModelRegistry registry({model("only")}, RegistryPolicy{}, factory(journal), false);
@@ -515,6 +591,8 @@ int main() {
         idle_sleep_and_events();
         observing_is_not_use();
         failed_model_reloads();
+        waiting_requests_share_load_failure(false);
+        waiting_requests_share_load_failure(true);
         single_model_mode();
         copies_of_one_model();
         conversation_prefixes();

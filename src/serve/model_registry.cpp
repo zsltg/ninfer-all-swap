@@ -324,22 +324,33 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
         Slot& slot = models_[index];
         if (stopping_) { throw ModelLoadFailed("the server is stopping"); }
         if (slot.state == ModelState::Loaded) { return; }
-        if (slot.state == ModelState::Loading || slot.state == ModelState::Unloading) {
+        if (slot.state == ModelState::Loading) {
+            const std::shared_ptr<LoadAttempt> attempt = slot.load_attempt;
+            ++attempt->waiters;
+            changed_.wait(lock, [&] { return slot.load_attempt != attempt || stopping_; });
+            --attempt->waiters;
+            if (stopping_) { throw ModelLoadFailed("the server is stopping"); }
+            if (!attempt->failure.empty()) { throw ModelLoadFailed(attempt->failure); }
+            continue;
+        }
+        if (slot.state == ModelState::Unloading) {
             if (changed_.wait_until(lock, deadline) == std::cv_status::timeout) {
                 throw ModelLoadFailed("model '" + slot.definition.id + "' did not become ready");
             }
             continue;
         }
-        const bool waking = slot.state == ModelState::Sleeping;
         if (!make_room_locked(lock, index, deadline)) {
             throw ModelLoadFailed("no room to load model '" + slot.definition.id +
                                   "': every loaded model is busy");
         }
         if (slot.state != ModelState::Unloaded && slot.state != ModelState::Sleeping) { continue; }
+        const bool waking = slot.state == ModelState::Sleeping;
+        const ModelDefinition definition = slot.definition;
+        const auto attempt = std::make_shared<LoadAttempt>();
+        slot.load_attempt = attempt;
         slot.state = ModelState::Loading;
         publish_locked(index);
         ModelService* const sleeping     = waking ? slot.service.get() : nullptr;
-        const ModelDefinition definition = slot.definition;
         lock.unlock();
         std::unique_ptr<ModelService> created;
         std::exception_ptr failure;
@@ -352,17 +363,20 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
         } catch (...) { failure = std::current_exception(); }
         lock.lock();
         Slot& done = models_[index];
+        done.load_attempt.reset();
         if (failure) {
             done.state  = waking ? ModelState::Sleeping : ModelState::Unloaded;
             done.failed = true;
             try {
                 std::rethrow_exception(failure);
-            } catch (const std::exception& error) { done.last_error = error.what(); } catch (...) {
+            } catch (const std::exception& error) {
+                done.last_error = error.what();
+            } catch (...) {
                 done.last_error = "unknown error";
             }
+            attempt->failure = "model '" + definition.id + "' failed to load: " + done.last_error;
             publish_locked(index);
-            throw ModelLoadFailed("model '" + definition.id +
-                                  "' failed to load: " + done.last_error);
+            throw ModelLoadFailed(attempt->failure);
         }
         if (created) { done.service = std::move(created); }
         done.state  = ModelState::Loaded;
@@ -488,6 +502,7 @@ ModelStatusSnapshot ModelRegistry::snapshot_locked(const Slot& slot) const {
                                .failed     = slot.failed,
                                .last_error = slot.last_error,
                                .leases     = slot.leases,
+                               .load_waiters = slot.load_attempt ? slot.load_attempt->waiters : 0,
                                .last_used  = slot.last_used,
                                .held       = slot.held,
                                .draining   = slot.draining,
