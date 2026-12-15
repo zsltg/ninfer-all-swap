@@ -542,7 +542,20 @@ void ModelRegistry::load_startup_models() {
             }
         }
     }
-    for (const std::string& id : startup) { load(id); }
+    if (!router_) {
+        // Load each copy by its exact id. A request can route to another copy.
+        for (const std::string& id : startup) { load(id); }
+        return;
+    }
+    if (policy_.models_max != 0 && startup.size() > policy_.models_max) {
+        throw ModelLoadFailed("the preset requests " + std::to_string(startup.size()) +
+                              " startup models but --models-max permits only " +
+                              std::to_string(policy_.models_max));
+    }
+    // Keep earlier models out of idle expiry until the last warmup finishes.
+    std::vector<Lease> group;
+    group.reserve(startup.size());
+    for (const std::string& id : startup) { group.push_back(acquire(id, true)); }
 }
 
 void ModelRegistry::idle_loop() {

@@ -333,6 +333,10 @@ starts one server process per model, every model here is an Engine in the one pr
   configured exactly as a single-model server started with those options would be, except that the
   host, port and API key are the router's.
 
+All models marked `load-on-startup` must fit together. If their count exceeds a positive
+`--models-max`, the router fails before it loads the first model. Idle timers apply after
+the group finishes loading. Disabling autoload still permits explicit startup loads.
+
 A request names its model in the body's `model` field (POST) or in the `model` query parameter
 (GET); a request that names none gets the most recently used loaded model. A model that is not
 loaded is loaded first, or woken when it sleeps, unless `--no-models-autoload` is set (per request,

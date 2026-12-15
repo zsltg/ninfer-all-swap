@@ -94,6 +94,32 @@ ModelState state_of(const ModelRegistry& registry, const std::string& id) {
     return registry.status(id)->state;
 }
 
+void startup_group() {
+    auto a = model("a");
+    auto b = model("b");
+    a.load_on_startup = b.load_on_startup = true;
+    Journal journal;
+    RegistryPolicy policy;
+    policy.models_max = 1;
+    {
+        ModelRegistry registry({a, b}, policy, factory(journal), true);
+        bool refused = false;
+        try {
+            registry.load_startup_models();
+        } catch (const ModelLoadFailed&) { refused = true; }
+        expect(refused && journal.calls.empty(),
+               "an impossible startup group fails before loading any model");
+    }
+    policy.models_max = 2;
+    policy.autoload  = false;
+    ModelRegistry registry({a, model("lazy"), b}, policy, factory(journal), true);
+    registry.load_startup_models();
+    expect(state_of(registry, "a") == ModelState::Loaded &&
+               state_of(registry, "b") == ModelState::Loaded &&
+               state_of(registry, "lazy") == ModelState::Unloaded,
+           "startup keeps every requested model resident with autoload disabled");
+}
+
 void lifecycle_under_one_slot() {
     Journal journal;
     RegistryPolicy policy;
@@ -481,6 +507,7 @@ device-profile = off
 
 int main() {
     try {
+        startup_group();
         lifecycle_under_one_slot();
         leases_hold_models();
         busy_model_makes_way();
