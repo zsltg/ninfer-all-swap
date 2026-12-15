@@ -318,12 +318,74 @@ void test_qwen4_fallback_sequence() {
            "Qwen4 keeps unshared KV pools under tensor parallelism");
 }
 
+void test_exact_limit_and_one_byte_below() {
+    // Headroom applies once: max(global, model) = 2 GiB VRAM, 3 GiB RAM.
+    const std::uint64_t hr_vram = effective_headroom_bytes(
+        std::optional<std::uint64_t>{1 * kGiB}, kDefaultRouterDeviceHeadroomBytes, 2 * kGiB);
+    const std::uint64_t hr_ram = effective_headroom_bytes(
+        std::nullopt, kDefaultRouterHostHeadroomBytes, 1 * kGiB);
+    expect(hr_vram == 2 * kGiB && hr_ram == 3 * kGiB,
+           "headroom applies once using max(global, model)");
+
+    const std::vector<DeviceMemoryDemand> dev_demand{{.device = 0, .additional_peak_bytes = 6 * kGiB}};
+    const HostMemoryFootprint host_demand{.ram_bytes = 4 * kGiB, .pinned_bytes = 2 * kGiB};
+
+    // Exact boundary: 8 GiB free VRAM (6 + 2), 7 GiB free RAM (4 + 3), 2 GiB pin limit.
+    const std::vector<DeviceAdmissionBudget> exact_dev{
+        {.device = 0, .live_free_bytes = 8 * kGiB, .pending_unbacked_bytes = 0, .headroom_bytes = hr_vram}};
+    const HostAdmissionBudget exact_host{
+        .live_free_ram_bytes = 7 * kGiB,
+        .headroom_bytes      = hr_ram,
+        .pin_limit_bytes     = 2 * kGiB,
+        .allow_unknown_ram   = false};
+    expect(assess_memory_admission(exact_dev, exact_host, dev_demand, host_demand).admitted(),
+           "exact VRAM, RAM, and pinned boundary must be admitted");
+
+    // One byte below VRAM limit.
+    auto vram_short = exact_dev;
+    *vram_short[0].live_free_bytes -= 1;
+    expect(assess_memory_admission(vram_short, exact_host, dev_demand, host_demand).failure ==
+               MemoryAdmissionFailure::Vram,
+           "one byte below VRAM limit must fail with Vram");
+
+    // One byte below RAM limit.
+    auto ram_short = exact_host;
+    *ram_short.live_free_ram_bytes -= 1;
+    expect(assess_memory_admission(exact_dev, ram_short, dev_demand, host_demand).failure ==
+               MemoryAdmissionFailure::Ram,
+           "one byte below RAM limit must fail with Ram");
+
+    // One byte below pinned limit.
+    auto pin_short = exact_host;
+    *pin_short.pin_limit_bytes -= 1;
+    expect(assess_memory_admission(exact_dev, pin_short, dev_demand, host_demand).failure ==
+               MemoryAdmissionFailure::PinnedMemory,
+           "one byte below pinned limit must fail with PinnedMemory");
+
+    // Explicit vs automatic pool fit boundary on an artifact estimate.
+    const auto dir = make_directory("Qwen3_5ForCausalLM", 4 * kGiB, 0);
+    EngineOptions auto_opts;
+    auto_opts.device      = 0;
+    auto_opts.kv_capacity = KvCapacityPolicy::automatic(1 * kGiB);
+    const LoadMemoryEstimate auto_est = estimate_artifact_load(auto_opts, dir);
+    EngineMemoryBudget exact_budget;
+    exact_budget.host_ram_bytes     = auto_est.host.peak_ram_bytes;
+    exact_budget.devices            = {{.device = 0, .budget_bytes = auto_est.devices[0].peak_bytes}};
+    exact_budget.multi_model_sizing = true;
+    expect(estimate_artifact_load(auto_opts, dir, exact_budget).fits,
+           "automatic pool fits at exact peak byte budget");
+    exact_budget.devices[0].budget_bytes -= 1;
+    expect(!estimate_artifact_load(auto_opts, dir, exact_budget).fits,
+           "automatic pool refuses one byte below peak budget");
+}
+
 int main() {
     test_windows_vram_and_headroom_rules();
     test_multi_gpu_and_host_admission();
     test_artifact_estimation_and_budget_fit();
     test_qwen4_fallback_sequence();
     test_live_transition_estimates();
+    test_exact_limit_and_one_byte_below();
     if (failures == 0) { std::cout << "memory budget and load estimate tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }

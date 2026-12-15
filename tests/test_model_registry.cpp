@@ -941,12 +941,15 @@ constexpr std::uint64_t kMiB = std::uint64_t{1} << 20;
 constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
 
 struct SimModelSpec {
-    int device                  = 0;
-    std::uint64_t vram_bytes    = 0;
-    std::uint64_t ram_bytes     = 0;
-    std::uint64_t pinned_bytes  = 0;
-    bool suspendable            = true;
-    std::uint64_t snapshot_bytes = 0; // pageable snapshot bytes allocated on suspend
+    int device                        = 0;
+    std::uint64_t vram_bytes          = 0; // guaranteed peak VRAM
+    std::uint64_t initial_vram_bytes  = 0; // if > 0 and < vram_bytes, starts partially backed (KV grows later)
+    std::uint64_t ram_bytes           = 0;
+    std::uint64_t pinned_bytes        = 0;
+    bool suspendable                  = true;
+    bool fail_suspend                 = false;
+    std::uint64_t snapshot_bytes      = 0; // pageable snapshot bytes allocated on suspend
+    std::chrono::milliseconds unload_delay{0};
 };
 
 struct SimMemory {
@@ -994,15 +997,17 @@ struct SimMemory {
 class SimService final : public ModelService {
 public:
     SimService(std::string id, SimModelSpec spec, SimMemory& mem, Journal& journal)
-        : id_(std::move(id)), spec_(spec), mem_(mem), journal_(journal) {
-        mem_.take_vram(spec_.device, spec_.vram_bytes);
+        : id_(std::move(id)), spec_(spec), mem_(mem), journal_(journal),
+          backed_vram_(spec_.initial_vram_bytes > 0 ? spec_.initial_vram_bytes : spec_.vram_bytes) {
+        mem_.take_vram(spec_.device, backed_vram_);
         mem_.take_host(spec_.ram_bytes, spec_.pinned_bytes);
         journal_.record("load " + id_);
         journal_.adjust_alive(id_, 1);
     }
 
     ~SimService() override {
-        if (!sleeping_) { mem_.give_vram(spec_.device, spec_.vram_bytes); }
+        if (spec_.unload_delay.count() > 0) { std::this_thread::sleep_for(spec_.unload_delay); }
+        if (!sleeping_) { mem_.give_vram(spec_.device, backed_vram_); }
         mem_.give_host(spec_.ram_bytes + (sleeping_ ? spec_.snapshot_bytes : 0ULL),
                        spec_.pinned_bytes);
         journal_.record("unload " + id_);
@@ -1014,15 +1019,16 @@ public:
 
     void suspend() override {
         if (sleeping_) { return; }
+        if (spec_.fail_suspend) { throw std::runtime_error("simulated suspend failure"); }
         mem_.take_host(spec_.snapshot_bytes, 0);
-        mem_.give_vram(spec_.device, spec_.vram_bytes);
+        mem_.give_vram(spec_.device, backed_vram_);
         sleeping_ = true;
         journal_.record("sleep " + id_);
     }
 
     void resume() override {
         if (!sleeping_) { return; }
-        mem_.take_vram(spec_.device, spec_.vram_bytes);
+        mem_.take_vram(spec_.device, backed_vram_);
         mem_.give_host(spec_.snapshot_bytes, 0);
         sleeping_ = false;
         journal_.record("wake " + id_);
@@ -1034,15 +1040,15 @@ public:
     }
 
     ninfer::CurrentBackingSnapshot current_backing() const override {
-        return {.devices      = {{.device = spec_.device,
-                                  .budget_bytes = sleeping_ ? 0ULL : spec_.vram_bytes}},
+        return {.devices      = {{.device       = spec_.device,
+                                  .budget_bytes = sleeping_ ? 0ULL : backed_vram_}},
                 .ram_bytes    = spec_.ram_bytes + (sleeping_ ? spec_.snapshot_bytes : 0ULL),
                 .pinned_bytes = spec_.pinned_bytes};
     }
 
     ninfer::TransitionMemoryEstimate sleep_transition() const override {
         ninfer::TransitionMemoryEstimate t;
-        t.released_devices           = {{.device = spec_.device, .budget_bytes = spec_.vram_bytes}};
+        t.released_devices           = {{.device = spec_.device, .budget_bytes = backed_vram_}};
         t.additional_peak_ram_bytes  = spec_.snapshot_bytes;
         t.target_ram_bytes           = spec_.ram_bytes + spec_.snapshot_bytes;
         t.source_ram_bytes           = spec_.ram_bytes;
@@ -1053,7 +1059,7 @@ public:
 
     ninfer::TransitionMemoryEstimate wake_transition() const override {
         ninfer::TransitionMemoryEstimate t;
-        t.additional_peak_devices = {{.device = spec_.device, .budget_bytes = spec_.vram_bytes}};
+        t.additional_peak_devices = {{.device = spec_.device, .budget_bytes = backed_vram_}};
         t.source_ram_bytes        = spec_.ram_bytes + spec_.snapshot_bytes;
         t.released_ram_bytes      = spec_.snapshot_bytes;
         t.target_ram_bytes        = spec_.ram_bytes;
@@ -1065,7 +1071,7 @@ public:
     ninfer::TransitionMemoryEstimate unload_transition() const override {
         ninfer::TransitionMemoryEstimate t;
         t.released_devices      = {{.device       = spec_.device,
-                                    .budget_bytes = sleeping_ ? 0ULL : spec_.vram_bytes}};
+                                    .budget_bytes = sleeping_ ? 0ULL : backed_vram_}};
         t.released_ram_bytes    = spec_.ram_bytes + (sleeping_ ? spec_.snapshot_bytes : 0ULL);
         t.released_pinned_bytes = spec_.pinned_bytes;
         return t;
@@ -1076,7 +1082,8 @@ private:
     SimModelSpec spec_;
     SimMemory& mem_;
     Journal& journal_;
-    bool sleeping_ = false;
+    std::uint64_t backed_vram_ = 0;
+    bool sleeping_             = false;
 };
 
 LoadEstimator sim_estimator(const std::map<std::string, SimModelSpec>& specs) {
@@ -1361,6 +1368,278 @@ void memory_oom_retry_and_startup_group_budget() {
     }
 }
 
+void memory_simultaneous_loads_failed_retry_and_repeated_cycles() {
+    Journal journal;
+    SimMemory mem;
+    mem.free_vram[0] = 15 * kGiB; // 14 GiB usable
+    mem.free_ram     = 20 * kGiB; // 17 GiB usable
+    mem.free_pinned  = 16 * kGiB;
+    const std::map<std::string, SimModelSpec> specs{
+        {"a", {.device = 0, .vram_bytes = 6 * kGiB, .ram_bytes = 1 * kGiB, .pinned_bytes = 1 * kGiB, .suspendable = false}},
+        {"b", {.device = 0, .vram_bytes = 6 * kGiB, .ram_bytes = 1 * kGiB, .pinned_bytes = 1 * kGiB, .suspendable = false}},
+        {"c", {.device = 0, .vram_bytes = 6 * kGiB, .ram_bytes = 1 * kGiB, .pinned_bytes = 1 * kGiB, .suspendable = false}},
+        {"flaky", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 1 * kGiB, .pinned_bytes = 0, .suspendable = false}},
+    };
+    std::atomic<int> active_loads{0};
+    std::atomic<int> max_concurrent_loads{0};
+    std::atomic<int> flaky_attempts{0};
+
+    RegistryPolicy policy;
+    policy.models_max   = 0;
+    policy.memory_aware = true;
+    ModelRegistry registry(
+        {model("a"), model("b"), model("c"), model("flaky")}, policy,
+        [&](const ModelDefinition& def) {
+            const int cur = ++active_loads;
+            int prev      = max_concurrent_loads.load();
+            while (cur > prev && !max_concurrent_loads.compare_exchange_weak(prev, cur)) {}
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            --active_loads;
+            if (def.id == "flaky" && ++flaky_attempts == 1) {
+                throw std::runtime_error("transient load failure");
+            }
+            return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+        },
+        true,
+        {.probe = [&](const auto& devs) { return mem.probe(devs); },
+         .estimator = sim_estimator(specs)});
+
+    // Simultaneous cold loads of A and B run one at a time without duplicate allocations.
+    auto fa = std::async(std::launch::async, [&] { return registry.acquire("a"); });
+    auto fb = std::async(std::launch::async, [&] { return registry.acquire("b"); });
+    auto la = fa.get();
+    auto lb = fb.get();
+    expect(max_concurrent_loads.load() == 1 && state_of(registry, "a") == ModelState::Loaded &&
+               state_of(registry, "b") == ModelState::Loaded,
+           "simultaneous cold loads in memory-aware mode serialize cleanly");
+    const std::size_t calls_after_ab = journal.snapshot_calls().size();
+    { auto la2 = registry.acquire("a"); }
+    expect(journal.snapshot_calls().size() == calls_after_ab,
+           "requesting a resident model twice reuses the first load");
+    la = {};
+    lb = {};
+
+    // Repeated load and eviction cycles stay bounded with zero simulated leak.
+    for (int cycle = 0; cycle < 12; ++cycle) {
+        const char* id = (cycle % 3 == 0) ? "a" : (cycle % 3 == 1 ? "b" : "c");
+        auto lease     = registry.acquire(id);
+        expect(state_of(registry, id) == ModelState::Loaded, "cycled model loads");
+    }
+    registry.unload("a");
+    registry.unload("b");
+    registry.unload("c");
+    expect(mem.free_vram[0] == 15 * kGiB && mem.free_ram == 20 * kGiB &&
+               *mem.free_pinned == 16 * kGiB,
+           "repeated load and eviction cycles return VRAM, RAM, and pinned memory cleanly");
+
+    // Failed load releases reservations and allows a later retry to succeed.
+    bool failed_once = false;
+    try {
+        (void)registry.acquire("flaky");
+    } catch (const ModelLoadFailed&) { failed_once = true; }
+    expect(failed_once && registry.status("flaky")->failed &&
+               state_of(registry, "flaky") == ModelState::Unloaded,
+           "failed cold load marks slot failed and stays unloaded");
+    {
+        auto retry = registry.acquire("flaky");
+        expect(state_of(registry, "flaky") == ModelState::Loaded &&
+                   !registry.status("flaky")->failed,
+               "later retry after failed load succeeds and clears failure flag");
+    }
+}
+
+void memory_unbacked_kv_growth_and_pinned_only_shortage() {
+    // 1. Unbacked KV growth: Model A guarantees 8 GiB peak but backs only 4 GiB initially.
+    // Free VRAM is 13 GiB (12 GiB usable). After A loads, live free is 9 GiB (8 GiB usable),
+    // MINUS A's 4 GiB unbacked KV growth commitment = only 4 GiB usable left!
+    // Model B (6 GiB) MUST evict A instead of stealing A's KV growth room; Model C (4 GiB) fits!
+    {
+        Journal journal;
+        SimMemory mem;
+        mem.free_vram[0] = 13 * kGiB; // 12 GiB usable
+        mem.free_ram     = 20 * kGiB;
+        const std::map<std::string, SimModelSpec> specs{
+            {"a", {.device = 0, .vram_bytes = 8 * kGiB, .initial_vram_bytes = 4 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = false}},
+            {"c", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = false}},
+            {"b", {.device = 0, .vram_bytes = 6 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = false}},
+        };
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        ModelRegistry reg(
+            {model("a"), model("c"), model("b")}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        { auto la = reg.acquire("a"); }
+        // C (4 GiB) fits beside A's 8 GiB guaranteed peak (4 + 8 == 12 GiB usable).
+        {
+            auto lc = reg.acquire("c");
+            expect(state_of(reg, "a") == ModelState::Loaded &&
+                       state_of(reg, "c") == ModelState::Loaded,
+                   "second model fits within remaining VRAM after accounting for unbacked KV growth");
+            // Simulate A growing KV by its remaining 4 GiB: stays >= 1 GiB reserve!
+            mem.take_vram(0, 4 * kGiB);
+            expect(mem.free_vram[0] >= 1 * kGiB,
+                   "A grows to its full guaranteed KV peak without breaching VRAM reserve");
+            mem.give_vram(0, 4 * kGiB);
+        }
+        reg.unload("c");
+        // B (6 GiB) exceeds 4 GiB usable left after A's unbacked commitment -> must evict A!
+        {
+            auto lb = reg.acquire("b");
+            expect(state_of(reg, "a") == ModelState::Unloaded &&
+                       state_of(reg, "b") == ModelState::Loaded,
+                   "router does not steal a resident model's unbacked KV growth commitment");
+        }
+    }
+
+    // 2. Pinned-RAM-only exhaustion: plenty of VRAM and pageable RAM, tight pinned limit.
+    // non_pinned is older (LRU), pinned_a is newer; pinned_b needs pinned RAM -> must evict
+    // pinned_a (reason pinned_memory) and skip non_pinned!
+    {
+        Journal journal;
+        SimMemory mem;
+        mem.free_vram[0] = 32 * kGiB;
+        mem.free_ram     = 64 * kGiB;
+        mem.free_pinned  = 8 * kGiB;
+        const std::map<std::string, SimModelSpec> specs{
+            {"non_pinned", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 2 * kGiB, .pinned_bytes = 0, .suspendable = false}},
+            {"pinned_a", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 6 * kGiB, .pinned_bytes = 6 * kGiB, .suspendable = false}},
+            {"pinned_b", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 6 * kGiB, .pinned_bytes = 6 * kGiB, .suspendable = false}},
+        };
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        ModelRegistry reg(
+            {model("non_pinned"), model("pinned_a"), model("pinned_b")}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        { auto l0 = reg.acquire("non_pinned"); }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        { auto l1 = reg.acquire("pinned_a"); }
+        {
+            auto l2 = reg.acquire("pinned_b");
+            expect(state_of(reg, "non_pinned") == ModelState::Loaded &&
+                       state_of(reg, "pinned_a") == ModelState::Unloaded &&
+                       state_of(reg, "pinned_b") == ModelState::Loaded &&
+                       reg.status("pinned_a")->last_eviction_reason == "pinned_memory",
+                   "pinned-only shortage evicts pinned victim and skips older non-pinned model");
+        }
+    }
+}
+
+void memory_multi_victim_drain_polling_timeout_and_failed_sleep() {
+    // 1. Multi-victim drain reservation + competing smaller waiter + continuous polling.
+    {
+        Journal journal;
+        SimMemory mem;
+        mem.free_vram[0] = 13 * kGiB; // 12 GiB usable
+        mem.free_ram     = 32 * kGiB;
+        const std::map<std::string, SimModelSpec> specs{
+            {"a", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = false}},
+            {"b", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = false}},
+            {"small", {.device = 0, .vram_bytes = 3 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = false}},
+            {"big", {.device = 0, .vram_bytes = 10 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = false}},
+        };
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        policy.switch_after = std::chrono::seconds(1);
+        policy.hold_min     = std::chrono::seconds(0);
+        policy.room_timeout = std::chrono::seconds(6);
+        ModelRegistry reg(
+            {model("a"), model("b"), model("small"), model("big")}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        auto lease_a = std::make_unique<ModelRegistry::Lease>(reg.acquire("a"));
+        auto lease_b = std::make_unique<ModelRegistry::Lease>(reg.acquire("b"));
+
+        std::atomic<bool> stop_polling{false};
+        std::thread poller([&] {
+            while (!stop_polling.load(std::memory_order_relaxed)) {
+                (void)reg.status();
+                (void)reg.observe("a");
+                (void)reg.observe("b");
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        });
+
+        auto big_wait = std::async(std::launch::async, [&] { return reg.acquire("big"); });
+        // Wait until switch_after expires and BOTH a and b enter draining with reservation active.
+        expect(wait_for([&] { return reg.status("a")->draining && reg.status("b")->draining; },
+                        std::chrono::seconds(3)),
+               "blocked waiter drains both busy victims needed to cover its VRAM deficit");
+
+        // Now start a competing small request (3 GiB): because big holds a drain reservation for
+        // its 10 GiB demand, small MUST NOT steal the 4 GiB headroom and starve big!
+        auto small_wait = std::async(std::launch::async, [&] { return reg.acquire("small"); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        expect(state_of(reg, "small") != ModelState::Loaded,
+               "drain reservation prevents a competing smaller waiter from starving the draining owner");
+
+        lease_a.reset();
+        lease_b.reset();
+        auto big_lease = big_wait.get();
+        expect(state_of(reg, "big") == ModelState::Loaded,
+               "draining owner loads once its busy victims finish");
+        big_lease = {};
+        auto small_lease = small_wait.get();
+        expect(state_of(reg, "small") == ModelState::Loaded,
+               "competing waiter succeeds after draining owner releases its reservation");
+
+        stop_polling.store(true, std::memory_order_relaxed);
+        poller.join();
+    }
+
+    // 2. Eviction time excluded from room_timeout + failed sleep fallback in memory-aware mode.
+    {
+        Journal journal;
+        SimMemory mem;
+        mem.free_vram[0] = 11 * kGiB; // 10 GiB usable
+        mem.free_ram     = 32 * kGiB;
+        const std::map<std::string, SimModelSpec> specs{
+            {"s1", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = true, .fail_suspend = true, .snapshot_bytes = 2 * kGiB, .unload_delay = std::chrono::milliseconds(700)}},
+            {"s2", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = false, .unload_delay = std::chrono::milliseconds(700)}},
+            {"big", {.device = 0, .vram_bytes = 9 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = false}},
+        };
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        policy.room_timeout = std::chrono::seconds(1); // shorter than 2 * 700ms eviction chain!
+        ModelRegistry reg(
+            {model("s1"), model("s2"), model("big")}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        { auto l1 = reg.acquire("s1"); }
+        { auto l2 = reg.acquire("s2"); }
+        auto lb = reg.acquire("big");
+        expect(state_of(reg, "big") == ModelState::Loaded &&
+                   state_of(reg, "s1") == ModelState::Unloaded &&
+                   state_of(reg, "s2") == ModelState::Unloaded,
+               "failed sleep falls back to unload and long multi-victim eviction chain is excluded from room_timeout");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1393,6 +1672,9 @@ int main() {
         memory_oversized_and_held_sleeper_diagnostics();
         memory_split_gpu_skips_unrelated_victims_and_oldest_feasible();
         memory_oom_retry_and_startup_group_budget();
+        memory_simultaneous_loads_failed_retry_and_repeated_cycles();
+        memory_unbacked_kv_growth_and_pinned_only_shortage();
+        memory_multi_victim_drain_polling_timeout_and_failed_sleep();
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;
