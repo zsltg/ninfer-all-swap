@@ -56,7 +56,19 @@ ContextCacheOptions resolve_auto_host_cache_now(
             return resolved;
         }
         std::optional<std::uint64_t> available = memory_budget->host_ram_bytes;
-        if (!available) { available = available_host_memory_bytes(); }
+        const auto live_avail                  = available_host_memory_bytes();
+        if (!available) {
+            available = live_avail;
+        } else if (live_avail) {
+            // Live available RAM already reflects host experts, pinned weights, and tables
+            // allocated earlier in this load; clamp so automatic host caching cannot double-spend
+            // the pre-load router budget.
+            const std::uint64_t live_net =
+                *live_avail > requested.host_cache_reserve_bytes
+                    ? *live_avail - requested.host_cache_reserve_bytes
+                    : 0ULL;
+            available = std::min(*available, live_net);
+        }
         if (!available) {
             throw std::runtime_error(
                 "--host-cache-mib auto needs the host's available memory, which this platform does "
@@ -64,7 +76,8 @@ ContextCacheOptions resolve_auto_host_cache_now(
         }
         if (memory_budget->host_pinned_bytes) {
             available = std::min(*available, *memory_budget->host_pinned_bytes);
-        } else if (const auto pinnable = pinnable_host_memory_bytes(device)) {
+        }
+        if (const auto pinnable = pinnable_host_memory_bytes(device)) {
             available = std::min(*available, *pinnable);
         }
         // The router already subtracted global RAM headroom once from memory_budget.

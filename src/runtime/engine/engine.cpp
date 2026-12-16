@@ -1002,7 +1002,8 @@ public:
         std::visit(
             [](auto& state) {
                 using CoreState = std::remove_cvref_t<decltype(state)>;
-                if constexpr (std::is_same_v<CoreState, std::unique_ptr<HybridGenerationCore>>) {
+                if constexpr (std::is_same_v<CoreState, std::unique_ptr<GenerationCore>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<HybridGenerationCore>>) {
                     state->stop_for_eviction();
                 } else if constexpr (!std::is_same_v<CoreState, std::monostate>) {
                     state->stop();
@@ -1978,8 +1979,8 @@ CurrentBackingSnapshot Engine::current_backing() const {
     const MemorySummary memory       = memory_summary();
     const ResidencyStatus status     = residency();
     const std::uint64_t host_pinned  = load_summary().pinned_weight_bytes;
-    const TransitionMemoryEstimate u =
-        runtime::build_unload_transition(memory, status, host_pinned);
+    const TransitionMemoryEstimate u = runtime::build_unload_transition(
+        memory, status, host_pinned, memory.host_ngram_bytes);
     return CurrentBackingSnapshot{
         .devices      = u.source_devices,
         .ram_bytes    = u.source_ram_bytes,

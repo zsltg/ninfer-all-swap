@@ -3737,6 +3737,20 @@ MemorySummary Gemma4Core::memory_summary() const {
         memory.dspine_bytes;
     out.available_after_weights_bytes = impl_->instance.free_after_weights;
     out.available_after_startup_bytes = impl_->instance.free_after_startup;
+    if (impl_->device.size() > 1) {
+        out.devices.reserve(impl_->device.size());
+        out.devices.push_back({.device             = out.device,
+                               .weights            = out.weights,
+                               .sequence           = out.sequence,
+                               .workspace          = out.workspace,
+                               .expert_cache_bytes = out.expert_cache_bytes});
+        for (std::size_t r = 1; r < impl_->device.size(); ++r) {
+            const std::uint64_t rw =
+                r < stats.device_capacity_by_rank.size() ? stats.device_capacity_by_rank[r] : 0;
+            out.devices.push_back({.device  = impl_->device.rank(r).device,
+                                   .weights = arena(rw)});
+        }
+    }
     if (impl_->instance.vision_budget > 0) {
         const auto placement = impl_->instance.model->vision_placement();
         VisionWorkspaceMemorySummary vision{

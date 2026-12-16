@@ -727,6 +727,12 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
         }
     }
 
+    if (ngram_bytes == 0 && !options.ngram_table.disabled && !options.ngram_table.path.empty()) {
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(options.ngram_table.path, ec);
+        if (!ec) { ngram_bytes = sz; }
+    }
+
     if (ngram_bytes > 0) {
         if (options.ngram_table.residency == NgramResidency::Ram) {
             out.host.ngram_table_bytes = ngram_bytes;

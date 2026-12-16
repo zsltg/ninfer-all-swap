@@ -181,6 +181,7 @@ public:
             resources_.set_slot_release_observer(
                 [this](std::uint32_t slot) { clear_slot_session(slot); });
         }
+        publish_memory_summary_locked();
         std::promise<void> startup;
         std::future<void> started = startup.get_future();
         worker_                   = std::thread([this, startup = std::move(startup)]() mutable {
@@ -454,8 +455,7 @@ public:
         return submissions;
     }
 
-    [[nodiscard]] MemorySummary memory_summary() const {
-        std::scoped_lock lock(execution_mutex_);
+    [[nodiscard]] MemorySummary build_memory_summary_locked() const {
         MemorySummary out                      = instance_.program->memory_summary();
         const KvCapacityResolution& resolution = instance_.kv_capacity_resolution;
         out.kv_capacity_mode                   = resolution.mode;
@@ -469,6 +469,26 @@ public:
         out.kv_capacity_headroom_bytes         = resolution.automatic_headroom_bytes;
         out.planned_slack_bytes                = resolution.planned_slack_bytes;
         return out;
+    }
+
+    void publish_memory_summary_locked() const {
+        MemorySummary fresh = build_memory_summary_locked();
+        std::lock_guard lock(stats_mutex_);
+        published_memory_summary_ = std::move(fresh);
+    }
+
+    [[nodiscard]] MemorySummary memory_summary() const {
+        std::unique_lock exec_lock(execution_mutex_, std::try_to_lock);
+        if (exec_lock.owns_lock()) {
+            MemorySummary out = build_memory_summary_locked();
+            {
+                std::lock_guard stats_lock(stats_mutex_);
+                published_memory_summary_ = out;
+            }
+            return out;
+        }
+        std::lock_guard stats_lock(stats_mutex_);
+        return published_memory_summary_;
     }
 
     [[nodiscard]] RuntimeStats runtime_stats() const {
@@ -542,6 +562,7 @@ public:
             throw;
         }
         ++suspend_count_;
+        publish_memory_summary_locked();
         publish_residency();
         publish_runtime_stats();
         return residency();
@@ -3629,6 +3650,7 @@ private:
         last_residency_error_.clear();
         ++resume_count_;
         suspended_.store(false, std::memory_order_release);
+        publish_memory_summary_locked();
         publish_residency();
         publish_runtime_stats();
         queue_cv_.notify_all();
@@ -4007,6 +4029,7 @@ private:
     // Worker-thread only: when a snapshot last carried a non-empty queue.
     Clock::time_point last_queue_publication_{};
     RuntimeStats published_stats_;
+    mutable MemorySummary published_memory_summary_;
     // Guarded by stats_mutex_, republished with the runtime stats.
     std::vector<SlotState> published_slots_;
     // Session persistence, guarded by execution_mutex_: the file each cell is bound to, the
