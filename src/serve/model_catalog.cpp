@@ -45,6 +45,11 @@ bool catalog_key(const std::string& key) {
            key == "stop-timeout" || key == "version";
 }
 
+bool router_only_preset_key(const std::string& key) {
+    return key == "models-vram-reserve-mib" || key == "models-ram-reserve-mib" ||
+           key == "models-load-concurrency";
+}
+
 bool parse_bool(const std::string& section, const std::string& key, const std::string& value) {
     const std::string word = lower(value);
     if (word == "true" || word == "on" || word == "yes" || word == "1") { return true; }
@@ -89,6 +94,11 @@ std::vector<CatalogModel> build_catalog(const std::optional<std::filesystem::pat
             if (section.name != "*") { continue; }
             for (const auto& [key, value] : section.entries) {
                 if (catalog_key(key)) { continue; }
+                if (router_only_preset_key(key)) {
+                    throw std::invalid_argument("preset [*]: --" + key +
+                                                " applies only to the router command line, not a "
+                                                "preset section");
+                }
                 product::append_config_option(global.arguments, "preset [*]: " + key, key, value);
             }
         }
@@ -110,6 +120,11 @@ std::vector<CatalogModel> build_catalog(const std::optional<std::filesystem::pat
                 } else if (key == "load-on-startup") {
                     model->load_on_startup = parse_bool(section.name, key, value);
                 } else if (!catalog_key(key)) {
+                    if (router_only_preset_key(key)) {
+                        throw std::invalid_argument("preset [" + section.name + "]: --" + key +
+                                                    " applies only to router mode, not a per-model "
+                                                    "preset section");
+                    }
                     product::append_config_option(model->layers.back().arguments,
                                                   "preset [" + section.name + "]: " + key, key,
                                                   value);

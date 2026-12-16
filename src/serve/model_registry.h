@@ -212,21 +212,24 @@ public:
     }
 
     [[nodiscard]] ninfer::TransitionMemoryEstimate sleep_transition() const override {
+        const auto mem = service_->memory_summary();
         return ninfer::runtime::build_sleep_transition(
-            service_->memory_summary(), service_->residency(),
-            service_->load_summary().pinned_weight_bytes);
+            mem, service_->residency(), service_->load_summary().pinned_weight_bytes,
+            mem.host_ngram_bytes);
     }
 
     [[nodiscard]] ninfer::TransitionMemoryEstimate wake_transition() const override {
+        const auto mem = service_->memory_summary();
         return ninfer::runtime::build_wake_transition(
-            service_->memory_summary(), service_->residency(),
-            service_->load_summary().pinned_weight_bytes);
+            mem, service_->residency(), service_->load_summary().pinned_weight_bytes,
+            mem.host_ngram_bytes);
     }
 
     [[nodiscard]] ninfer::TransitionMemoryEstimate unload_transition() const override {
+        const auto mem = service_->memory_summary();
         return ninfer::runtime::build_unload_transition(
-            service_->memory_summary(), service_->residency(),
-            service_->load_summary().pinned_weight_bytes);
+            mem, service_->residency(), service_->load_summary().pinned_weight_bytes,
+            mem.host_ngram_bytes);
     }
 
     void prepare_sleeping_eviction() override { service_->stop_for_eviction(); }
@@ -418,9 +421,7 @@ private:
     // routing admitted the load; throws ModelInsufficientMemory or ModelRoomTimeout on refusal.
     std::optional<ninfer::EngineMemoryBudget>
     make_room_locked(std::unique_lock<std::mutex>& lock, std::size_t keep,
-                     std::chrono::steady_clock::time_point deadline,
-                     const std::optional<ninfer::LoadMemoryEstimate>& cold_estimate,
-                     const std::optional<ninfer::TransitionMemoryEstimate>& wake_transition);
+                     std::chrono::steady_clock::time_point deadline);
     bool begin_unload_locked(std::unique_lock<std::mutex>& lock, std::size_t index);
     bool put_to_sleep_locked(std::unique_lock<std::mutex>& lock, std::size_t index,
                              bool hold = false, std::string reason = {});

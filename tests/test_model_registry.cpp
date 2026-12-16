@@ -948,7 +948,8 @@ struct SimModelSpec {
     std::uint64_t pinned_bytes        = 0;
     bool suspendable                  = true;
     bool fail_suspend                 = false;
-    std::uint64_t snapshot_bytes      = 0; // pageable snapshot bytes allocated on suspend
+    std::uint64_t snapshot_bytes            = 0; // pageable snapshot bytes allocated on suspend
+    std::uint64_t sleep_retained_vram_bytes = 0; // workspace/graph VRAM retained while sleeping
     std::chrono::milliseconds unload_delay{0};
 };
 
@@ -1007,7 +1008,8 @@ public:
 
     ~SimService() override {
         if (spec_.unload_delay.count() > 0) { std::this_thread::sleep_for(spec_.unload_delay); }
-        if (!sleeping_) { mem_.give_vram(spec_.device, backed_vram_); }
+        mem_.give_vram(spec_.device,
+                       sleeping_ ? spec_.sleep_retained_vram_bytes : backed_vram_);
         mem_.give_host(spec_.ram_bytes + (sleeping_ ? spec_.snapshot_bytes : 0ULL),
                        spec_.pinned_bytes);
         journal_.record("unload " + id_);
@@ -1020,15 +1022,23 @@ public:
     void suspend() override {
         if (sleeping_) { return; }
         if (spec_.fail_suspend) { throw std::runtime_error("simulated suspend failure"); }
+        const std::uint64_t released =
+            backed_vram_ > spec_.sleep_retained_vram_bytes
+                ? backed_vram_ - spec_.sleep_retained_vram_bytes
+                : 0ULL;
         mem_.take_host(spec_.snapshot_bytes, 0);
-        mem_.give_vram(spec_.device, backed_vram_);
+        mem_.give_vram(spec_.device, released);
         sleeping_ = true;
         journal_.record("sleep " + id_);
     }
 
     void resume() override {
         if (!sleeping_) { return; }
-        mem_.take_vram(spec_.device, backed_vram_);
+        const std::uint64_t needed =
+            backed_vram_ > spec_.sleep_retained_vram_bytes
+                ? backed_vram_ - spec_.sleep_retained_vram_bytes
+                : 0ULL;
+        mem_.take_vram(spec_.device, needed);
         mem_.give_host(spec_.snapshot_bytes, 0);
         sleeping_ = false;
         journal_.record("wake " + id_);
@@ -1041,14 +1051,19 @@ public:
 
     ninfer::CurrentBackingSnapshot current_backing() const override {
         return {.devices      = {{.device       = spec_.device,
-                                  .budget_bytes = sleeping_ ? 0ULL : backed_vram_}},
+                                  .budget_bytes = sleeping_ ? spec_.sleep_retained_vram_bytes
+                                                            : backed_vram_}},
                 .ram_bytes    = spec_.ram_bytes + (sleeping_ ? spec_.snapshot_bytes : 0ULL),
                 .pinned_bytes = spec_.pinned_bytes};
     }
 
     ninfer::TransitionMemoryEstimate sleep_transition() const override {
+        const std::uint64_t released =
+            backed_vram_ > spec_.sleep_retained_vram_bytes
+                ? backed_vram_ - spec_.sleep_retained_vram_bytes
+                : 0ULL;
         ninfer::TransitionMemoryEstimate t;
-        t.released_devices           = {{.device = spec_.device, .budget_bytes = backed_vram_}};
+        t.released_devices           = {{.device = spec_.device, .budget_bytes = released}};
         t.additional_peak_ram_bytes  = spec_.snapshot_bytes;
         t.target_ram_bytes           = spec_.ram_bytes + spec_.snapshot_bytes;
         t.source_ram_bytes           = spec_.ram_bytes;
@@ -1058,8 +1073,12 @@ public:
     }
 
     ninfer::TransitionMemoryEstimate wake_transition() const override {
+        const std::uint64_t needed =
+            backed_vram_ > spec_.sleep_retained_vram_bytes
+                ? backed_vram_ - spec_.sleep_retained_vram_bytes
+                : 0ULL;
         ninfer::TransitionMemoryEstimate t;
-        t.additional_peak_devices = {{.device = spec_.device, .budget_bytes = backed_vram_}};
+        t.additional_peak_devices = {{.device = spec_.device, .budget_bytes = needed}};
         t.source_ram_bytes        = spec_.ram_bytes + spec_.snapshot_bytes;
         t.released_ram_bytes      = spec_.snapshot_bytes;
         t.target_ram_bytes        = spec_.ram_bytes;
@@ -1071,7 +1090,8 @@ public:
     ninfer::TransitionMemoryEstimate unload_transition() const override {
         ninfer::TransitionMemoryEstimate t;
         t.released_devices      = {{.device       = spec_.device,
-                                    .budget_bytes = sleeping_ ? 0ULL : backed_vram_}};
+                                    .budget_bytes = sleeping_ ? spec_.sleep_retained_vram_bytes
+                                                              : backed_vram_}};
         t.released_ram_bytes    = spec_.ram_bytes + (sleeping_ ? spec_.snapshot_bytes : 0ULL);
         t.released_pinned_bytes = spec_.pinned_bytes;
         return t;
@@ -2067,6 +2087,146 @@ void memory_concurrent_loading_coordination() {
     }
 }
 
+void review_followup_regressions() {
+    // 1. A sleeping model that retains GPU workspace/graph VRAM must be unloaded when a VRAM
+    // deficit requires its retained bytes, instead of stalling until room_timeout.
+    {
+        SimMemory mem;
+        mem.free_vram[0] = 11 * kGiB; // 10 GiB usable after 1 GiB reserve
+        mem.free_ram     = 64 * kGiB;
+        Journal journal;
+        const std::map<std::string, SimModelSpec> specs{
+            {"sleeper",
+             {.device                    = 0,
+              .vram_bytes                = 6 * kGiB,
+              .ram_bytes                 = 1 * kGiB,
+              .suspendable               = true,
+              .snapshot_bytes            = 2 * kGiB,
+              .sleep_retained_vram_bytes = 2 * kGiB}},
+            {"large", {.device = 0, .vram_bytes = 9 * kGiB, .ram_bytes = 1 * kGiB}},
+        };
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        policy.room_timeout = std::chrono::seconds(2);
+        ModelRegistry reg(
+            {model("sleeper"), model("large")}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        { auto l = reg.acquire("sleeper"); }
+        // Requesting "large" (9 GiB) first suspends "sleeper" (freeing 4 GiB, leaving 8 GiB
+        // usable), then unloads sleeping "sleeper" to recover its 2 GiB retained VRAM.
+        { auto l = reg.acquire("large"); }
+        expect(mem.sleeping_evictions == 1,
+               "sleeping model with retained VRAM is unloaded for device deficit");
+        expect(reg.metrics().models_loaded == 1 && reg.metrics().models_sleeping == 0,
+               "large model loads cleanly after unloading sleeper for VRAM");
+    }
+
+    // 2. Startup group with transient upload staging (peak > steady): both models pass pre-check
+    // and load sequentially without draining the first startup model.
+    {
+        SimMemory mem;
+        mem.free_vram[0] = 14 * kGiB; // 13 GiB usable after 1 GiB reserve
+        mem.free_ram     = 64 * kGiB;
+        Journal journal;
+        const std::map<std::string, SimModelSpec> specs{
+            {"s1", {.device = 0, .vram_bytes = 6 * kGiB, .ram_bytes = 1 * kGiB}},
+            {"s2", {.device = 0, .vram_bytes = 6 * kGiB, .ram_bytes = 1 * kGiB}},
+        };
+        const auto transient_est = [&](const ModelDefinition& def,
+                                       const std::optional<ninfer::EngineMemoryBudget>&) {
+            ninfer::LoadMemoryEstimate est = sim_estimator(specs)(def, std::nullopt);
+            est.devices[0].steady_bytes    = 6 * kGiB;
+            est.devices[0].peak_bytes      = 7 * kGiB; // +1 GiB transient upload staging
+            est.load_transition = ninfer::runtime::build_load_transition(est.devices, est.host);
+            return est;
+        };
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        ModelDefinition s1 = model("s1");
+        ModelDefinition s2 = model("s2");
+        s1.load_on_startup = true;
+        s2.load_on_startup = true;
+        ModelRegistry reg(
+            {std::move(s1), std::move(s2)}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = transient_est});
+
+        reg.load_startup_models();
+        expect(reg.metrics().models_loaded == 2 && reg.metrics().evictions_total == 0,
+               "startup group with transient staging loads both models without draining");
+    }
+
+    // 3. Preset sections reject router-only memory flags in build_catalog.
+    {
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() / "ninfer_catalog_router_flag_reject";
+        std::filesystem::create_directories(dir);
+        const std::filesystem::path preset_path = dir / "bad.ini";
+        {
+            std::ofstream out(preset_path);
+            out << "[m1]\nmodel = /models/m1.ninfer\nmodels-vram-reserve-mib = 2048\n";
+        }
+        bool threw = false;
+        try {
+            const auto cfg = ninfer::product::read_config_file(preset_path);
+            (void)build_catalog(std::nullopt, cfg, {});
+        } catch (const std::invalid_argument&) { threw = true; }
+        std::filesystem::remove_all(dir);
+        expect(threw, "per-model preset section rejects models-vram-reserve-mib");
+    }
+
+    // 4. OOM recovery retries at most once even when multiple idle models remain.
+    {
+        SimMemory mem;
+        mem.free_vram[0] = 24 * kGiB;
+        mem.free_ram     = 64 * kGiB;
+        Journal journal;
+        const std::map<std::string, SimModelSpec> specs{
+            {"idle1", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 1 * kGiB}},
+            {"idle2", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 1 * kGiB}},
+            {"oom",   {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 1 * kGiB}},
+        };
+        int oom_attempts = 0;
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        ModelRegistry reg(
+            {model("idle1"), model("idle2"), model("oom")}, policy,
+            [&](const ModelDefinition& def) {
+                if (def.id == "oom") {
+                    ++oom_attempts;
+                    throw std::runtime_error("simulated device OOM");
+                }
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe          = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator      = sim_estimator(specs),
+             .is_oom_failure = [](const std::exception&) { return true; }});
+
+        { auto l1 = reg.acquire("idle1"); }
+        { auto l2 = reg.acquire("idle2"); }
+        bool failed = false;
+        try {
+            (void)reg.acquire("oom");
+        } catch (const ModelLoadFailed&) { failed = true; }
+        expect(failed && oom_attempts == 2 && reg.metrics().oom_recoveries_total == 1,
+               "OOM recovery evicts one victim and retries once");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2103,6 +2263,7 @@ int main() {
         memory_unbacked_kv_growth_and_pinned_only_shortage();
         memory_multi_victim_drain_polling_timeout_and_failed_sleep();
         memory_concurrent_loading_coordination();
+        review_followup_regressions();
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;
