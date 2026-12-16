@@ -1008,9 +1008,11 @@ private:
         phase_range.reset();
         finish_engine_phase(measurement, EngineHostPhase::Maintenance);
         snapshot.host_work = cumulative_stats_.host_work;
+        MemorySummary mem_snapshot = build_memory_summary_locked();
         std::lock_guard lock(stats_mutex_);
-        published_stats_ = snapshot;
-        published_slots_ = std::move(slot_snapshot);
+        published_stats_          = snapshot;
+        published_slots_          = std::move(slot_snapshot);
+        published_memory_summary_ = std::move(mem_snapshot);
     }
 
     void require_settled_slot(std::uint32_t slot) const {

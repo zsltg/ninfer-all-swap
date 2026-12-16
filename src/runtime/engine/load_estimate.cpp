@@ -727,7 +727,7 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
         }
     }
 
-    if (ngram_bytes == 0 && !options.ngram_table.disabled && !options.ngram_table.path.empty()) {
+    if (!options.ngram_table.disabled && !options.ngram_table.path.empty()) {
         std::error_code ec;
         const auto sz = std::filesystem::file_size(options.ngram_table.path, ec);
         if (!ec) { ngram_bytes = sz; }
@@ -941,12 +941,18 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
             out.host.suspend_additional_ram_bytes = total_suspend_state;
         }
     }
+    const bool ngram_locked =
+        options.ngram_table.lock &&
+        (options.ngram_table.residency == NgramResidency::Ram ||
+         options.ngram_table.residency == NgramResidency::RamHot);
     out.host.steady_pinned_bytes = sat_add(
         sat_add(out.host.expert_bytes, out.host.kv_cache_bytes),
         sat_add(sat_add(out.host.state_cache_bytes, out.host.pinned_buffer_bytes),
-                out.host.suspend_reserved_bytes));
-    const std::uint64_t pageable_base = sat_add(out.host.steady_ram_bytes, out.host.ngram_table_bytes);
-    out.host.steady_ram_bytes         = sat_add(out.host.steady_pinned_bytes, pageable_base);
+                sat_add(out.host.suspend_reserved_bytes,
+                        ngram_locked ? out.host.ngram_table_bytes : 0ULL)));
+    const std::uint64_t pageable_base = sat_add(
+        out.host.steady_ram_bytes, ngram_locked ? 0ULL : out.host.ngram_table_bytes);
+    out.host.steady_ram_bytes = sat_add(out.host.steady_pinned_bytes, pageable_base);
     out.host.transient_pinned_bytes =
         device_weights_total > 0
             ? std::min<std::uint64_t>(kDefaultUploadStagingBytes, device_weights_total)

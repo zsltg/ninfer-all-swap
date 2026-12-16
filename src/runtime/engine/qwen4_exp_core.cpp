@@ -4788,6 +4788,7 @@ MemorySummary Qwen4ExpCore::memory_summary() const {
     out.runtime_reservation_bytes = memory.state_bytes + memory.workspace_bytes;
     out.available_after_weights_bytes = impl_->instance.free_after_weights;
     out.available_after_startup_bytes = impl_->instance.free_after_startup;
+    out.host_ngram_bytes              = impl_->instance.executor->ngram_resident_bytes();
     if (devices.size() > 1) { out.devices = std::move(devices); }
     return out;
 }

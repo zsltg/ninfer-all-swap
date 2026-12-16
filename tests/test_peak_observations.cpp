@@ -138,11 +138,14 @@ void test_peak_observation_cache() {
 
     LoadMemoryEstimate adjusted = base;
     cache.apply(adjusted);
-    expect(adjusted.devices[0].peak_bytes == initial_peak + 388 * kMiB,
-           "peak observation raises estimate after excluding one-time CUDA context overhead");
+    expect(adjusted.devices[0].peak_bytes == initial_peak + 388 * kMiB &&
+               adjusted.devices[0].steady_bytes == initial_peak + 388 * kMiB,
+           "peak observation raises both peak and steady estimates after excluding CUDA context overhead");
     expect(adjusted.host.peak_ram_bytes == base.host.peak_ram_bytes + 256 * kMiB &&
-               adjusted.host.peak_pinned_bytes == base.host.peak_pinned_bytes + 128 * kMiB,
-           "peak observation raises host RAM and pinned peaks");
+               adjusted.host.steady_ram_bytes == base.host.peak_ram_bytes + 256 * kMiB &&
+               adjusted.host.peak_pinned_bytes == base.host.peak_pinned_bytes + 128 * kMiB &&
+               adjusted.host.steady_pinned_bytes == base.host.peak_pinned_bytes + 128 * kMiB,
+           "peak observation raises host RAM and pinned steady and peak estimates");
     expect(adjusted.load_transition.additional_peak_devices[0].budget_bytes ==
                adjusted.devices[0].peak_bytes,
            "load_transition reflects raised peak observation");

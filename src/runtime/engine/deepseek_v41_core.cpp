@@ -3965,6 +3965,7 @@ MemorySummary DeepSeekV41Core::memory_summary() const {
         memory.dspine_bytes;
     out.available_after_weights_bytes = impl_->instance.free_after_weights;
     out.available_after_startup_bytes = impl_->instance.free_after_startup;
+    out.host_ngram_bytes              = memory.engram_resident_bytes;
     if (impl_->device.size() > 1) {
         out.devices.reserve(impl_->device.size());
         out.devices.push_back({.device             = out.device,

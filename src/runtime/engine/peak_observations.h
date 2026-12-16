@@ -142,17 +142,33 @@ public:
         bool raised = false;
         for (DeviceMemoryEstimate& dev : estimate.devices) {
             const auto obs = found->device_peak_bytes.find(dev.device);
-            if (obs != found->device_peak_bytes.end() && obs->second > dev.peak_bytes) {
-                dev.peak_bytes = obs->second;
-                if (dev.peak_bytes > dev.steady_bytes) {
-                    dev.transient_peak_bytes = dev.peak_bytes - dev.steady_bytes;
+            if (obs != found->device_peak_bytes.end()) {
+                if (obs->second > dev.steady_bytes) {
+                    dev.steady_bytes = obs->second;
+                    raised           = true;
                 }
-                raised = true;
+                if (obs->second > dev.peak_bytes) {
+                    dev.peak_bytes = obs->second;
+                    raised         = true;
+                }
+                dev.transient_peak_bytes =
+                    dev.peak_bytes > dev.steady_bytes ? dev.peak_bytes - dev.steady_bytes : 0ULL;
             }
+        }
+        if (found->host_ram_peak_bytes > estimate.host.steady_ram_bytes) {
+            estimate.host.steady_ram_bytes = found->host_ram_peak_bytes;
+            raised                         = true;
         }
         if (found->host_ram_peak_bytes > estimate.host.peak_ram_bytes) {
             estimate.host.peak_ram_bytes = found->host_ram_peak_bytes;
             raised                       = true;
+        }
+        if (found->host_pinned_peak_bytes > estimate.host.steady_pinned_bytes) {
+            estimate.host.steady_pinned_bytes = found->host_pinned_peak_bytes;
+            if (estimate.host.steady_pinned_bytes > estimate.host.steady_ram_bytes) {
+                estimate.host.steady_ram_bytes = estimate.host.steady_pinned_bytes;
+            }
+            raised = true;
         }
         if (found->host_pinned_peak_bytes > estimate.host.peak_pinned_bytes) {
             estimate.host.peak_pinned_bytes = found->host_pinned_peak_bytes;
