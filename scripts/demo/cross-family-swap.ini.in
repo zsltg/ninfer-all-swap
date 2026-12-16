@@ -3,7 +3,8 @@
 # Replace the placeholder paths or let demo.mk expand MODEL_A_PATH and MODEL_B_PATH.
 
 [*]
-max-context = 16384
+thinking = false
+max-context = 32768
 
 [qwen3.8-27b]
 model = @MODEL_A_PATH@
