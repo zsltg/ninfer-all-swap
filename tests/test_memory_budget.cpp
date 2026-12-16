@@ -379,6 +379,63 @@ void test_exact_limit_and_one_byte_below() {
            "automatic pool refuses one byte below peak budget");
 }
 
+void test_v3_bindings_routed_expert_and_component_classification() {
+    // Real v3 artifacts map slash-separated parameter names in Directory::bindings onto opaque
+    // TensorObject entries. Verify both Qwen4Exp (/moe/experts/*) and Gemma 4 (/moe/gate_up,
+    // /moe/down) place routed experts off GPU under Host/Disk residency and exclude inactive
+    // mtp/ and vision/ components.
+    auto make_bound_dir = [](std::string_view arch, std::string_view expert_binding_name) {
+        artifact::Directory dir;
+        artifact::Component text;
+        text.config = artifact::Json{{"architectures", artifact::Json::array({std::string(arch)})},
+                                     {"num_hidden_layers", 24},
+                                     {"num_key_value_heads", 4},
+                                     {"head_dim", 128},
+                                     {"hidden_size", 2048}};
+        dir.components.emplace("text", std::move(text));
+
+        auto add_bound = [&](std::string obj_id, std::string binding_name, std::uint64_t bytes) {
+            const std::size_t idx = dir.objects.size();
+            artifact::TensorObject t;
+            t.id    = std::move(obj_id);
+            t.bytes = bytes;
+            dir.objects.push_back(t);
+            artifact::Binding b;
+            b.whole_object = true;
+            b.parts.push_back(artifact::Part{.object = artifact::ObjectHandle{idx}, .begin = 0, .end = bytes});
+            dir.bindings.emplace(std::move(binding_name), std::move(b));
+        };
+
+        add_bound("obj_0", "text/layers/0/attn/q_proj", 3 * kGiB);
+        add_bound("obj_1", std::string(expert_binding_name), 12 * kGiB);
+        add_bound("obj_2", "mtp/layers/0/moe/experts/0/gate", 1 * kGiB);
+        add_bound("obj_3", "vision/patch_embedding", 1 * kGiB);
+        return dir;
+    };
+
+    for (const auto& [arch, expert_name] : std::vector<std::pair<std::string_view, std::string_view>>{
+             {"Qwen4ExpForCausalLM", "text/layers/0/moe/experts/0/gate"},
+             {"Gemma4ForCausalLM", "text/layers/0/moe/gate_up"}}) {
+        const auto dir = make_bound_dir(arch, expert_name);
+        EngineOptions opts;
+        opts.device              = 0;
+        opts.expert_residency    = ExpertResidency::Host;
+        opts.expert_cache_bytes  = 1 * kGiB;
+        opts.speculative.backend = SpeculativeBackend::None;
+        opts.enable_vision       = false;
+        const LoadMemoryEstimate host_est = estimate_artifact_load(opts, dir);
+        expect(host_est.devices[0].weights_bytes == 3 * kGiB,
+               "v3 slash bindings keep only active text core weights on GPU under host experts");
+        expect(host_est.host.expert_bytes == 12 * kGiB,
+               "v3 slash bindings move routed experts to pinned host RAM");
+
+        opts.expert_residency = ExpertResidency::Disk;
+        const LoadMemoryEstimate disk_est = estimate_artifact_load(opts, dir);
+        expect(disk_est.devices[0].weights_bytes == 3 * kGiB && disk_est.host.expert_bytes == 0,
+               "v3 slash bindings keep disk experts out of both GPU VRAM and pinned host RAM");
+    }
+}
+
 int main() {
     test_windows_vram_and_headroom_rules();
     test_multi_gpu_and_host_admission();
@@ -386,6 +443,7 @@ int main() {
     test_qwen4_fallback_sequence();
     test_live_transition_estimates();
     test_exact_limit_and_one_byte_below();
+    test_v3_bindings_routed_expert_and_component_classification();
     if (failures == 0) { std::cout << "memory budget and load estimate tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }

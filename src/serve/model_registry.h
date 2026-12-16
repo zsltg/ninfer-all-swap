@@ -193,18 +193,21 @@ public:
     }
 
     [[nodiscard]] ninfer::TransitionMemoryEstimate sleep_transition() const override {
-        return ninfer::runtime::build_sleep_transition(service_->memory_summary(),
-                                                       service_->residency());
+        return ninfer::runtime::build_sleep_transition(
+            service_->memory_summary(), service_->residency(),
+            service_->load_summary().pinned_weight_bytes);
     }
 
     [[nodiscard]] ninfer::TransitionMemoryEstimate wake_transition() const override {
-        return ninfer::runtime::build_wake_transition(service_->memory_summary(),
-                                                      service_->residency());
+        return ninfer::runtime::build_wake_transition(
+            service_->memory_summary(), service_->residency(),
+            service_->load_summary().pinned_weight_bytes);
     }
 
     [[nodiscard]] ninfer::TransitionMemoryEstimate unload_transition() const override {
-        return ninfer::runtime::build_unload_transition(service_->memory_summary(),
-                                                        service_->residency());
+        return ninfer::runtime::build_unload_transition(
+            service_->memory_summary(), service_->residency(),
+            service_->load_summary().pinned_weight_bytes);
     }
 
     void prepare_sleeping_eviction() override { service_->stop_for_eviction(); }

@@ -72,6 +72,11 @@ bool starts_with(std::string_view text, std::string_view prefix) noexcept {
     return text.size() >= prefix.size() && text.substr(0, prefix.size()) == prefix;
 }
 
+bool ends_with(std::string_view text, std::string_view suffix) noexcept {
+    return text.size() >= suffix.size() &&
+           text.substr(text.size() - suffix.size(), suffix.size()) == suffix;
+}
+
 bool contains(std::string_view text, std::string_view needle) noexcept {
     return text.find(needle) != std::string_view::npos;
 }
@@ -81,6 +86,7 @@ enum class TensorRole : std::uint8_t {
     RoutedExpert,
     Vision,
     DrafterMtp,
+    DrafterProposal,
     DrafterDFlash,
     DrafterDSpark,
     DrafterDSpine,
@@ -88,38 +94,61 @@ enum class TensorRole : std::uint8_t {
     LoopAdapter,
 };
 
+// Classify a v3 parameter binding name (slash-separated, e.g. text/layers/0/moe/experts/0/gate
+// or text/layers/0/moe/gate_up) or standalone tensor id (dot-separated in unit fixtures).
 TensorRole classify_tensor(std::string_view id) noexcept {
-    if (starts_with(id, "vision.") || starts_with(id, "visual.") || starts_with(id, "mmproj.")) {
+    if (starts_with(id, "vision/") || starts_with(id, "vision.") || starts_with(id, "visual.") ||
+        starts_with(id, "mmproj.")) {
         return TensorRole::Vision;
     }
-    if (starts_with(id, "mtp.")) { return TensorRole::DrafterMtp; }
-    if (starts_with(id, "dflash.") || starts_with(id, "dflash2.")) {
+    if (starts_with(id, "mtp/") || starts_with(id, "mtp.")) { return TensorRole::DrafterMtp; }
+    if (starts_with(id, "proposal/") || starts_with(id, "proposal.")) {
+        return TensorRole::DrafterProposal;
+    }
+    if (starts_with(id, "dflash/") || starts_with(id, "dflash2/") || starts_with(id, "dflash.") ||
+        starts_with(id, "dflash2.")) {
         return TensorRole::DrafterDFlash;
     }
-    if (starts_with(id, "dspark.")) { return TensorRole::DrafterDSpark; }
-    if (starts_with(id, "dspine.")) { return TensorRole::DrafterDSpine; }
-    if (starts_with(id, "loop.")) { return TensorRole::LoopAdapter; }
-    if (starts_with(id, "ngram.") || starts_with(id, "engram.") || contains(id, "ngram_table") ||
-        contains(id, "engram_table")) {
+    if (starts_with(id, "dspark/") || starts_with(id, "dspark.")) {
+        return TensorRole::DrafterDSpark;
+    }
+    if (starts_with(id, "dspine/") || starts_with(id, "dspine.")) {
+        return TensorRole::DrafterDSpine;
+    }
+    if (starts_with(id, "loop/") || starts_with(id, "loop.")) { return TensorRole::LoopAdapter; }
+    if (starts_with(id, "ngram/") || starts_with(id, "engram/") || starts_with(id, "ngram.") ||
+        starts_with(id, "engram.") || contains(id, "ngram_table") || contains(id, "engram_table")) {
         return TensorRole::NgramTable;
     }
-    if (contains(id, ".experts.") || contains(id, ".routed_experts.") ||
-        contains(id, ".latent_experts.") || contains(id, "experts_")) {
+    // Text routed experts across all MoE families:
+    // - Qwen3.5 MoE, Qwen4Exp, Edge0: text/layers/*/moe/experts/*
+    // - Gemma 4, Flint, Hy4-Flash, Inkling 2, DeepSeek-V4.1: text/layers/*/moe/gate_up, /moe/down
+    // - Legacy/synthetic fixtures: .experts., .routed_experts., .latent_experts., experts_
+    if (contains(id, "/moe/experts/") || ends_with(id, "/moe/gate_up") ||
+        ends_with(id, "/moe/down") || contains(id, "/moe/gate_up/") ||
+        contains(id, "/moe/down/") || contains(id, ".experts.") ||
+        contains(id, ".routed_experts.") || contains(id, ".latent_experts.") ||
+        contains(id, "experts_")) {
         return TensorRole::RoutedExpert;
     }
     return TensorRole::TextCore;
 }
 
-bool drafter_role_active(TensorRole role, SpeculativeBackend backend) noexcept {
+bool drafter_role_active(TensorRole role, const SpeculativeOptions& speculative) noexcept {
     switch (role) {
     case TensorRole::DrafterMtp:
-        return backend == SpeculativeBackend::Mtp || backend == SpeculativeBackend::DMtp;
+        return speculative.backend == SpeculativeBackend::Mtp ||
+               speculative.backend == SpeculativeBackend::DMtp;
+    case TensorRole::DrafterProposal:
+        return speculative.backend != SpeculativeBackend::None &&
+               speculative.proposal_head != ProposalHead::Full;
     case TensorRole::DrafterDFlash:
-        return backend == SpeculativeBackend::DFlash || backend == SpeculativeBackend::DFlash2;
+        return speculative.backend == SpeculativeBackend::DFlash ||
+               speculative.backend == SpeculativeBackend::DFlash2;
     case TensorRole::DrafterDSpark:
-        return backend == SpeculativeBackend::DSpark;
+        return speculative.backend == SpeculativeBackend::DSpark;
     case TensorRole::DrafterDSpine:
-        return backend == SpeculativeBackend::DSpine;
+        return speculative.backend == SpeculativeBackend::DSpine;
     default:
         return false;
     }
@@ -379,7 +408,8 @@ FamilyKvAndState estimate_family_kv_and_state(std::string_view architecture,
             (options.context_cache.enabled || options.structured_output) ? 2ULL : 1ULL;
         out.snapshot_bytes_total = sat_mul(kept, out.total_state_bytes);
         out.streamed_kv_per_seq  = sparse_layers > 0 ? out.per_seq_kv_bytes / 2ULL : 0ULL;
-        out.workspace_per_device = 384ULL * kMiB;
+        const std::size_t ranks  = options.devices.empty() ? 1U : options.devices.size();
+        out.workspace_per_device = ranks > 1 ? 1024ULL * kMiB : 1536ULL * kMiB;
         return out;
     }
 
@@ -594,6 +624,31 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
     const std::vector<double> shares  = device_shares(options, device_count);
     const bool multi_model_sizing     = budget && budget->multi_model_sizing;
 
+    // Classify each object from v3 parameter bindings and use auxiliaries when present so opaque
+    // object ids map accurately to text, routed experts, vision, and drafter components.
+    std::vector<std::optional<TensorRole>> object_roles(directory.objects.size());
+    if (!directory.bindings.empty()) {
+        for (const auto& [name, binding] : directory.bindings) {
+            const TensorRole role = classify_tensor(name);
+            for (const artifact::Part& part : binding.parts) {
+                if (part.object.index < object_roles.size() && !object_roles[part.object.index]) {
+                    object_roles[part.object.index] = role;
+                }
+            }
+        }
+        for (const auto& [key, use] : directory.uses) {
+            const TensorRole role = classify_tensor(use.parameter);
+            for (const auto& [aux_name, aux_binding] : use.auxiliaries) {
+                for (const artifact::Part& part : aux_binding.parts) {
+                    if (part.object.index < object_roles.size() &&
+                        !object_roles[part.object.index]) {
+                        object_roles[part.object.index] = role;
+                    }
+                }
+            }
+        }
+    }
+
     // Tally artifact tensor bytes by role so active optional components and expert placement
     // follow the resolved EngineOptions.
     std::uint64_t text_core_bytes     = 0;
@@ -602,10 +657,10 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
     std::uint64_t drafter_bytes       = 0;
     std::uint64_t ngram_bytes         = 0;
     std::uint64_t loop_bytes          = 0;
-    for (const artifact::Object& object : directory.objects) {
-        const auto* tensor = std::get_if<artifact::TensorObject>(&object);
+    for (std::size_t idx = 0; idx < directory.objects.size(); ++idx) {
+        const auto* tensor = std::get_if<artifact::TensorObject>(&directory.objects[idx]);
         if (tensor == nullptr) { continue; }
-        const TensorRole role = classify_tensor(tensor->id);
+        const TensorRole role = object_roles[idx].value_or(classify_tensor(tensor->id));
         switch (role) {
         case TensorRole::TextCore:
             text_core_bytes = sat_add(text_core_bytes, tensor->bytes);
@@ -617,10 +672,11 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
             if (options.enable_vision) { vision_bytes = sat_add(vision_bytes, tensor->bytes); }
             break;
         case TensorRole::DrafterMtp:
+        case TensorRole::DrafterProposal:
         case TensorRole::DrafterDFlash:
         case TensorRole::DrafterDSpark:
         case TensorRole::DrafterDSpine:
-            if (drafter_role_active(role, options.speculative.backend)) {
+            if (drafter_role_active(role, options.speculative)) {
                 drafter_bytes = sat_add(drafter_bytes, tensor->bytes);
             }
             break;
@@ -683,14 +739,15 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
         routed_expert_bytes > 0 && options.expert_residency != ExpertResidency::Device;
     std::uint64_t total_expert_cache_bytes = 0;
     if (off_gpu_experts) {
+        const std::uint64_t transfer_banks = sat_mul(kMinimumExpertBankBytes, device_count);
         if (options.expert_cache_bytes) {
-            total_expert_cache_bytes = *options.expert_cache_bytes;
+            total_expert_cache_bytes = sat_add(*options.expert_cache_bytes, transfer_banks);
         } else if (multi_model_sizing) {
             // Multi-model routing sizes automatic expert caches to minimum functional transfer banks
             // so excess VRAM stays available for other models.
-            total_expert_cache_bytes = sat_mul(kMinimumExpertBankBytes, device_count);
+            total_expert_cache_bytes = transfer_banks;
         } else {
-            total_expert_cache_bytes = sat_mul(kMinimumExpertBankBytes, device_count);
+            total_expert_cache_bytes = transfer_banks;
         }
         out.host.pinned_buffer_bytes =
             sat_add(out.host.pinned_buffer_bytes, kDefaultExpertPinnedDeliveryBytes);

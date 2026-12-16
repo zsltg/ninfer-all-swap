@@ -1977,7 +1977,9 @@ ResidencyStatus Engine::residency() const {
 CurrentBackingSnapshot Engine::current_backing() const {
     const MemorySummary memory       = memory_summary();
     const ResidencyStatus status     = residency();
-    const TransitionMemoryEstimate u = runtime::build_unload_transition(memory, status);
+    const std::uint64_t host_pinned  = load_summary().pinned_weight_bytes;
+    const TransitionMemoryEstimate u =
+        runtime::build_unload_transition(memory, status, host_pinned);
     return CurrentBackingSnapshot{
         .devices      = u.source_devices,
         .ram_bytes    = u.source_ram_bytes,
