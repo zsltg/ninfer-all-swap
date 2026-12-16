@@ -190,8 +190,37 @@ int main() {
     failures += check(empty.at("llamacpp:predicted_tokens_seconds") == 0.0 &&
                           empty.at("llamacpp:prompt_tokens_seconds") == 0.0 &&
                           empty.at("llamacpp:kv_cache_usage_ratio") == 0.0 &&
-                          empty.at("ninfer:requests_total") == 0.0,
-                      "an idle server reports zero rather than a division by zero");
+                          empty.at("ninfer:requests_total") == 0.0 &&
+                          empty.count("ninfer:router_loads_total") == 0,
+                      "an idle single-model server reports zero and omits router series");
+
+    const RouterMetrics router_snap{
+        .loads_total            = 5,
+        .wakes_total            = 2,
+        .load_failures_total    = 1,
+        .memory_shortages_total = 3,
+        .room_timeouts_total    = 1,
+        .suspensions_total      = 4,
+        .evictions_total        = 2,
+        .oom_recoveries_total   = 1,
+        .models_loaded          = 2,
+        .models_sleeping        = 1,
+        .models_loading         = 1,
+    };
+    const auto router_values =
+        samples(metrics.render(capacity, sample, {}, router_snap));
+    failures += check(router_values.at("ninfer:router_models_loaded") == 2.0 &&
+                          router_values.at("ninfer:router_models_sleeping") == 1.0 &&
+                          router_values.at("ninfer:router_models_loading") == 1.0 &&
+                          router_values.at("ninfer:router_loads_total") == 5.0 &&
+                          router_values.at("ninfer:router_wakes_total") == 2.0 &&
+                          router_values.at("ninfer:router_load_failures_total") == 1.0 &&
+                          router_values.at("ninfer:router_memory_shortages_total") == 3.0 &&
+                          router_values.at("ninfer:router_room_timeouts_total") == 1.0 &&
+                          router_values.at("ninfer:router_suspensions_total") == 4.0 &&
+                          router_values.at("ninfer:router_evictions_total") == 2.0 &&
+                          router_values.at("ninfer:router_oom_recoveries_total") == 1.0,
+                      "router Prometheus series report lifecycle counters and state gauges");
     if (failures != 0) { return 1; }
     std::cout << "serve metrics render llama.cpp-compatible Prometheus series\n";
     return 0;

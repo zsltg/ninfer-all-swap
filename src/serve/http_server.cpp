@@ -1132,9 +1132,26 @@ void HttpServer::handle_metrics(const httplib::Request& req, httplib::Response& 
         const ModelRegistry::Lease lease = lease_query_model(req);
         res.set_header("Cache-Control", "no-store");
         const std::vector<ninfer::GpuReading> gpus = ninfer::read_gpu_telemetry();
-        res.set_content(
-            metrics_.render(model_facts(lease).capacity, load_sample(lease.service()), gpus),
-            "text/plain; version=0.0.4; charset=utf-8");
+        std::optional<RouterMetrics> router_metrics;
+        if (registry_ != nullptr && registry_->router()) {
+            const RouterMetricsSnapshot snap = registry_->metrics();
+            router_metrics                   = RouterMetrics{
+                                  .loads_total            = snap.loads_total,
+                                  .wakes_total            = snap.wakes_total,
+                                  .load_failures_total    = snap.load_failures_total,
+                                  .memory_shortages_total = snap.memory_shortages_total,
+                                  .room_timeouts_total    = snap.room_timeouts_total,
+                                  .suspensions_total      = snap.suspensions_total,
+                                  .evictions_total        = snap.evictions_total,
+                                  .oom_recoveries_total   = snap.oom_recoveries_total,
+                                  .models_loaded          = snap.models_loaded,
+                                  .models_sleeping        = snap.models_sleeping,
+                                  .models_loading         = snap.models_loading,
+            };
+        }
+        res.set_content(metrics_.render(model_facts(lease).capacity, load_sample(lease.service()),
+                                        gpus, router_metrics),
+                        "text/plain; version=0.0.4; charset=utf-8");
     } catch (const ApiException& exception) { write_openai_error(res, exception.error()); }
 }
 

@@ -428,6 +428,11 @@ void test_v3_bindings_routed_expert_and_component_classification() {
                "v3 slash bindings keep only active text core weights on GPU under host experts");
         expect(host_est.host.expert_bytes == 12 * kGiB,
                "v3 slash bindings move routed experts to pinned host RAM");
+        if (arch == "Gemma4ForCausalLM") {
+            expect(host_est.devices[0].workspace_bytes == 1 * kGiB &&
+                       host_est.devices[0].expert_cache_bytes == 2 * kGiB,
+                   "Gemma 4 accounts for its 1 GiB workspace and two double-buffered layer banks");
+        }
 
         opts.expert_residency = ExpertResidency::Disk;
         const LoadMemoryEstimate disk_est = estimate_artifact_load(opts, dir);

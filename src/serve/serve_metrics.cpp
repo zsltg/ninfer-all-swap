@@ -187,7 +187,8 @@ void ServeMetrics::record_rejection() {
 }
 
 std::string ServeMetrics::render(const LoadCapacity& capacity, const LoadSample& sample,
-                                 std::span<const ninfer::GpuReading> gpus) const {
+                                 std::span<const ninfer::GpuReading> gpus,
+                                 std::optional<RouterMetrics> router) const {
     const ninfer::RuntimeStats& stats = sample.stats;
     // An Engine without KV pages counts its device KV in tokens.
     const bool paged = capacity.kv_capacity_pages != 0;
@@ -320,6 +321,41 @@ std::string ServeMetrics::render(const LoadCapacity& capacity, const LoadSample&
            static_cast<double>(stats.parked_requests));
     append_context_cache(out, stats, paged, kv_tokens);
     append_gpus(out, gpus);
+    if (router) {
+        append(out, "ninfer:router_models_loaded", "gauge",
+               "Catalog models currently loaded on GPU.",
+               static_cast<double>(router->models_loaded));
+        append(out, "ninfer:router_models_sleeping", "gauge",
+               "Catalog models currently suspended in host memory.",
+               static_cast<double>(router->models_sleeping));
+        append(out, "ninfer:router_models_loading", "gauge",
+               "Catalog models currently loading or waking.",
+               static_cast<double>(router->models_loading));
+        append(out, "ninfer:router_loads_total", "counter",
+               "Cold model loads completed by the router.",
+               static_cast<double>(router->loads_total));
+        append(out, "ninfer:router_wakes_total", "counter",
+               "Suspended model wakes completed by the router.",
+               static_cast<double>(router->wakes_total));
+        append(out, "ninfer:router_load_failures_total", "counter",
+               "Model load or wake attempts that ended in an error.",
+               static_cast<double>(router->load_failures_total));
+        append(out, "ninfer:router_memory_shortages_total", "counter",
+               "Model admissions refused for insufficient VRAM, host RAM, or pinned memory.",
+               static_cast<double>(router->memory_shortages_total));
+        append(out, "ninfer:router_room_timeouts_total", "counter",
+               "Model admissions that timed out waiting for room.",
+               static_cast<double>(router->room_timeouts_total));
+        append(out, "ninfer:router_suspensions_total", "counter",
+               "Model suspensions completed by the router.",
+               static_cast<double>(router->suspensions_total));
+        append(out, "ninfer:router_evictions_total", "counter",
+               "Non-manual model unloads performed by the router.",
+               static_cast<double>(router->evictions_total));
+        append(out, "ninfer:router_oom_recoveries_total", "counter",
+               "Out-of-memory load failures that evicted an idle model and retried.",
+               static_cast<double>(router->oom_recoveries_total));
+    }
     return out;
 }
 

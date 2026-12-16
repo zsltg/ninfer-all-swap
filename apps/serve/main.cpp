@@ -457,8 +457,26 @@ int main(int argc, char** argv) {
                     make_service(definition.options));
             },
             options.router(),
-            options.router() ? ninfer::serve::make_router_memory_hooks()
-                             : ninfer::serve::MemoryControllerHooks{});
+            [&] {
+                if (!options.router()) { return ninfer::serve::MemoryControllerHooks{}; }
+                ninfer::serve::MemoryControllerHooks hooks =
+                    ninfer::serve::make_router_memory_hooks();
+                hooks.on_event = [&operational_log](std::string_view event, std::string_view model,
+                                                    std::string_view detail) {
+                    using Sev = ninfer::serve::OperationalSeverity;
+                    Sev sev   = Sev::Info;
+                    if (event == "load_failed") {
+                        sev = Sev::Error;
+                    } else if (event == "memory_shortage" || event == "room_timeout" ||
+                               event == "oom_recovery") {
+                        sev = Sev::Warning;
+                    }
+                    std::string line = "router | " + std::string(event) + " | " + std::string(model);
+                    if (!detail.empty()) { line += " | " + std::string(detail); }
+                    operational_log.write({.severity = sev, .message = std::move(line)});
+                };
+                return hooks;
+            }());
         try {
             registry.load_startup_models();
         } catch (const std::exception& exception) {

@@ -13,10 +13,25 @@
 
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 
 namespace ninfer::serve {
+
+struct RouterMetrics {
+    std::uint64_t loads_total            = 0;
+    std::uint64_t wakes_total            = 0;
+    std::uint64_t load_failures_total    = 0;
+    std::uint64_t memory_shortages_total = 0;
+    std::uint64_t room_timeouts_total    = 0;
+    std::uint64_t suspensions_total      = 0;
+    std::uint64_t evictions_total        = 0;
+    std::uint64_t oom_recoveries_total   = 0;
+    std::uint64_t models_loaded          = 0;
+    std::uint64_t models_sleeping        = 0;
+    std::uint64_t models_loading         = 0;
+};
 
 class ServeMetrics {
 public:
@@ -30,9 +45,10 @@ public:
     void record_rejection();
 
     // `gpus` are the NVML readings of the process's devices (ninfer::read_gpu_telemetry()); a
-    // field NVML did not read gives no sample.
+    // field NVML did not read gives no sample. `router` adds router lifecycle series when set.
     [[nodiscard]] std::string render(const LoadCapacity& capacity, const LoadSample& sample,
-                                     std::span<const ninfer::GpuReading> gpus = {}) const;
+                                     std::span<const ninfer::GpuReading> gpus = {},
+                                     std::optional<RouterMetrics> router = std::nullopt) const;
 
 private:
     mutable std::mutex mutex_;

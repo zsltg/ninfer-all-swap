@@ -1956,6 +1956,61 @@ void memory_concurrent_loading_coordination() {
                    state_of(reg, "cold_gpu1") == ModelState::Loaded,
                "concurrent wake on GPU 0 and cold load on GPU 1 both succeed cleanly");
     }
+
+    // 6. Router operational log events and Prometheus metrics snapshot counters.
+    {
+        Journal journal;
+        SimMemory mem;
+        mem.free_vram[0] = 11 * kGiB; // 10 GiB usable
+        mem.free_ram     = 32 * kGiB;
+        const std::map<std::string, SimModelSpec> specs{
+            {"m1", {.device = 0, .vram_bytes = 6 * kGiB, .ram_bytes = 2 * kGiB, .suspendable = true, .snapshot_bytes = 1 * kGiB}},
+            {"m2", {.device = 0, .vram_bytes = 6 * kGiB, .ram_bytes = 2 * kGiB, .suspendable = false}},
+            {"huge", {.device = 0, .vram_bytes = 14 * kGiB, .ram_bytes = 2 * kGiB, .suspendable = false}},
+        };
+        std::mutex ev_mu;
+        std::vector<std::string> ev_names;
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        ModelRegistry reg(
+            {model("m1"), model("m2"), model("huge")}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs),
+             .on_event  = [&](std::string_view ev, std::string_view, std::string_view) {
+                 std::lock_guard lk(ev_mu);
+                 ev_names.emplace_back(ev);
+             }});
+
+        { auto l1 = reg.acquire("m1"); }
+        // m2 triggers VRAM suspend of m1.
+        { auto l2 = reg.acquire("m2"); }
+        // Waking m1 unloads non-suspendable m2 and wakes m1.
+        { auto l1w = reg.acquire("m1"); }
+        // huge triggers memory_shortage refusal.
+        bool refused = false;
+        try {
+            (void)reg.acquire("huge");
+        } catch (const ModelInsufficientMemory&) { refused = true; }
+        expect(refused, "oversized model triggers ModelInsufficientMemory");
+
+        const RouterMetricsSnapshot m = reg.metrics();
+        expect(m.loads_total == 2 && m.wakes_total == 1 && m.suspensions_total == 1 &&
+                   m.evictions_total == 1 && m.memory_shortages_total == 1 &&
+                   m.models_loaded == 1 && m.models_sleeping == 0 && m.models_loading == 0,
+               "router metrics snapshot tracks loads, wakes, suspensions, evictions, and shortages");
+        auto has_event = [&](std::string_view name) {
+            return std::find(ev_names.begin(), ev_names.end(), name) != ev_names.end();
+        };
+        expect(has_event("load_admitted") && has_event("load_complete") && has_event("suspend") &&
+                   has_event("evict") && has_event("wake_admitted") && has_event("wake_complete") &&
+                   has_event("memory_shortage"),
+               "router log observer receives all lifecycle and shortage events");
+    }
 }
 
 } // namespace

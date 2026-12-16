@@ -207,6 +207,14 @@ void ModelRegistry::refresh_slot_backing_locked(std::size_t index) {
     slot.measured_ram_bytes    = backing.ram_bytes;
 }
 
+void ModelRegistry::emit_router_log(std::string_view event, std::string_view model,
+                                    std::string_view detail) const noexcept {
+    if (!memory_hooks_.on_event) { return; }
+    try {
+        memory_hooks_.on_event(event, model, detail);
+    } catch (...) {}
+}
+
 std::optional<std::size_t> ModelRegistry::find_locked(std::string_view model) const {
     if (model.empty()) {
         if (!router_ || models_.size() == 1) { return 0; }
@@ -338,9 +346,13 @@ bool ModelRegistry::put_to_sleep_locked(std::unique_lock<std::mutex>& lock, std:
     slot.held               = hold;
     slot.draining           = false;
     slot.last_evict_seconds = std::chrono::duration<double>(Clock::now() - started).count();
+    const std::string why   = reason.empty() ? "unspecified" : reason;
     if (!reason.empty()) { slot.last_eviction_reason = std::move(reason); }
+    ++suspensions_total_;
     refresh_slot_backing_locked(index);
     publish_locked(index);
+    emit_router_log("suspend", slot.definition.id,
+                    "reason=" + why + " seconds=" + std::to_string(slot.last_evict_seconds));
     return true;
 }
 
@@ -366,8 +378,13 @@ bool ModelRegistry::unload_locked(std::unique_lock<std::mutex>& lock, std::size_
     slot.measured_device_bytes  = 0;
     slot.measured_ram_bytes     = 0;
     slot.last_evict_seconds     = std::chrono::duration<double>(Clock::now() - started).count();
+    const std::string why       = reason.empty() ? "unspecified" : reason;
     if (!reason.empty()) { slot.last_eviction_reason = std::move(reason); }
+    if (why != "manual") { ++evictions_total_; }
     publish_locked(index);
+    emit_router_log("evict", slot.definition.id,
+                    "reason=" + why + (was_sleeping ? " from=sleeping" : " from=loaded") +
+                        " seconds=" + std::to_string(slot.last_evict_seconds));
     return true;
 }
 
@@ -1223,37 +1240,45 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             erase_admission();
             release_active_load_locked(index);
             if (eviction_owner_ == index) { eviction_owner_.reset(); }
+            ++memory_shortages_total_;
             attempt->failure_kind = LoadFailureKind::InsufficientMemory;
             attempt->failure      = error.what();
             models_[index].load_attempt.reset();
             changed_.notify_all();
+            emit_router_log("memory_shortage", definition.id, error.what());
             throw;
         } catch (const ModelRoomTimeout& error) {
             erase_admission();
             release_active_load_locked(index);
             if (eviction_owner_ == index) { eviction_owner_.reset(); }
+            ++room_timeouts_total_;
             attempt->failure_kind = LoadFailureKind::RoomTimeout;
             attempt->failure      = error.what();
             models_[index].load_attempt.reset();
             changed_.notify_all();
+            emit_router_log("room_timeout", definition.id, error.what());
             throw;
         } catch (const std::exception& error) {
             erase_admission();
             release_active_load_locked(index);
             if (eviction_owner_ == index) { eviction_owner_.reset(); }
+            ++load_failures_total_;
             attempt->failure_kind = LoadFailureKind::LoadFailed;
             attempt->failure      = error.what();
             models_[index].load_attempt.reset();
             changed_.notify_all();
+            emit_router_log("load_failed", definition.id, error.what());
             throw;
         } catch (...) {
             erase_admission();
             release_active_load_locked(index);
             if (eviction_owner_ == index) { eviction_owner_.reset(); }
+            ++load_failures_total_;
             attempt->failure_kind = LoadFailureKind::LoadFailed;
             attempt->failure      = "admission failed";
             models_[index].load_attempt.reset();
             changed_.notify_all();
+            emit_router_log("load_failed", definition.id, "admission failed");
             throw;
         }
         erase_admission();
@@ -1261,6 +1286,9 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
         const bool waking           = models_[index].state == ModelState::Sleeping;
         models_[index].state        = ModelState::Loading;
         publish_locked(index);
+        emit_router_log(waking ? "wake_admitted" : "load_admitted", definition.id,
+                        "estimated_vram=" + format_mib(models_[index].estimated_device_bytes) +
+                            " estimated_ram=" + format_mib(models_[index].estimated_ram_bytes));
         ModelService* const sleeping = waking ? models_[index].service.get() : nullptr;
 
         ModelDefinition factory_def = definition;
@@ -1324,6 +1352,9 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                         }
                     }
                     if (victim) {
+                        ++oom_recoveries_total_;
+                        emit_router_log("oom_recovery", definition.id,
+                                        "evicting=" + models_[*victim].definition.id);
                         eviction_owner_ = index;
                         (void)unload_locked(lock, *victim, "oom_recovery");
                         eviction_owner_.reset();
@@ -1335,6 +1366,7 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             }
             done.load_attempt.reset();
             done.failed = true;
+            ++load_failures_total_;
             try {
                 std::rethrow_exception(failure);
             } catch (const std::exception& error) {
@@ -1343,6 +1375,7 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             attempt->failure_kind = LoadFailureKind::LoadFailed;
             attempt->failure      = "model '" + definition.id + "' failed to load: " + done.last_error;
             publish_locked(index);
+            emit_router_log("load_failed", definition.id, done.last_error);
             throw ModelLoadFailed(attempt->failure);
         }
 
@@ -1353,6 +1386,11 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
         done.last_error.clear();
         done.last_used         = done.loaded_at = Clock::now();
         done.last_load_seconds = std::chrono::duration<double>(done.loaded_at - load_started).count();
+        if (waking) {
+            ++wakes_total_;
+        } else {
+            ++loads_total_;
+        }
         refresh_slot_backing_locked(index);
 
         if (cold_estimate) {
@@ -1374,6 +1412,10 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             }
         }
         publish_locked(index);
+        emit_router_log(waking ? "wake_complete" : "load_complete", definition.id,
+                        "seconds=" + std::to_string(done.last_load_seconds) +
+                            " measured_vram=" + format_mib(done.measured_device_bytes) +
+                            " measured_ram=" + format_mib(done.measured_ram_bytes));
         return;
     }
 }
@@ -1527,6 +1569,29 @@ std::optional<ModelStatusSnapshot> ModelRegistry::status(std::string_view model)
     const auto index = find_locked(model);
     if (!index) { return std::nullopt; }
     return snapshot_locked(models_[*index]);
+}
+
+RouterMetricsSnapshot ModelRegistry::metrics() const {
+    std::lock_guard lock(mutex_);
+    RouterMetricsSnapshot out;
+    out.loads_total            = loads_total_;
+    out.wakes_total            = wakes_total_;
+    out.load_failures_total    = load_failures_total_;
+    out.memory_shortages_total = memory_shortages_total_;
+    out.room_timeouts_total    = room_timeouts_total_;
+    out.suspensions_total      = suspensions_total_;
+    out.evictions_total        = evictions_total_;
+    out.oom_recoveries_total   = oom_recoveries_total_;
+    for (const Slot& slot : models_) {
+        if (slot.state == ModelState::Loaded) {
+            ++out.models_loaded;
+        } else if (slot.state == ModelState::Sleeping) {
+            ++out.models_sleeping;
+        } else if (slot.state == ModelState::Loading) {
+            ++out.models_loading;
+        }
+    }
+    return out;
 }
 
 std::uint64_t ModelRegistry::events(std::uint64_t cursor, std::chrono::milliseconds wait,

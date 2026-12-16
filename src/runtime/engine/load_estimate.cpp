@@ -424,8 +424,9 @@ FamilyKvAndState estimate_family_kv_and_state(std::string_view architecture,
             sat_mul(sequences, std::min<std::uint64_t>(window, options.max_context));
         out.total_kv_bytes    = sat_add(sat_mul(full_per_tok, tokens),
                                         sat_mul(slide_per_tok, slide_tokens));
-        out.per_seq_kv_bytes  = sequences > 0 ? out.total_kv_bytes / sequences : out.total_kv_bytes;
-        out.total_state_bytes = sat_mul(sat_mul(sequences, layers), sat_mul(hidden, 2ULL));
+        out.per_seq_kv_bytes     = sequences > 0 ? out.total_kv_bytes / sequences : out.total_kv_bytes;
+        out.total_state_bytes    = sat_mul(sat_mul(sequences, layers), sat_mul(hidden, 2ULL));
+        out.workspace_per_device = 1024ULL * kMiB;
         return out;
     }
 
@@ -452,9 +453,10 @@ FamilyKvAndState estimate_family_kv_and_state(std::string_view architecture,
             options.loop_kv == LoopKvCache::PerPass ? sat_mul(layers, 2ULL) : layers;
         const std::uint64_t kv_per_tok =
             scale_elem(sat_mul(sat_mul(2ULL, visits), sat_mul(kv_heads, head_dim)));
-        out.total_kv_bytes    = sat_mul(kv_per_tok, tokens);
-        out.per_seq_kv_bytes  = sequences > 0 ? out.total_kv_bytes / sequences : out.total_kv_bytes;
-        out.total_state_bytes = sat_mul(sat_mul(sequences, visits), sat_mul(hidden, 2ULL));
+        out.total_kv_bytes       = sat_mul(kv_per_tok, tokens);
+        out.per_seq_kv_bytes     = sequences > 0 ? out.total_kv_bytes / sequences : out.total_kv_bytes;
+        out.total_state_bytes    = sat_mul(sat_mul(sequences, visits), sat_mul(hidden, 2ULL));
+        out.workspace_per_device = 1024ULL * kMiB;
         return out;
     }
 
@@ -739,7 +741,17 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
         routed_expert_bytes > 0 && options.expert_residency != ExpertResidency::Device;
     std::uint64_t total_expert_cache_bytes = 0;
     if (off_gpu_experts) {
-        const std::uint64_t transfer_banks = sat_mul(kMinimumExpertBankBytes, device_count);
+        // Whole-layer MoE delivery (Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, and
+        // native Qwen3.5 MoE) allocates two double-buffered layer banks on each GPU beside any
+        // persistent expert cache; Qwen4Exp streams per-expert slots within its transfer buffer.
+        const std::uint64_t layers =
+            std::max<std::uint64_t>(1, json_u64(text_cfg, "num_hidden_layers", 1));
+        const std::uint64_t per_device_bank =
+            is_qwen4_family(out.architecture)
+                ? kMinimumExpertBankBytes
+                : std::max(kMinimumExpertBankBytes,
+                           sat_mul(2ULL, (routed_expert_bytes + layers - 1) / layers));
+        const std::uint64_t transfer_banks = sat_mul(per_device_bank, device_count);
         if (options.expert_cache_bytes) {
             total_expert_cache_bytes = sat_add(*options.expert_cache_bytes, transfer_banks);
         } else if (multi_model_sizing) {

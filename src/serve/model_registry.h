@@ -126,9 +126,25 @@ struct SystemMemorySample {
     bool os_vram_budget_unavailable = false;
 };
 
+struct RouterMetricsSnapshot {
+    std::uint64_t loads_total            = 0;
+    std::uint64_t wakes_total            = 0;
+    std::uint64_t load_failures_total    = 0;
+    std::uint64_t memory_shortages_total = 0;
+    std::uint64_t room_timeouts_total    = 0;
+    std::uint64_t suspensions_total      = 0;
+    std::uint64_t evictions_total        = 0;
+    std::uint64_t oom_recoveries_total   = 0;
+    std::uint64_t models_loaded          = 0;
+    std::uint64_t models_sleeping        = 0;
+    std::uint64_t models_loading         = 0;
+};
+
 using MemoryProbe = std::function<SystemMemorySample(const std::vector<int>& devices)>;
 using LoadEstimator = std::function<ninfer::LoadMemoryEstimate(
     const ModelDefinition& definition, std::optional<ninfer::EngineMemoryBudget> budget)>;
+using RouterLogObserver = std::function<void(std::string_view event, std::string_view model,
+                                             std::string_view detail)>;
 
 struct MemoryControllerHooks {
     MemoryProbe probe;
@@ -136,6 +152,9 @@ struct MemoryControllerHooks {
     // Optional callback deciding whether an exception thrown by load/resume is an external
     // memory allocation failure eligible for re-measurement and retry.
     std::function<bool(const std::exception&)> is_oom_failure;
+    // Optional operational log observer for router admission, eviction, shortage, and recovery
+    // transitions.
+    RouterLogObserver on_event;
 };
 
 // Production memory probe, Engine::estimate_load callback, and CUDA/host OOM classifier for
@@ -288,6 +307,7 @@ public:
 
     [[nodiscard]] std::vector<ModelStatusSnapshot> status() const;
     [[nodiscard]] std::optional<ModelStatusSnapshot> status(std::string_view model) const;
+    [[nodiscard]] RouterMetricsSnapshot metrics() const;
     // The id `model` resolves to, or nullopt.
     [[nodiscard]] std::optional<std::string> resolve(std::string_view model) const;
 
@@ -414,6 +434,8 @@ private:
     void release_active_load_locked(std::size_t index);
     [[nodiscard]] std::vector<int> all_tracked_devices_locked() const;
     void refresh_slot_backing_locked(std::size_t index);
+    void emit_router_log(std::string_view event, std::string_view model,
+                         std::string_view detail) const noexcept;
 
     const RegistryPolicy policy_;
     const ModelServiceFactory factory_;
@@ -435,6 +457,14 @@ private:
     std::optional<std::size_t> eviction_owner_;
     // Active drain reservation owned by at most one blocked waiter at a time.
     std::optional<DrainReservation> drain_reservation_;
+    std::uint64_t loads_total_            = 0;
+    std::uint64_t wakes_total_            = 0;
+    std::uint64_t load_failures_total_    = 0;
+    std::uint64_t memory_shortages_total_ = 0;
+    std::uint64_t room_timeouts_total_    = 0;
+    std::uint64_t suspensions_total_      = 0;
+    std::uint64_t evictions_total_        = 0;
+    std::uint64_t oom_recoveries_total_   = 0;
     std::thread idle_thread_;
 };
 
