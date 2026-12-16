@@ -1,4 +1,4 @@
-# NInfer-all
+# NInfer-all-swap
 
 A C++/CUDA inference engine for the Qwen3.5 model family (Qwen3.6 and Qwen3.8 27B, Qwen3.6-35B-A3B,
 their fine-tunes, Ternary Bonsai 2 and 2.5 and the 27B looped by Jason Titus's adapter),
@@ -15,8 +15,9 @@ a state, each option with its probability, through TypeSafe's System One and Ope
 [Highlights](#highlights) · [Features](#features) · [Docker](#docker) · [Building](#building) ·
 [Documentation](docs/README.md)
 
-NInfer-all continues [NInfer](https://github.com/Neroued/ninfer) through the NInfer-3090 line and
-carries the work of several forks; [CONTRIBUTORS.md](CONTRIBUTORS.md) credits each of them.
+NInfer-all-swap continues [NInfer-all](https://github.com/iamwavecut/ninfer-all) and
+[NInfer](https://github.com/Neroued/ninfer) through the NInfer-3090 line with memory-aware
+multi-model routing. [CONTRIBUTORS.md](CONTRIBUTORS.md) credits each contributor.
 
 > [!IMPORTANT]
 > ### Looking for long-term sponsors
