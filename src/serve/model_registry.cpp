@@ -1,5 +1,7 @@
 #include "serve/model_registry.h"
 
+#include "core/pinned_memory.h"
+
 #include <algorithm>
 #include <exception>
 #include <map>
@@ -421,10 +423,12 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
 
     // Build live per-device and host budgets (subtracting global headroom once, unbacked
     // commitments of resident models, and another waiter's drain reservation if active).
+    // When `cached_sample` is non-null, reuses one probe across all waiters in the same pass.
     const auto sample_budgets = [&](std::size_t candidate_index,
                                     const AdmissionEntry& entry,
                                     std::vector<ninfer::runtime::DeviceAdmissionBudget>& dev_out,
-                                    ninfer::runtime::HostAdmissionBudget& host_out) {
+                                    ninfer::runtime::HostAdmissionBudget& host_out,
+                                    std::optional<SystemMemorySample>& cached_sample) {
         const std::vector<int> devices = all_tracked_devices_locked();
 
         // Sample resident and waking Engine backing BEFORE probing live free memory so
@@ -510,7 +514,8 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
             max_ram_headroom = std::max(max_ram_headroom, res.model_ram_headroom);
         }
 
-        const SystemMemorySample sample = memory_hooks_.probe(devices);
+        if (!cached_sample) { cached_sample = memory_hooks_.probe(devices); }
+        const SystemMemorySample& sample = *cached_sample;
 
         // Subtract an active blocked waiter's reservation when evaluating a DIFFERENT waiter.
         if (drain_reservation_ && drain_reservation_->owner != candidate_index) {
@@ -613,8 +618,9 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
         [&](const AdmissionEntry& entry,
             std::vector<ninfer::runtime::DeviceAdmissionBudget>& dev_budgets,
             ninfer::runtime::HostAdmissionBudget& host_budget,
-            ninfer::runtime::MemoryAdmissionResult& out_res) -> bool {
-        sample_budgets(entry.index, entry, dev_budgets, host_budget);
+            ninfer::runtime::MemoryAdmissionResult& out_res,
+            std::optional<SystemMemorySample>& cached_sample) -> bool {
+        sample_budgets(entry.index, entry, dev_budgets, host_budget, cached_sample);
         out_res = ninfer::runtime::assess_memory_admission(dev_budgets, host_budget,
                                                            entry.device_demands, entry.host_demand);
         return count_allows() && out_res.admitted();
@@ -744,13 +750,15 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
         if (self == nullptr) { throw ModelLoadFailed("admission entry disappeared"); }
 
         // Evaluate self against live budgets (including outstanding active_loads_ reservations).
+        // Reuse one hardware memory probe across self and all earlier waiters in this pass.
+        std::optional<SystemMemorySample> pass_sample;
         std::vector<ninfer::runtime::DeviceAdmissionBudget> self_dev_budgets;
         ninfer::runtime::HostAdmissionBudget self_host_budget;
         ninfer::runtime::MemoryAdmissionResult self_result;
         const bool self_can_overlap = concurrency_allows(*self);
         const bool self_fits =
             (self_can_overlap || active_loads_.empty()) &&
-            entry_fits_now(*self, self_dev_budgets, self_host_budget, self_result);
+            entry_fits_now(*self, self_dev_budgets, self_host_budget, self_result, pass_sample);
 
         // Immediately refuse if a required memory probe is unavailable.
         if (self_result.failure == ninfer::runtime::MemoryAdmissionFailure::VramUnavailable ||
@@ -814,15 +822,19 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                     *max_host.pin_limit_bytes =
                         sat_add(*max_host.pin_limit_bytes, u.released_pinned_bytes);
                 }
-                // Also credit unbacked commitment of eligible victims.
+                // Also credit unbacked commitment of eligible victims. Device commitments are
+                // charged only for Loaded slots in sample_budgets, so credit them only for Loaded.
                 const auto backing = slot.service->current_backing();
-                for (const auto& peak : slot.guaranteed_device_peaks) {
-                    const std::uint64_t unb = ninfer::runtime::unbacked_commitment_bytes(
-                        peak.budget_bytes, device_bytes_for(backing.devices, peak.device));
-                    for (auto& d : max_dev) {
-                        if (d.device == peak.device) {
-                            d.pending_unbacked_bytes =
-                                d.pending_unbacked_bytes > unb ? d.pending_unbacked_bytes - unb : 0;
+                if (slot.state == ModelState::Loaded) {
+                    for (const auto& peak : slot.guaranteed_device_peaks) {
+                        const std::uint64_t unb = ninfer::runtime::unbacked_commitment_bytes(
+                            peak.budget_bytes, device_bytes_for(backing.devices, peak.device));
+                        for (auto& d : max_dev) {
+                            if (d.device == peak.device) {
+                                d.pending_unbacked_bytes =
+                                    d.pending_unbacked_bytes > unb ? d.pending_unbacked_bytes - unb
+                                                                   : 0ULL;
+                            }
                         }
                     }
                 }
@@ -859,7 +871,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
             std::vector<ninfer::runtime::DeviceAdmissionBudget> cand_dev;
             ninfer::runtime::HostAdmissionBudget cand_host;
             ninfer::runtime::MemoryAdmissionResult cand_res;
-            if (entry_fits_now(candidate, cand_dev, cand_host, cand_res)) {
+            if (entry_fits_now(candidate, cand_dev, cand_host, cand_res, pass_sample)) {
                 oldest_feasible = candidate.index;
                 break;
             }
@@ -972,8 +984,10 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
             if (force_unload_sleeper) {
                 ok = unload_locked(lock, *victim, why);
             } else {
-                // Phase 3 rule: suspend only if suspendable AND host RAM + pin limits can hold
-                // both the snapshot transition and the incoming load; otherwise unload.
+                // Phase 3 rule: suspend only if suspendable, host RAM + pin limits can hold both
+                // the snapshot transition and the incoming load, and suspending actually reduces
+                // the deficit without forcing an immediate unload of the same victim on the next
+                // pass; otherwise unload directly.
                 bool should_suspend = false;
                 if (models_[*victim].service->suspendable() && ram_deficit == 0 &&
                     pin_deficit == 0) {
@@ -983,7 +997,39 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                                              sleep_t.additional_peak_ram_bytes),
                         .pinned_bytes = sat_add(self->host_demand.pinned_bytes,
                                                 sleep_t.additional_peak_pinned_bytes)};
-                    should_suspend =
+                    bool sleep_helps = dev_deficits.empty();
+                    bool needs_full_unload = false;
+                    if (!dev_deficits.empty()) {
+                        const auto unload_t = models_[*victim].service->unload_transition();
+                        for (const auto& [dev, def] : dev_deficits) {
+                            if (def == 0) { continue; }
+                            const std::uint64_t sleep_rel =
+                                device_bytes_for(sleep_t.released_devices, dev);
+                            if (sleep_rel > 0) { sleep_helps = true; }
+                            const std::uint64_t unload_rel =
+                                device_bytes_for(unload_t.released_devices, dev);
+                            if (sleep_rel < def && unload_rel >= def) {
+                                // Check whether any other idle victim can cover the remaining
+                                // deficit after sleep; if not, unloading directly avoids a
+                                // redundant suspend followed by an immediate unload.
+                                bool other_covers = false;
+                                for (std::size_t j = 0; j < models_.size(); ++j) {
+                                    if (j == keep || j == *victim) { continue; }
+                                    const Slot& o = models_[j];
+                                    if ((o.state == ModelState::Loaded ||
+                                         (o.state == ModelState::Sleeping && !o.held)) &&
+                                        o.requests == 0 && o.service &&
+                                        device_bytes_for(o.service->unload_transition().released_devices,
+                                                         dev) > 0) {
+                                        other_covers = true;
+                                        break;
+                                    }
+                                }
+                                if (!other_covers) { needs_full_unload = true; }
+                            }
+                        }
+                    }
+                    should_suspend = sleep_helps && !needs_full_unload &&
                         ninfer::runtime::assess_host_admission(self_host_budget, combined)
                             .admitted();
                 }
@@ -1161,6 +1207,7 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                                        bool respect_hold) {
     const Clock::time_point deadline = Clock::now() + policy_.room_timeout;
     int oom_retries                  = 0;
+    std::shared_ptr<LoadAttempt> owned_attempt;
     for (;;) {
         Slot& slot = models_[index];
         if (stopping_) { throw ModelLoadFailed("the server is stopping"); }
@@ -1168,7 +1215,7 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
         if (respect_hold && slot.state == ModelState::Sleeping && slot.held) {
             throw ModelNotLoaded("model '" + slot.definition.id + "' is suspended");
         }
-        if (slot.load_attempt) {
+        if (slot.load_attempt && slot.load_attempt != owned_attempt) {
             const std::shared_ptr<LoadAttempt> attempt = slot.load_attempt;
             ++attempt->waiters;
             changed_.wait(lock, [&] { return slot.load_attempt != attempt || stopping_; });
@@ -1217,6 +1264,12 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                     } catch (const std::exception& error) {
                         detail = error.what();
                     } catch (...) {}
+                    if (owned_attempt) {
+                        owned_attempt->failure_kind = LoadFailureKind::LoadFailed;
+                        owned_attempt->failure =
+                            "model '" + definition.id + "' failed to load: " + detail;
+                        models_[index].load_attempt.reset();
+                    }
                     models_[index].failed     = true;
                     models_[index].last_error = detail;
                     publish_locked(index);
@@ -1224,13 +1277,23 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                                           detail);
                 }
                 // Recheck slot state after reacquiring mutex_.
-                if (stopping_) { throw ModelLoadFailed("the server is stopping"); }
+                if (stopping_) {
+                    if (owned_attempt) {
+                        owned_attempt->failure_kind = LoadFailureKind::LoadFailed;
+                        owned_attempt->failure      = "the server is stopping";
+                        models_[index].load_attempt.reset();
+                        publish_locked(index);
+                    }
+                    throw ModelLoadFailed("the server is stopping");
+                }
                 if (models_[index].state == ModelState::Loaded) { return; }
                 if (respect_hold && models_[index].state == ModelState::Sleeping &&
                     models_[index].held) {
                     throw ModelNotLoaded("model '" + definition.id + "' is suspended");
                 }
-                if (models_[index].load_attempt || models_[index].state == ModelState::Unloading ||
+                if ((models_[index].load_attempt &&
+                     models_[index].load_attempt != owned_attempt) ||
+                    models_[index].state == ModelState::Unloading ||
                     models_[index].state == ModelState::Sleeping) {
                     continue;
                 }
@@ -1280,7 +1343,8 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             entry.min_host_demand = entry.host_demand;
         }
 
-        const auto attempt = std::make_shared<LoadAttempt>();
+        const auto attempt = owned_attempt ? owned_attempt : std::make_shared<LoadAttempt>();
+        owned_attempt      = attempt;
         if (router_) { admissions_.push_back(entry); }
         models_[index].load_attempt = attempt;
 
@@ -1378,9 +1442,8 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                 } catch (const std::exception& error) {
                     if (memory_hooks_.is_oom_failure(error)) {
                         is_host_oom =
-                            dynamic_cast<const std::bad_alloc*>(&error) != nullptr ||
-                            std::string_view(error.what()).find("host") != std::string_view::npos ||
-                            std::string_view(error.what()).find("Host") != std::string_view::npos;
+                            dynamic_cast<const ninfer::HostMemoryExhausted*>(&error) != nullptr ||
+                            dynamic_cast<const std::bad_alloc*>(&error) != nullptr;
                         oom_retry = true;
                     }
                 } catch (...) {}
@@ -1408,12 +1471,12 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             };
             done.state = waking ? ModelState::Sleeping : ModelState::Unloaded;
             if (oom_retry) {
-                // Wait for any concurrent loads or evictions to settle before selecting a victim.
-                changed_.wait(lock, [&] {
+                // Wait (bounded by deadline) for any concurrent loads or evictions to settle.
+                changed_.wait_until(lock, deadline, [&] {
                     return stopping_ || (active_loads_.empty() && !eviction_owner_.has_value());
                 });
                 std::optional<std::size_t> victim;
-                if (!stopping_) {
+                if (!stopping_ && active_loads_.empty() && !eviction_owner_.has_value()) {
                     for (std::size_t i = 0; i < models_.size(); ++i) {
                         if (i == index) { continue; }
                         const Slot& other = models_[i];
@@ -1434,7 +1497,8 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                     eviction_owner_ = index;
                     (void)unload_locked(lock, *victim, "oom_recovery");
                     eviction_owner_.reset();
-                    done.load_attempt.reset();
+                    // Keep done.load_attempt intact so joined waiters stay bound to this single
+                    // load attempt across the one retry instead of spawning extra OOM retries.
                     publish_locked(index);
                     continue;
                 }
@@ -1900,7 +1964,7 @@ void ModelRegistry::idle_loop() {
         for (std::size_t index = 0; index < models_.size(); ++index) {
             Slot& slot = models_[index];
             if (slot.requests != 0 || slot.load_attempt || !active_loads_.empty() ||
-                eviction_owner_.has_value()) {
+                eviction_owner_.has_value() || drain_reservation_.has_value()) {
                 continue;
             }
             const auto idle = now - slot.last_used;
@@ -1945,7 +2009,8 @@ void ModelRegistry::idle_loop() {
                                     max_ram_headroom,
                                     other.definition.options.context_cache.host_cache_reserve_bytes);
                             }
-                            const SystemMemorySample sample = memory_hooks_.probe({});
+                            const SystemMemorySample sample =
+                                memory_hooks_.probe(all_tracked_devices_locked());
                             const std::uint64_t ram_hr =
                                 ninfer::runtime::effective_headroom_bytes(
                                     policy_.ram_reserve_bytes,

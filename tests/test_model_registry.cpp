@@ -2119,13 +2119,23 @@ void review_followup_regressions() {
              .estimator = sim_estimator(specs)});
 
         { auto l = reg.acquire("sleeper"); }
-        // Requesting "large" (9 GiB) first suspends "sleeper" (freeing 4 GiB, leaving 8 GiB
-        // usable), then unloads sleeping "sleeper" to recover its 2 GiB retained VRAM.
+        // Put sleeper to sleep explicitly, then request "large" (9 GiB) which needs the 2 GiB
+        // retained by the sleeper in addition to the 8 GiB usable VRAM.
+        reg.sleep("sleeper", false, false);
         { auto l = reg.acquire("large"); }
         expect(mem.sleeping_evictions == 1,
                "sleeping model with retained VRAM is unloaded for device deficit");
         expect(reg.metrics().models_loaded == 1 && reg.metrics().models_sleeping == 0,
                "large model loads cleanly after unloading sleeper for VRAM");
+
+        // When sleeper is Loaded and suspending it alone cannot cover the deficit with no other
+        // idle victim, unload directly instead of suspending then immediately unloading (Opus #10).
+        reg.unload("large");
+        { auto l = reg.acquire("sleeper"); }
+        const std::uint64_t suspends_before = reg.metrics().suspensions_total;
+        { auto l = reg.acquire("large"); }
+        expect(reg.metrics().suspensions_total == suspends_before,
+               "victim is unloaded directly when suspend alone cannot cover VRAM deficit");
     }
 
     // 2. Startup group with transient upload staging (peak > steady): both models pass pre-check
@@ -2277,6 +2287,103 @@ void review_followup_regressions() {
         std::this_thread::sleep_for(std::chrono::milliseconds(1600));
         expect(reg.metrics().models_sleeping == 0 && reg.metrics().models_loaded == 2,
                "idle suspension respects another resident model's larger host RAM headroom");
+    }
+
+    // 6. Impossible-fit check must NOT credit a sleeping model's unbacked device peak against
+    // another loaded model's real unbacked device commitment (Opus #1).
+    {
+        SimMemory mem;
+        mem.free_vram[0] = 21 * kGiB; // 20 GiB usable after 1 GiB reserve
+        mem.free_ram     = 64 * kGiB;
+        Journal journal;
+        const std::map<std::string, SimModelSpec> specs{
+            {"sleeper",
+             {.device                    = 0,
+              .vram_bytes                = 12 * kGiB,
+              .ram_bytes                 = 1 * kGiB,
+              .suspendable               = true,
+              .snapshot_bytes            = 2 * kGiB,
+              .sleep_retained_vram_bytes = 1 * kGiB}},
+            {"busy_unbacked",
+             {.device             = 0,
+              .vram_bytes         = 8 * kGiB,
+              .initial_vram_bytes = 2 * kGiB, // 6 GiB unbacked device commitment
+              .ram_bytes          = 1 * kGiB}},
+            {"too_big", {.device = 0, .vram_bytes = 21 * kGiB, .ram_bytes = 1 * kGiB}},
+        };
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        policy.room_timeout = std::chrono::seconds(2);
+        ModelRegistry reg(
+            {model("sleeper"), model("busy_unbacked"), model("too_big")}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        { auto l = reg.acquire("sleeper"); }
+        reg.sleep("sleeper", false, false);
+        auto keep_busy = reg.acquire("busy_unbacked");
+        // Free VRAM is 18 GiB; unloading sleeper + busy_unbacked yields 20 GiB usable, so 21 GiB
+        // cannot fit. Before the fix, sleeper's 11 GiB unbacked device peak was erroneously
+        // subtracted from pending_dev.
+        bool refused = false;
+        try {
+            (void)reg.acquire("too_big");
+        } catch (const ModelInsufficientMemory&) { refused = true; }
+        expect(refused && reg.metrics().evictions_total == 0,
+               "oversized model refuses immediately without crediting sleeper device peaks");
+    }
+
+    // 7. Concurrent requests for the same OOM-failing model share one LoadAttempt across the
+    // single retry and trigger at most one OOM eviction (Opus #4).
+    {
+        SimMemory mem;
+        mem.free_vram[0] = 24 * kGiB;
+        mem.free_ram     = 64 * kGiB;
+        Journal journal;
+        const std::map<std::string, SimModelSpec> specs{
+            {"idle1", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 1 * kGiB}},
+            {"idle2", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 1 * kGiB}},
+            {"oom_shared", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 1 * kGiB}},
+        };
+        std::atomic<int> oom_attempts{0};
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        ModelRegistry reg(
+            {model("idle1"), model("idle2"), model("oom_shared")}, policy,
+            [&](const ModelDefinition& def) {
+                if (def.id == "oom_shared") {
+                    ++oom_attempts;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                    throw std::runtime_error("simulated device OOM");
+                }
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe          = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator      = sim_estimator(specs),
+             .is_oom_failure = [](const std::exception&) { return true; }});
+
+        { auto l1 = reg.acquire("idle1"); }
+        { auto l2 = reg.acquire("idle2"); }
+        std::atomic<int> failures_seen{0};
+        auto worker = [&] {
+            try {
+                (void)reg.acquire("oom_shared");
+            } catch (const ModelLoadFailed&) { ++failures_seen; }
+        };
+        std::thread t1(worker);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        std::thread t2(worker);
+        t1.join();
+        t2.join();
+        expect(failures_seen == 2 && oom_attempts == 2 && reg.metrics().oom_recoveries_total == 1,
+               "concurrent waiters share one OOM retry without spawning extra OOM evictions");
     }
 }
 
