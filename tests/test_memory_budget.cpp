@@ -415,7 +415,9 @@ void test_v3_bindings_routed_expert_and_component_classification() {
 
     for (const auto& [arch, expert_name] : std::vector<std::pair<std::string_view, std::string_view>>{
              {"Qwen4ExpForCausalLM", "text/layers/0/moe/experts/0/gate"},
-             {"Gemma4ForCausalLM", "text/layers/0/moe/gate_up"}}) {
+             {"Gemma4ForCausalLM", "text/layers/0/moe/gate_up"},
+             {"DeepseekV41ForCausalLM", "text/layers/0/moe/gate_up"},
+             {"Inkling2ForCausalLM", "text/layers/0/moe/gate_up"}}) {
         const auto dir = make_bound_dir(arch, expert_name);
         EngineOptions opts;
         opts.device              = 0;
@@ -432,6 +434,19 @@ void test_v3_bindings_routed_expert_and_component_classification() {
             expect(host_est.devices[0].workspace_bytes == 1 * kGiB &&
                        host_est.devices[0].expert_cache_bytes == 2 * kGiB,
                    "Gemma 4 accounts for its 1 GiB workspace and two double-buffered layer banks");
+        } else if (arch == "DeepseekV41ForCausalLM") {
+            expect(host_est.devices[0].workspace_bytes == 1536 * kMiB &&
+                       host_est.devices[0].expert_cache_bytes == 2 * kGiB,
+                   "DeepSeek-V4.1 accounts for its 1536 MiB workspace and two layer banks");
+        } else if (arch == "Inkling2ForCausalLM") {
+            expect(host_est.devices[0].workspace_bytes == 2 * kGiB &&
+                       host_est.devices[0].expert_cache_bytes == 2 * kGiB,
+                   "Inkling 2 off-GPU residency accounts for its 2 GiB workspace and two layer banks");
+            EngineOptions dev_opts    = opts;
+            dev_opts.expert_residency = ExpertResidency::Device;
+            const LoadMemoryEstimate dev_est = estimate_artifact_load(dev_opts, dir);
+            expect(dev_est.devices[0].workspace_bytes == 1280 * kMiB,
+                   "Inkling 2 device residency accounts for its 1280 MiB workspace");
         }
 
         opts.expert_residency = ExpertResidency::Disk;

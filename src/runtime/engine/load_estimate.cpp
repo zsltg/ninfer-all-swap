@@ -441,9 +441,10 @@ FamilyKvAndState estimate_family_kv_and_state(std::string_view architecture,
         out.total_kv_bytes    = sat_mul(per_tok, tokens);
         out.per_seq_kv_bytes  = sequences > 0 ? out.total_kv_bytes / sequences : out.total_kv_bytes;
         out.total_state_bytes = sat_mul(sat_mul(sequences, layers), sat_mul(hidden, 2ULL));
-        // Conservative workspace allowance for Hy4-Flash prefill chunking (2048 -> 1024 -> 512).
+        // Measured workspaces: DeepSeek-V4.1-Flash uses about 1,460 MiB on sm_86; Hy4-Flash keeps a
+        // conservative 384 MiB allowance for prefill chunking (2048 -> 1024 -> 512).
         out.workspace_per_device =
-            architecture == "HYV4FlashForCausalLM" ? 384ULL * kMiB : kDefaultWorkspaceBytes;
+            architecture == "DeepseekV41ForCausalLM" ? 1536ULL * kMiB : 384ULL * kMiB;
         return out;
     }
 
@@ -453,10 +454,13 @@ FamilyKvAndState estimate_family_kv_and_state(std::string_view architecture,
             options.loop_kv == LoopKvCache::PerPass ? sat_mul(layers, 2ULL) : layers;
         const std::uint64_t kv_per_tok =
             scale_elem(sat_mul(sat_mul(2ULL, visits), sat_mul(kv_heads, head_dim)));
-        out.total_kv_bytes       = sat_mul(kv_per_tok, tokens);
-        out.per_seq_kv_bytes     = sequences > 0 ? out.total_kv_bytes / sequences : out.total_kv_bytes;
-        out.total_state_bytes    = sat_mul(sat_mul(sequences, visits), sat_mul(hidden, 2ULL));
-        out.workspace_per_device = 1024ULL * kMiB;
+        out.total_kv_bytes   = sat_mul(kv_per_tok, tokens);
+        out.per_seq_kv_bytes = sequences > 0 ? out.total_kv_bytes / sequences : out.total_kv_bytes;
+        out.total_state_bytes = sat_mul(sat_mul(sequences, visits), sat_mul(hidden, 2ULL));
+        // Measured sm_86 workspace is about 1,182 MiB for device experts and 1,974 MiB for off-GPU
+        // experts (4096-token prompt spans).
+        out.workspace_per_device =
+            options.expert_residency == ExpertResidency::Device ? 1280ULL * kMiB : 2048ULL * kMiB;
         return out;
     }
 
