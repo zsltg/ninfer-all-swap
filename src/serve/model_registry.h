@@ -100,6 +100,10 @@ struct RegistryPolicy {
     // Global router reserves (unset uses Engine defaults: 1 GiB per GPU, 3 GiB host RAM).
     std::optional<std::uint64_t> vram_reserve_bytes;
     std::optional<std::uint64_t> ram_reserve_bytes;
+    // Maximum simultaneous model loads or wakes in memory-aware router mode (1 = sequential,
+    // 0 with load_concurrency_auto = true overlaps loads targeting disjoint GPUs).
+    std::uint32_t load_concurrency = 1;
+    bool load_concurrency_auto     = false;
     bool autoload            = true;
     // Zero disables each idle transition.
     std::chrono::seconds sleep_idle{0};
@@ -333,6 +337,16 @@ private:
         std::uint64_t reserved_pinned_bytes = 0;
     };
 
+    struct ActiveLoadReservation {
+        std::size_t index                 = 0;
+        bool waking                       = false;
+        std::map<int, std::uint64_t> peak_device_bytes;
+        std::uint64_t peak_ram_bytes      = 0;
+        std::uint64_t peak_pinned_bytes   = 0;
+        std::uint64_t model_vram_headroom = 0;
+        std::uint64_t model_ram_headroom  = 0;
+    };
+
     struct Slot {
         ModelDefinition definition;
         ModelState state = ModelState::Unloaded;
@@ -393,6 +407,8 @@ private:
     void idle_loop();
     [[nodiscard]] std::size_t loaded_count_locked() const;
     [[nodiscard]] bool memory_routing_active() const noexcept;
+    [[nodiscard]] bool concurrent_loading_enabled() const noexcept;
+    void release_active_load_locked(std::size_t index);
     [[nodiscard]] std::vector<int> all_tracked_devices_locked() const;
     void refresh_slot_backing_locked(std::size_t index);
 
@@ -407,11 +423,13 @@ private:
     std::deque<ModelEvent> events_;
     std::uint64_t first_event_ = 1;
     bool stopping_             = false;
-    // One entry per router model awaiting admission (separate from the single load/wake permit).
+    // One entry per router model awaiting admission.
     std::deque<AdmissionEntry> admissions_;
-    // Single transition permit (load, wake or eviction) held only during active work, never while
-    // waiting for room.
-    std::optional<std::size_t> permit_owner_;
+    // In-flight model loads or wakes with their reserved peak device and host footprints.
+    std::vector<ActiveLoadReservation> active_loads_;
+    // Single eviction permit held while choosing and executing an eviction transition so two
+    // operations never select the same victim.
+    std::optional<std::size_t> eviction_owner_;
     // Active drain reservation owned by at most one blocked waiter at a time.
     std::optional<DrainReservation> drain_reservation_;
     std::thread idle_thread_;

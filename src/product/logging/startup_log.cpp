@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -187,6 +188,7 @@ struct StartupLogRenderer::Impl {
     ~Impl() { progress->clear(); }
 
     void render(const StartupEvent& event) {
+        std::lock_guard<std::mutex> lock(mutex);
         const PhasePresentation presentation = phase_presentation(event.phase);
         const std::size_t index              = static_cast<std::size_t>(event.phase);
         switch (event.status) {
@@ -249,6 +251,7 @@ struct StartupLogRenderer::Impl {
         }
     }
 
+    std::mutex mutex;
     std::shared_ptr<spdlog::logger> logger;
     std::shared_ptr<TerminalProgress> progress;
     std::array<std::chrono::nanoseconds, kStartupPhaseCount> next_refresh{};
@@ -269,6 +272,7 @@ StartupObserver StartupLogRenderer::observer() {
 }
 
 void StartupLogRenderer::report_error(std::string_view error, std::string_view options) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->progress->clear();
     impl_->logger->error("{}", format_pretty_text(error));
     const std::optional<StartupPhase> phase = impl_->failed_phase;
@@ -282,6 +286,7 @@ void StartupLogRenderer::report_error(std::string_view error, std::string_view o
 }
 
 void StartupLogRenderer::engine_ready(const LoadSummary& load) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->progress->clear();
     const double total_seconds = impl_->engine_elapsed_ns != 0
                                      ? static_cast<double>(impl_->engine_elapsed_ns) * 1.0e-9

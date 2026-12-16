@@ -34,6 +34,7 @@
 #include <cmath>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -643,6 +644,10 @@ namespace {
 // its memory; the result goes to the profile file for the next start. The installed profile is the
 // calibrated entry layered over the compiled table's (runtime/engine/device_profile.h).
 void install_device_route_profile_on(const EngineOptions& options, int device) {
+    // Serialize profile lookup, calibration, and atomic file writes across concurrent Engine
+    // startups so two cold loads never calibrate the same GPU at once.
+    static std::mutex profile_mutex;
+    const std::lock_guard<std::mutex> profile_lock(profile_mutex);
     if (options.device_profile == "off") {
         ops::install_device_route_profile(device, nullptr);
         return;

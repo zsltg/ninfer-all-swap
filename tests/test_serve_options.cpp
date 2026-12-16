@@ -2579,24 +2579,36 @@ int main() {
         failures += check(router_auto.router() && router_auto.models_max == 0 &&
                               router_auto.models_memory_aware &&
                               !router_auto.models_vram_reserve_bytes &&
-                              !router_auto.models_ram_reserve_bytes,
-                          "router mode must default to --models-max auto with memory awareness");
+                              !router_auto.models_ram_reserve_bytes &&
+                              router_auto.models_load_concurrency == 1 &&
+                              !router_auto.models_load_concurrency_auto,
+                          "router mode must default to --models-max auto and sequential loads");
 
         const auto router_explicit =
             parse({"ninfer-serve", "--models-dir", "/models", "--models-max", "auto",
-                   "--models-vram-reserve-mib", "2048", "--models-ram-reserve-mib", "4096"});
+                   "--models-vram-reserve-mib", "2048", "--models-ram-reserve-mib", "4096",
+                   "--models-load-concurrency", "2"});
         failures += check(router_explicit.models_max == 0 && router_explicit.models_memory_aware &&
                               router_explicit.models_vram_reserve_bytes == (2048ULL << 20) &&
-                              router_explicit.models_ram_reserve_bytes == (4096ULL << 20),
-                          "router reserve flags and --models-max auto did not parse");
+                              router_explicit.models_ram_reserve_bytes == (4096ULL << 20) &&
+                              router_explicit.models_load_concurrency == 2 &&
+                              !router_explicit.models_load_concurrency_auto,
+                          "router reserve and load-concurrency flags did not parse");
         bool reserve_leaked = false;
         for (const auto& layer : router_explicit.model_layers) {
             for (const std::string& arg : layer.arguments) {
                 reserve_leaked = reserve_leaked || arg == "--models-vram-reserve-mib" ||
-                                 arg == "--models-ram-reserve-mib" || arg == "--models-max";
+                                 arg == "--models-ram-reserve-mib" || arg == "--models-max" ||
+                                 arg == "--models-load-concurrency";
             }
         }
-        failures += check(!reserve_leaked, "router reserve options leaked into model_layers");
+        failures += check(!reserve_leaked, "router options leaked into model_layers");
+
+        const auto router_conc_auto = parse({"ninfer-serve", "--models-dir", "/models",
+                                             "--models-load-concurrency", "auto"});
+        failures += check(router_conc_auto.models_load_concurrency == 0 &&
+                              router_conc_auto.models_load_concurrency_auto,
+                          "--models-load-concurrency auto did not enable automatic concurrency");
 
         const auto router_capped =
             parse({"ninfer-serve", "--models-dir", "/models", "--models-max", "3"});
@@ -2616,8 +2628,13 @@ int main() {
                  {"ninfer-serve", "--models-dir", "/models", "--models-max", "bad"},
                  {"ninfer-serve", "--models-dir", "/models", "--models-vram-reserve-mib", "-1"},
                  {"ninfer-serve", "--models-dir", "/models", "--models-ram-reserve-mib", "abc"},
+                 {"ninfer-serve", "--models-dir", "/models", "--models-load-concurrency", "0"},
+                 {"ninfer-serve", "--models-dir", "/models", "--models-load-concurrency", "-1"},
+                 {"ninfer-serve", "--models-dir", "/models", "--models-load-concurrency", "bad"},
                  {"ninfer-serve", "model.ninfer", "--models-vram-reserve-mib", "512"},
-                 {"ninfer-serve", "model.ninfer", "--models-ram-reserve-mib", "512"}}) {
+                 {"ninfer-serve", "model.ninfer", "--models-ram-reserve-mib", "512"},
+                 {"ninfer-serve", "model.ninfer", "--models-load-concurrency", "2"},
+                 {"ninfer-serve", "model.ninfer", "--models-load-concurrency", "auto"}}) {
             bool rejected = false;
             try {
                 (void)parse(bad);

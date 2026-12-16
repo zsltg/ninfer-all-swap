@@ -196,9 +196,9 @@ constexpr std::string_view kContextCapacitySettings[] = {
 bool router_option(std::string_view argument) {
     return argument == "--models-dir" || argument == "--models-preset" ||
            argument == "--models-max" || argument == "--models-vram-reserve-mib" ||
-           argument == "--models-ram-reserve-mib" || argument == "--sleep-idle-seconds" ||
-           argument == "--unload-idle-seconds" || argument == "--models-switch-seconds" ||
-           argument == "--models-hold-seconds";
+           argument == "--models-ram-reserve-mib" || argument == "--models-load-concurrency" ||
+           argument == "--sleep-idle-seconds" || argument == "--unload-idle-seconds" ||
+           argument == "--models-switch-seconds" || argument == "--models-hold-seconds";
 }
 
 ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::string>& arguments,
@@ -372,6 +372,11 @@ std::string serve_usage_text(const char* argv0) {
            "  --models-ram-reserve-mib N    router-only global free host RAM reserve in MiB\n"
            "                                (default 3072; effective reserve is max of global and\n"
            "                                model headroom)\n"
+           "  --models-load-concurrency 1|N|auto\n"
+           "                                router-only limit on simultaneous model loads or wakes\n"
+           "                                (default 1: sequential; positive N: up to N when\n"
+           "                                combined reservations fit; auto: overlap loads on\n"
+           "                                separate GPUs and keep shared-GPU loads sequential)\n"
            "  --no-models-autoload          a request for a model that is not loaded fails\n"
            "                                instead of loading it (?autoload=1 overrides)\n"
            "  --sleep-idle-seconds N        put a model idle for N s to sleep (needs\n"
@@ -898,6 +903,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     bool spec_explicit                = false;
     bool kv_dtype_explicit            = false;
     bool vision_max_merged_explicit   = false;
+    bool models_load_concurrency_explicit = false;
     std::optional<std::size_t> kv_headroom_mib;
     // Last flag seen that belongs to only one prefix-cache mode, for the cross-mode error.
     const char* legacy_cache_flag  = nullptr;
@@ -1861,6 +1867,23 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.models_ram_reserve_bytes = mib << 20;
             continue;
         }
+        if (arg == "--models-load-concurrency") {
+            const std::string value          = require_value("--models-load-concurrency");
+            models_load_concurrency_explicit = true;
+            if (value == "auto") {
+                options.models_load_concurrency      = 0;
+                options.models_load_concurrency_auto = true;
+                continue;
+            }
+            const int parsed = parse_nonnegative_int(value.c_str(), "models-load-concurrency");
+            if (parsed == 0) {
+                throw std::invalid_argument(
+                    "--models-load-concurrency must be auto or a positive integer");
+            }
+            options.models_load_concurrency      = static_cast<std::uint32_t>(parsed);
+            options.models_load_concurrency_auto = false;
+            continue;
+        }
         if (product::switch_option(arg, "models-autoload",
                                    [&](bool on) { options.models_autoload = on; })) {
             continue;
@@ -2428,6 +2451,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         throw std::invalid_argument(
             "--models-vram-reserve-mib and --models-ram-reserve-mib apply only to router mode, "
             "not a single model or per-model preset section");
+    }
+    if (artifact_given && models_load_concurrency_explicit) {
+        throw std::invalid_argument(
+            "--models-load-concurrency applies only to router mode, not a single model or "
+            "per-model preset section");
     }
     if (options.sleep_idle_seconds != 0 && !options.suspend.enabled && !options.router()) {
         throw product::OptionConflict({"sleep-idle-seconds", "model-suspend"},

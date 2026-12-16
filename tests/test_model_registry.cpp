@@ -1674,6 +1674,290 @@ void memory_multi_victim_drain_polling_timeout_and_failed_sleep() {
     }
 }
 
+void memory_concurrent_loading_coordination() {
+    // 1. Fixed N=2 concurrent loading: A and B fit together and overlap while resident C remains
+    // immediately acquirable without waiting on either load.
+    {
+        Journal journal;
+        SimMemory mem;
+        mem.free_vram[0] = 20 * kGiB; // 19 GiB usable
+        mem.free_ram     = 32 * kGiB;
+        const std::map<std::string, SimModelSpec> specs{
+            {"c", {.device = 0, .vram_bytes = 3 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = false}},
+            {"a", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 2 * kGiB, .suspendable = false}},
+            {"b", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 2 * kGiB, .suspendable = false}},
+        };
+        std::mutex barrier_mu;
+        std::condition_variable barrier_cv;
+        int in_flight            = 0;
+        int max_concurrent_loads = 0;
+        bool release_ab          = false;
+
+        RegistryPolicy policy;
+        policy.models_max       = 0;
+        policy.memory_aware     = true;
+        policy.load_concurrency = 2;
+        ModelRegistry reg(
+            {model("c"), model("a"), model("b")}, policy,
+            [&](const ModelDefinition& def) {
+                if (def.id == "a" || def.id == "b") {
+                    std::unique_lock lk(barrier_mu);
+                    ++in_flight;
+                    max_concurrent_loads = std::max(max_concurrent_loads, in_flight);
+                    barrier_cv.notify_all();
+                    barrier_cv.wait_for(lk, std::chrono::seconds(3), [&] { return release_ab; });
+                    --in_flight;
+                }
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        // Pre-load C so we can check resident inference independence during concurrent loads.
+        { auto lc0 = reg.acquire("c"); }
+
+        auto fa = std::async(std::launch::async, [&] { return reg.acquire("a"); });
+        auto fb = std::async(std::launch::async, [&] { return reg.acquire("b"); });
+        {
+            std::unique_lock lk(barrier_mu);
+            expect(barrier_cv.wait_for(lk, std::chrono::seconds(3),
+                                       [&] { return in_flight == 2; }),
+                   "load_concurrency=2 admits both A and B simultaneously when reservations fit");
+        }
+        // Resident C acquires immediately while both A and B are loading!
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto lc       = reg.acquire("c");
+            const auto dt = std::chrono::steady_clock::now() - t0;
+            expect(lc.model() == "c" && dt < std::chrono::milliseconds(500),
+                   "resident model acquisition does not block behind concurrent loads");
+        }
+        {
+            std::lock_guard lk(barrier_mu);
+            release_ab = true;
+        }
+        barrier_cv.notify_all();
+        auto la = fa.get();
+        auto lb = fb.get();
+        expect(max_concurrent_loads == 2 && state_of(reg, "a") == ModelState::Loaded &&
+                   state_of(reg, "b") == ModelState::Loaded &&
+                   state_of(reg, "c") == ModelState::Loaded,
+               "concurrent loads complete cleanly alongside resident model");
+    }
+
+    // 2. Reservation accuracy under tight VRAM and tight RAM: A and B each fit alone, NOT together.
+    // Even with load_concurrency=2, reservation accounting forces safe serialization (max == 1).
+    {
+        Journal journal;
+        SimMemory mem;
+        mem.free_vram[0] = 11 * kGiB; // 10 GiB usable: 6 + 6 = 12 > 10!
+        mem.free_ram     = 32 * kGiB;
+        const std::map<std::string, SimModelSpec> specs{
+            {"a", {.device = 0, .vram_bytes = 6 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = false}},
+            {"b", {.device = 0, .vram_bytes = 6 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = false}},
+        };
+        std::atomic<int> in_flight{0};
+        std::atomic<int> max_concurrent{0};
+
+        RegistryPolicy policy;
+        policy.models_max       = 0;
+        policy.memory_aware     = true;
+        policy.load_concurrency = 2;
+        ModelRegistry reg(
+            {model("a"), model("b")}, policy,
+            [&](const ModelDefinition& def) {
+                const int cur = in_flight.fetch_add(1) + 1;
+                int prev      = max_concurrent.load();
+                while (cur > prev && !max_concurrent.compare_exchange_weak(prev, cur)) {}
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                auto svc = std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+                in_flight.fetch_sub(1);
+                return svc;
+            },
+            true,
+            {.probe = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        auto fa = std::async(std::launch::async, [&] {
+            auto lease = reg.acquire("a");
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            return lease.model();
+        });
+        auto fb = std::async(std::launch::async, [&] {
+            auto lease = reg.acquire("b");
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            return lease.model();
+        });
+        expect(fa.get() == "a" && fb.get() == "b" && max_concurrent.load() == 1,
+               "tight VRAM reservation serializes A and B safely instead of overcommitting");
+        expect(mem.free_vram[0] >= 1 * kGiB,
+               "serialized fallback preserves VRAM reserve throughout");
+    }
+
+    // 3. Auto concurrency: overlaps loads on disjoint GPUs (GPU 0 + GPU 1) and stays sequential on
+    // a shared GPU (GPU 0 + GPU 0). Also covers parallel startup group loading on disjoint GPUs.
+    {
+        Journal journal;
+        SimMemory mem;
+        mem.free_vram[0] = 16 * kGiB;
+        mem.free_vram[1] = 16 * kGiB;
+        mem.free_ram     = 32 * kGiB;
+        const std::map<std::string, SimModelSpec> specs{
+            {"a0", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 2 * kGiB, .suspendable = false}},
+            {"b0", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 2 * kGiB, .suspendable = false}},
+            {"a1", {.device = 1, .vram_bytes = 4 * kGiB, .ram_bytes = 2 * kGiB, .suspendable = false}},
+        };
+        std::atomic<int> in_flight{0};
+        std::atomic<int> max_concurrent{0};
+
+        ModelDefinition d_a0 = model("a0");
+        d_a0.load_on_startup = true;
+        ModelDefinition d_a1 = model("a1");
+        d_a1.load_on_startup = true;
+
+        RegistryPolicy policy;
+        policy.models_max            = 0;
+        policy.memory_aware          = true;
+        policy.load_concurrency      = 0;
+        policy.load_concurrency_auto = true;
+        ModelRegistry reg(
+            {d_a0, model("b0"), d_a1}, policy,
+            [&](const ModelDefinition& def) {
+                const int cur = in_flight.fetch_add(1) + 1;
+                int prev      = max_concurrent.load();
+                while (cur > prev && !max_concurrent.compare_exchange_weak(prev, cur)) {}
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                auto svc = std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+                in_flight.fetch_sub(1);
+                return svc;
+            },
+            true,
+            {.probe = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        // Startup group loads a0 (GPU 0) and a1 (GPU 1) concurrently under auto mode.
+        reg.load_startup_models();
+        expect(max_concurrent.load() == 2 && state_of(reg, "a0") == ModelState::Loaded &&
+                   state_of(reg, "a1") == ModelState::Loaded,
+               "auto load concurrency overlaps disjoint-GPU startup loads");
+
+        reg.unload("a0");
+        reg.unload("a1");
+        max_concurrent.store(0);
+
+        // Two models targeting the same GPU 0 stay sequential under auto mode.
+        auto f_a0 = std::async(std::launch::async, [&] { return reg.acquire("a0"); });
+        auto f_b0 = std::async(std::launch::async, [&] { return reg.acquire("b0"); });
+        auto l_a0 = f_a0.get();
+        auto l_b0 = f_b0.get();
+        expect(max_concurrent.load() == 1 && state_of(reg, "a0") == ModelState::Loaded &&
+                   state_of(reg, "b0") == ModelState::Loaded,
+               "auto load concurrency keeps shared-GPU loads sequential");
+    }
+
+    // 4. Failure isolation during concurrent load: A fails while B loads concurrently; B finishes
+    // unaffected, A releases its reservation cleanly, and A succeeds on retry.
+    {
+        Journal journal;
+        SimMemory mem;
+        mem.free_vram[0] = 16 * kGiB;
+        mem.free_ram     = 32 * kGiB;
+        const std::map<std::string, SimModelSpec> specs{
+            {"fail_once", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 2 * kGiB, .suspendable = false}},
+            {"ok_peer", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 2 * kGiB, .suspendable = false}},
+        };
+        std::mutex barrier_mu;
+        std::condition_variable barrier_cv;
+        int entered              = 0;
+        std::atomic<int> fail_ct{0};
+
+        RegistryPolicy policy;
+        policy.models_max       = 0;
+        policy.memory_aware     = true;
+        policy.load_concurrency = 2;
+        ModelRegistry reg(
+            {model("fail_once"), model("ok_peer")}, policy,
+            [&](const ModelDefinition& def) {
+                {
+                    std::unique_lock lk(barrier_mu);
+                    ++entered;
+                    barrier_cv.notify_all();
+                    if (entered < 2) {
+                        barrier_cv.wait_for(lk, std::chrono::seconds(2),
+                                            [&] { return entered >= 2; });
+                    }
+                }
+                if (def.id == "fail_once" && fail_ct.fetch_add(1) == 0) {
+                    throw std::runtime_error("injected concurrent load failure");
+                }
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        auto f_fail = std::async(std::launch::async, [&] {
+            try {
+                (void)reg.acquire("fail_once");
+                return false;
+            } catch (const ModelLoadFailed&) { return true; }
+        });
+        auto f_ok = std::async(std::launch::async, [&] { return reg.acquire("ok_peer"); });
+
+        expect(f_fail.get(), "failing concurrent load throws ModelLoadFailed");
+        auto l_ok = f_ok.get();
+        expect(state_of(reg, "ok_peer") == ModelState::Loaded &&
+                   state_of(reg, "fail_once") == ModelState::Unloaded &&
+                   reg.status("fail_once")->failed,
+               "concurrent failure stays isolated from healthy peer load");
+        auto l_retry = reg.acquire("fail_once");
+        expect(state_of(reg, "fail_once") == ModelState::Loaded &&
+                   !reg.status("fail_once")->failed,
+               "retry after concurrent failure succeeds with reservation released");
+    }
+
+    // 5. Concurrent wake on GPU 0 and cold load on GPU 1 under auto mode.
+    {
+        Journal journal;
+        SimMemory mem;
+        mem.free_vram[0] = 16 * kGiB;
+        mem.free_vram[1] = 16 * kGiB;
+        mem.free_ram     = 32 * kGiB;
+        const std::map<std::string, SimModelSpec> specs{
+            {"sleeper", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 2 * kGiB, .suspendable = true, .snapshot_bytes = 1 * kGiB}},
+            {"cold_gpu1", {.device = 1, .vram_bytes = 4 * kGiB, .ram_bytes = 2 * kGiB, .suspendable = false}},
+        };
+
+        RegistryPolicy policy;
+        policy.models_max            = 0;
+        policy.memory_aware          = true;
+        policy.load_concurrency      = 0;
+        policy.load_concurrency_auto = true;
+        ModelRegistry reg(
+            {model("sleeper"), model("cold_gpu1")}, policy,
+            [&](const ModelDefinition& def) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        { auto l = reg.acquire("sleeper"); }
+        reg.sleep("sleeper", false, true);
+        expect(state_of(reg, "sleeper") == ModelState::Sleeping, "sleeper enters sleep state");
+
+        auto f_wake = std::async(std::launch::async, [&] { return reg.acquire("sleeper"); });
+        auto f_cold = std::async(std::launch::async, [&] { return reg.acquire("cold_gpu1"); });
+        auto l_wake = f_wake.get();
+        auto l_cold = f_cold.get();
+        expect(state_of(reg, "sleeper") == ModelState::Loaded &&
+                   state_of(reg, "cold_gpu1") == ModelState::Loaded,
+               "concurrent wake on GPU 0 and cold load on GPU 1 both succeed cleanly");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1709,6 +1993,7 @@ int main() {
         memory_simultaneous_loads_failed_retry_and_repeated_cycles();
         memory_unbacked_kv_growth_and_pinned_only_shortage();
         memory_multi_victim_drain_polling_timeout_and_failed_sleep();
+        memory_concurrent_loading_coordination();
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

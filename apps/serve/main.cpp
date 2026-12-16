@@ -339,14 +339,22 @@ int main(int argc, char** argv) {
         }
         // One model's service: its Engine loaded and warmed up. Single-model mode builds it before
         // the registry exists, to learn the model's public id; router mode builds each on demand.
-        const auto make_service = [&](const ninfer::serve::ServeOptions& model_options) {
+        // Each load uses its own StartupLogRenderer so concurrent loads keep separate progress
+        // timers and failure state.
+        const auto make_service = [&](const ninfer::serve::ServeOptions& model_options,
+                                      ninfer::product::StartupLogRenderer* external_startup_log =
+                                          nullptr) {
+            std::optional<ninfer::product::StartupLogRenderer> owned_startup_log;
+            ninfer::product::StartupLogRenderer& model_startup_log =
+                external_startup_log != nullptr ? *external_startup_log
+                                                : owned_startup_log.emplace(logging);
             auto service = std::make_unique<ninfer::serve::GenerationService>(
-                model_options, startup_log.observer(),
+                model_options, model_startup_log.observer(),
                 ninfer::product::engine_diagnostic_observer(logger),
                 [&operational_log](const ninfer::SlotAutoSaveEvent& event) {
                     operational_log.slot_auto_save(event);
                 });
-            startup_log.engine_ready(service->load_summary());
+            model_startup_log.engine_ready(service->load_summary());
             operational_log.engine_capacity(*service);
             using Clock                            = std::chrono::steady_clock;
             const Clock::time_point warmup_started = Clock::now();
@@ -369,7 +377,8 @@ int main(int argc, char** argv) {
         if (!options.router()) {
             try {
                 first = make_service(
-                    options.copies.empty() ? options : ninfer::serve::copy_options(options, 0));
+                    options.copies.empty() ? options : ninfer::serve::copy_options(options, 0),
+                    &startup_log);
             } catch (const std::exception& exception) {
                 // The startup log names the phase that failed; this is why.
                 startup_log.report_error(exception.what(), "--max-concurrency or --max-context");
@@ -428,15 +437,17 @@ int main(int argc, char** argv) {
         ninfer::serve::ModelRegistry registry(
             std::move(definitions),
             ninfer::serve::RegistryPolicy{
-                .models_max         = options.router() ? options.models_max : 0,
-                .memory_aware       = options.router() && options.models_memory_aware,
-                .vram_reserve_bytes = options.models_vram_reserve_bytes,
-                .ram_reserve_bytes  = options.models_ram_reserve_bytes,
-                .autoload           = options.models_autoload,
-                .sleep_idle         = std::chrono::seconds(options.sleep_idle_seconds),
-                .unload_idle        = std::chrono::seconds(options.unload_idle_seconds),
-                .switch_after       = std::chrono::seconds(options.models_switch_seconds),
-                .hold_min           = std::chrono::seconds(options.models_hold_seconds)},
+                .models_max            = options.router() ? options.models_max : 0,
+                .memory_aware          = options.router() && options.models_memory_aware,
+                .vram_reserve_bytes    = options.models_vram_reserve_bytes,
+                .ram_reserve_bytes     = options.models_ram_reserve_bytes,
+                .load_concurrency      = options.models_load_concurrency,
+                .load_concurrency_auto = options.models_load_concurrency_auto,
+                .autoload              = options.models_autoload,
+                .sleep_idle            = std::chrono::seconds(options.sleep_idle_seconds),
+                .unload_idle           = std::chrono::seconds(options.unload_idle_seconds),
+                .switch_after          = std::chrono::seconds(options.models_switch_seconds),
+                .hold_min              = std::chrono::seconds(options.models_hold_seconds)},
             [&](const ninfer::serve::ModelDefinition& definition)
                 -> std::unique_ptr<ninfer::serve::ModelService> {
                 if (first) {

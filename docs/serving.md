@@ -335,6 +335,12 @@ the same process.
   reserves per GPU (default 1024 MiB) and on the host (default 3072 MiB). These two flags apply to
   router mode only. Single-model runs and per-model preset sections reject them. The router uses the
   larger of the global reserve and each model's own headroom once per resource.
+- `--models-load-concurrency 1|N|auto` limits how many model loads or wakes run at the same time in
+  router mode. The default is `1`, which loads and wakes one model at a time. A positive integer `N`
+  permits up to `N` simultaneous loads or wakes when their combined peak VRAM and host RAM
+  reservations fit. `auto` overlaps loads that target separate GPUs when host reservations fit, and
+  keeps loads that share a GPU sequential. Single-model runs and per-model preset sections reject
+  this flag.
 - Each model receives its configuration in layers, lowest first: `[*]`, the model section, the
   router `--config` files, then the router command line. A later layer overrides an earlier one by
   the rules of [launch configuration files](cli.md#launch-configuration-files). Each model runs
@@ -365,8 +371,10 @@ video memory budget on Windows and WSL where available), free host RAM, and pinn
 When several models wait for room, the router admits the oldest waiting model that fits right now,
 so a small model on a free GPU or in unreserved headroom can load while a larger model waits. Once
 a waiting model reaches `--models-switch-seconds`, the router reserves existing headroom for it
-while its drain victims finish so smaller models cannot starve it. Active loads, wakes, and
-evictions run one at a time while requests for other resident models continue. If several callers
+while its drain victims finish so smaller models cannot starve it. Active loads and wakes follow
+`--models-load-concurrency` (default `1`) and reserve their peak VRAM and host RAM before starting.
+Evictions run one at a time so two operations never pick the same victim, while requests for other
+resident models continue. If several callers
 join one attempt and it fails, they receive the same error. The ten-minute room timeout includes
 queue time and excludes eviction and load or wake time for that attempt.
 

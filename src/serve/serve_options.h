@@ -164,6 +164,11 @@ struct ServeOptions {
     // --models-ram-reserve-mib). Unset uses the Engine defaults (1 GiB VRAM, 3 GiB RAM).
     std::optional<std::uint64_t> models_vram_reserve_bytes;
     std::optional<std::uint64_t> models_ram_reserve_bytes;
+    // Maximum simultaneous model loads or wakes in router mode (--models-load-concurrency
+    // 1|N|auto). Default 1 keeps loads sequential. When models_load_concurrency_auto is true,
+    // loads on disjoint GPUs overlap while loads sharing a GPU stay sequential.
+    std::uint32_t models_load_concurrency = 1;
+    bool models_load_concurrency_auto     = false;
     bool models_autoload     = true;
     // Seconds a model may sit idle before it is put to sleep (needs --model-suspend) or unloaded;
     // zero keeps it loaded. Both modes.
