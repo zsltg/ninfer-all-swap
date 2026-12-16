@@ -83,6 +83,7 @@ bool contains(std::string_view text, std::string_view needle) noexcept {
 
 enum class TensorRole : std::uint8_t {
     TextCore,
+    TokenEmbedding,
     RoutedExpert,
     Vision,
     DrafterMtp,
@@ -130,6 +131,9 @@ TensorRole classify_tensor(std::string_view id) noexcept {
         contains(id, ".routed_experts.") || contains(id, ".latent_experts.") ||
         contains(id, "experts_")) {
         return TensorRole::RoutedExpert;
+    }
+    if (contains(id, "embed_tokens") || contains(id, "token_embedding")) {
+        return TensorRole::TokenEmbedding;
     }
     return TensorRole::TextCore;
 }
@@ -657,12 +661,13 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
 
     // Tally artifact tensor bytes by role so active optional components and expert placement
     // follow the resolved EngineOptions.
-    std::uint64_t text_core_bytes     = 0;
-    std::uint64_t routed_expert_bytes = 0;
-    std::uint64_t vision_bytes        = 0;
-    std::uint64_t drafter_bytes       = 0;
-    std::uint64_t ngram_bytes         = 0;
-    std::uint64_t loop_bytes          = 0;
+    std::uint64_t text_core_bytes       = 0;
+    std::uint64_t token_embedding_bytes = 0;
+    std::uint64_t routed_expert_bytes   = 0;
+    std::uint64_t vision_bytes          = 0;
+    std::uint64_t drafter_bytes         = 0;
+    std::uint64_t ngram_bytes           = 0;
+    std::uint64_t loop_bytes            = 0;
     for (std::size_t idx = 0; idx < directory.objects.size(); ++idx) {
         const auto* tensor = std::get_if<artifact::TensorObject>(&directory.objects[idx]);
         if (tensor == nullptr) { continue; }
@@ -670,6 +675,9 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
         switch (role) {
         case TensorRole::TextCore:
             text_core_bytes = sat_add(text_core_bytes, tensor->bytes);
+            break;
+        case TensorRole::TokenEmbedding:
+            token_embedding_bytes = sat_add(token_embedding_bytes, tensor->bytes);
             break;
         case TensorRole::RoutedExpert:
             routed_expert_bytes = sat_add(routed_expert_bytes, tensor->bytes);
@@ -699,6 +707,11 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
 
     // Place weights onto device vs host according to residency options.
     std::uint64_t device_weights_total = sat_add(text_core_bytes, loop_bytes);
+    if (options.embedding_residency == EmbeddingResidency::Host) {
+        out.host.pinned_buffer_bytes = sat_add(out.host.pinned_buffer_bytes, token_embedding_bytes);
+    } else {
+        device_weights_total = sat_add(device_weights_total, token_embedding_bytes);
+    }
     if (options.expert_residency == ExpertResidency::Device) {
         device_weights_total = sat_add(device_weights_total, routed_expert_bytes);
     } else if (options.expert_residency == ExpertResidency::Host) {
@@ -723,7 +736,9 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
         } else if (options.vision_residency == VisionResidency::Overlay) {
             out.host.pinned_buffer_bytes = sat_add(out.host.pinned_buffer_bytes, vision_bytes);
         } else {
-            out.host.steady_ram_bytes = sat_add(out.host.steady_ram_bytes, vision_bytes);
+            // VisionResidency::Cpu decodes stored BF16/F16 vision weights to FP32 in host RAM.
+            out.host.steady_ram_bytes =
+                sat_add(out.host.steady_ram_bytes, sat_add(vision_bytes, vision_bytes));
         }
     }
 

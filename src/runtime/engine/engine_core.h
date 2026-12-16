@@ -474,7 +474,8 @@ public:
     void publish_memory_summary_locked() const {
         MemorySummary fresh = build_memory_summary_locked();
         std::lock_guard lock(stats_mutex_);
-        published_memory_summary_ = std::move(fresh);
+        published_memory_summary_        = std::move(fresh);
+        last_memory_summary_publication_ = Clock::now();
     }
 
     [[nodiscard]] MemorySummary memory_summary() const {
@@ -1008,11 +1009,18 @@ private:
         phase_range.reset();
         finish_engine_phase(measurement, EngineHostPhase::Maintenance);
         snapshot.host_work = cumulative_stats_.host_work;
-        MemorySummary mem_snapshot = build_memory_summary_locked();
+        const Clock::time_point now_mem = Clock::now();
+        std::optional<MemorySummary> mem_snapshot;
+        if (now_mem - last_memory_summary_publication_ >= std::chrono::milliseconds(250)) {
+            mem_snapshot = build_memory_summary_locked();
+        }
         std::lock_guard lock(stats_mutex_);
-        published_stats_          = snapshot;
-        published_slots_          = std::move(slot_snapshot);
-        published_memory_summary_ = std::move(mem_snapshot);
+        published_stats_ = snapshot;
+        published_slots_ = std::move(slot_snapshot);
+        if (mem_snapshot) {
+            published_memory_summary_        = std::move(*mem_snapshot);
+            last_memory_summary_publication_ = now_mem;
+        }
     }
 
     void require_settled_slot(std::uint32_t slot) const {
@@ -4032,6 +4040,7 @@ private:
     Clock::time_point last_queue_publication_{};
     RuntimeStats published_stats_;
     mutable MemorySummary published_memory_summary_;
+    mutable Clock::time_point last_memory_summary_publication_{};
     // Guarded by stats_mutex_, republished with the runtime stats.
     std::vector<SlotState> published_slots_;
     // Session persistence, guarded by execution_mutex_: the file each cell is bound to, the
