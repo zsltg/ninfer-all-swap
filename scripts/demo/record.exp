@@ -45,14 +45,14 @@ proc drain {} {
 }
 
 proc beat {} {
-    sleep 0.35
+    sleep 0.15
     drain
 }
 
 proc keystrokes {text} {
     foreach ch [split $text ""] {
         send -- $ch
-        sleep [expr {0.025 + rand() * 0.035}]
+        sleep [expr {0.006 + rand() * 0.008}]
         expect {
             -timeout 0
             -re {(?s).+} {}
