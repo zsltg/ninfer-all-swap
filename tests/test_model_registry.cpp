@@ -1638,6 +1638,40 @@ void memory_multi_victim_drain_polling_timeout_and_failed_sleep() {
                    state_of(reg, "s2") == ModelState::Unloaded,
                "failed sleep falls back to unload and long multi-victim eviction chain is excluded from room_timeout");
     }
+
+    // 3. Estimator configuration error (e.g. unsupported --model-suspend family) wraps cleanly as
+    // ModelLoadFailed and records slot failure instead of leaking an unhandled exception.
+    {
+        Journal journal;
+        SimMemory mem;
+        mem.free_vram[0] = 16 * kGiB;
+        mem.free_ram     = 32 * kGiB;
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        ModelRegistry reg(
+            {model("unsupported")}, policy,
+            [&](const ModelDefinition&) -> std::unique_ptr<ModelService> {
+                throw std::logic_error("factory must not run when estimator rejects options");
+            },
+            true,
+            {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = [](const ModelDefinition&, std::optional<ninfer::EngineMemoryBudget>)
+                 -> ninfer::LoadMemoryEstimate {
+                 throw std::invalid_argument(
+                     "--model-suspend applies to Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM "
+                     "artifacts");
+             }});
+        std::string message;
+        try {
+            (void)reg.acquire("unsupported");
+        } catch (const ModelLoadFailed& error) { message = error.what(); }
+        expect(message.find("--model-suspend") != std::string::npos &&
+                   reg.status("unsupported")->failed &&
+                   reg.status("unsupported")->last_error.find("--model-suspend") !=
+                       std::string::npos,
+               "estimator option errors wrap as ModelLoadFailed and record last_error");
+    }
 }
 
 } // namespace

@@ -1024,13 +1024,24 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                 // artifact metadata from disk.
                 lock.unlock();
                 ninfer::LoadMemoryEstimate est;
+                std::exception_ptr est_error;
                 try {
                     est = memory_hooks_.estimator(definition, std::nullopt);
-                } catch (...) {
-                    lock.lock();
-                    throw;
-                }
+                } catch (...) { est_error = std::current_exception(); }
                 lock.lock();
+                if (est_error) {
+                    std::string detail = "unknown error";
+                    try {
+                        std::rethrow_exception(est_error);
+                    } catch (const std::exception& error) {
+                        detail = error.what();
+                    } catch (...) {}
+                    models_[index].failed     = true;
+                    models_[index].last_error = detail;
+                    publish_locked(index);
+                    throw ModelLoadFailed("model '" + definition.id + "' failed to load: " +
+                                          detail);
+                }
                 // Recheck slot state after reacquiring mutex_.
                 if (stopping_) { throw ModelLoadFailed("the server is stopping"); }
                 if (models_[index].state == ModelState::Loaded) { return; }
