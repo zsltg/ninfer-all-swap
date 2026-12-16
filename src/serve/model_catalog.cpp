@@ -46,8 +46,8 @@ bool catalog_key(const std::string& key) {
 }
 
 bool router_only_preset_key(const std::string& key) {
-    return key == "models-vram-reserve-mib" || key == "models-ram-reserve-mib" ||
-           key == "models-load-concurrency";
+    return key == "models-max" || key == "models-vram-reserve-mib" ||
+           key == "models-ram-reserve-mib" || key == "models-load-concurrency";
 }
 
 bool parse_bool(const std::string& section, const std::string& key, const std::string& value) {

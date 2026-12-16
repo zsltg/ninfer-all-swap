@@ -2185,6 +2185,19 @@ void review_followup_regressions() {
         } catch (const std::invalid_argument&) { threw = true; }
         std::filesystem::remove_all(dir);
         expect(threw, "per-model preset section rejects models-vram-reserve-mib");
+
+        std::filesystem::create_directories(dir);
+        {
+            std::ofstream out(preset_path);
+            out << "[m1]\nmodel = /models/m1.ninfer\nmodels-max = 2\n";
+        }
+        bool threw_max = false;
+        try {
+            const auto cfg = ninfer::product::read_config_file(preset_path);
+            (void)build_catalog(std::nullopt, cfg, {});
+        } catch (const std::invalid_argument&) { threw_max = true; }
+        std::filesystem::remove_all(dir);
+        expect(threw_max, "per-model preset section rejects models-max");
     }
 
     // 4. OOM recovery retries at most once even when multiple idle models remain.
@@ -2224,6 +2237,46 @@ void review_followup_regressions() {
         } catch (const ModelLoadFailed&) { failed = true; }
         expect(failed && oom_attempts == 2 && reg.metrics().oom_recoveries_total == 1,
                "OOM recovery evicts one victim and retries once");
+    }
+
+    // 5. Idle suspension respects the maximum host headroom across all resident models.
+    {
+        SimMemory mem;
+        mem.free_vram[0] = 24 * kGiB;
+        mem.free_ram     = 9 * kGiB; // After both load (1+1 GiB), 7 GiB free
+        Journal journal;
+        const std::map<std::string, SimModelSpec> specs{
+            {"sleeper",
+             {.device         = 0,
+              .vram_bytes     = 4 * kGiB,
+              .ram_bytes      = 1 * kGiB,
+              .suspendable    = true,
+              .snapshot_bytes = 2 * kGiB}},
+            {"high_hr", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 1 * kGiB}},
+        };
+        ModelDefinition sleeper_def = model("sleeper");
+        ModelDefinition high_hr_def = model("high_hr");
+        high_hr_def.options.context_cache.host_cache_reserve_bytes = 6 * kGiB;
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        policy.sleep_idle   = std::chrono::seconds(1);
+        ModelRegistry reg(
+            {std::move(sleeper_def), std::move(high_hr_def)}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        auto keep_high_hr = reg.acquire("high_hr");
+        { auto l = reg.acquire("sleeper"); }
+        // With 7 GiB free and high_hr's 6 GiB headroom, only 1 GiB is usable: sleeper's 2 GiB
+        // pageable snapshot must NOT be taken by idle_loop.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+        expect(reg.metrics().models_sleeping == 0 && reg.metrics().models_loaded == 2,
+               "idle suspension respects another resident model's larger host RAM headroom");
     }
 }
 

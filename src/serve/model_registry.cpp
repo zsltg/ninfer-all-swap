@@ -1920,14 +1920,42 @@ void ModelRegistry::idle_loop() {
                         const auto sleep_t = slot.service->sleep_transition();
                         if (sleep_t.additional_peak_ram_bytes > 0 ||
                             sleep_t.additional_peak_pinned_bytes > 0) {
+                            // Sample resident host backing before probing live free RAM, and apply
+                            // the same pending commitments and maximum model headroom as admission.
+                            std::uint64_t pending_ram      = 0;
+                            std::uint64_t pending_pinned   = 0;
+                            std::uint64_t max_ram_headroom =
+                                slot.definition.options.context_cache.host_cache_reserve_bytes;
+                            for (const Slot& other : models_) {
+                                if (!other.service ||
+                                    (other.state != ModelState::Loaded &&
+                                     other.state != ModelState::Sleeping)) {
+                                    continue;
+                                }
+                                const auto backing = other.service->current_backing();
+                                pending_ram        = sat_add(
+                                    pending_ram,
+                                    ninfer::runtime::unbacked_commitment_bytes(
+                                        other.guaranteed_ram_peak, backing.ram_bytes));
+                                pending_pinned = sat_add(
+                                    pending_pinned,
+                                    ninfer::runtime::unbacked_commitment_bytes(
+                                        other.guaranteed_pinned_peak, backing.pinned_bytes));
+                                max_ram_headroom = std::max<std::uint64_t>(
+                                    max_ram_headroom,
+                                    other.definition.options.context_cache.host_cache_reserve_bytes);
+                            }
                             const SystemMemorySample sample = memory_hooks_.probe({});
                             const std::uint64_t ram_hr =
                                 ninfer::runtime::effective_headroom_bytes(
                                     policy_.ram_reserve_bytes,
                                     ninfer::runtime::kDefaultRouterHostHeadroomBytes,
-                                    slot.definition.options.context_cache.host_cache_reserve_bytes);
+                                    max_ram_headroom);
                             const ninfer::runtime::HostAdmissionBudget host_budget{
                                 .live_free_ram_bytes = sample.host_ram_free_bytes,
+                                .pending_unbacked    = {.ram_bytes    = pending_ram,
+                                                        .pinned_bytes = std::min(pending_pinned,
+                                                                                 pending_ram)},
                                 .headroom_bytes      = ram_hr,
                                 .pin_limit_bytes     = sample.host_pinned_free_bytes,
                                 .allow_unknown_ram   = false,
