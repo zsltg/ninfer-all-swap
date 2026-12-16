@@ -1,0 +1,199 @@
+#!/usr/bin/env expect -f
+# Drive the tmux split demo recording and assert every visible step.
+#
+# The top pane runs ninfer-serve in router mode. The bottom pane sends three
+# OpenAI chat completion requests (Model A -> Model B -> Model A) and then
+# prints the ninfer:router_* Prometheus metrics.
+#
+# Required environment variables:
+#   DEMO_ROOT         scratch directory for recorded.ok and helper files
+#   DEMO_SOCKET       isolated tmux socket name
+#   DEMO_SESSION      tmux session name
+#   DEMO_COLS         terminal columns
+#   DEMO_ROWS         terminal rows
+#   DEMO_PORT         local HTTP port
+#   DEMO_MODEL_A      first model ID (loaded on startup)
+#   DEMO_MODEL_B      second model ID (triggers swap)
+#   DEMO_EXPECT_SWAP  expected router log token on swap (for example "suspend" or "evict")
+#   DEMO_EXPECT_BACK  expected router log token on return swap ("suspend" or "evict")
+#   DEMO_READY_TIMEOUT seconds to wait for initial server readiness
+
+log_user 1
+
+set root       $env(DEMO_ROOT)
+set sock       $env(DEMO_SOCKET)
+set sess       $env(DEMO_SESSION)
+set port       $env(DEMO_PORT)
+set model_a    $env(DEMO_MODEL_A)
+set model_b    $env(DEMO_MODEL_B)
+set swap_tok   $env(DEMO_EXPECT_SWAP)
+set back_tok   $env(DEMO_EXPECT_BACK)
+set ready_sec  $env(DEMO_READY_TIMEOUT)
+
+set stty_init "rows $env(DEMO_ROWS) cols $env(DEMO_COLS)"
+
+proc hold {seconds} {
+    expect -timeout $seconds "\x00"
+}
+
+proc drain {} {
+    expect {
+        -timeout 0
+        -re {(?s).+} { exp_continue }
+        timeout {}
+    }
+}
+
+proc beat {} {
+    sleep 0.35
+    drain
+}
+
+proc keystrokes {text} {
+    foreach ch [split $text ""] {
+        send -- $ch
+        sleep [expr {0.025 + rand() * 0.035}]
+        expect {
+            -timeout 0
+            -re {(?s).+} {}
+            timeout {}
+        }
+    }
+}
+
+proc type_line {line} {
+    keystrokes $line
+    beat
+    send -- "\r"
+}
+
+proc wait_for_http_ready {port max_sec} {
+    set deadline [expr {[clock seconds] + $max_sec}]
+    while {[clock seconds] < $deadline} {
+        if {[catch {exec curl -sf "http://127.0.0.1:${port}/models"} out] == 0} {
+            if {[string first "\"loaded\"" $out] >= 0} {
+                return 1
+            }
+        }
+        hold 1
+    }
+    return 0
+}
+
+proc wait_for_pane_token {sock sess pane token max_sec} {
+    set deadline [expr {[clock seconds] + $max_sec}]
+    while {[clock seconds] < $deadline} {
+        if {[catch {exec tmux -L $sock capture-pane -p -t "${sess}:0.${pane}"} txt] == 0} {
+            if {[string first $token $txt] >= 0} {
+                return 1
+            }
+        }
+        hold 1
+    }
+    return 0
+}
+
+proc wait_for_client_idle {sock sess marker max_sec} {
+    set deadline [expr {[clock seconds] + $max_sec}]
+    while {[clock seconds] < $deadline} {
+        if {[catch {exec tmux -L $sock capture-pane -p -t "${sess}:0.1"} txt] == 0} {
+            set lines [split [string trimright $txt] "\n"]
+            if {[llength $lines] > 0} {
+                set last [string trimright [lindex $lines end]]
+                if {$last eq "$" && [string first $marker $txt] >= 0} {
+                    return 1
+                }
+            }
+        }
+        hold 1
+    }
+    return 0
+}
+
+spawn scripts/demo/tmux-session.sh
+
+# Wait until ninfer-serve has finished startup loading Model A into VRAM.
+if {![wait_for_http_ready $port $ready_sec]} {
+    send_user "\ndemo: server on port $port did not report a loaded model within ${ready_sec}s\n"
+    catch {exec tmux -L $sock kill-server}
+    exit 1
+}
+
+hold 2
+
+# Step 1: Query Model A (already resident in VRAM from load-on-startup).
+type_line "curl -s localhost:${port}/v1/chat/completions \\"
+type_line "  -d '{\"model\":\"${model_a}\",\"max_tokens\":24,\"messages\":\[{\"role\":\"user\",\"content\":\"Say hi in 3 words.\"}\]}' \\"
+type_line "  | jq -r '.choices\[0\].message.content'"
+hold 1
+
+if {![wait_for_client_idle $sock $sess "choices" 120]} {
+    send_user "\ndemo: timed out waiting for Model A response\n"
+    catch {exec tmux -L $sock kill-server}
+    exit 1
+}
+hold 2
+
+# Step 2: Query Model B to trigger VRAM swap (suspend Model A, load Model B).
+type_line "curl -s localhost:${port}/v1/chat/completions \\"
+type_line "  -d '{\"model\":\"${model_b}\",\"max_tokens\":24,\"messages\":\[{\"role\":\"user\",\"content\":\"Name one planet.\"}\]}' \\"
+type_line "  | jq -r '.choices\[0\].message.content'"
+hold 1
+
+if {![wait_for_pane_token $sock $sess 0 $swap_tok 180]} {
+    send_user "\ndemo: timed out waiting for router log token '${swap_tok}' in top pane\n"
+    catch {exec tmux -L $sock kill-server}
+    exit 1
+}
+if {![wait_for_pane_token $sock $sess 0 "load_complete | ${model_b}" 180]} {
+    send_user "\ndemo: timed out waiting for load_complete of ${model_b}\n"
+    catch {exec tmux -L $sock kill-server}
+    exit 1
+}
+if {![wait_for_client_idle $sock $sess "planet" 180]} {
+    send_user "\ndemo: timed out waiting for Model B response\n"
+    catch {exec tmux -L $sock kill-server}
+    exit 1
+}
+hold 3
+
+# Step 3: Query Model A again to wake it from host RAM at PCIe bus speed.
+type_line "curl -s localhost:${port}/v1/chat/completions \\"
+type_line "  -d '{\"model\":\"${model_a}\",\"max_tokens\":24,\"messages\":\[{\"role\":\"user\",\"content\":\"Reply: ready.\"}\]}' \\"
+type_line "  | jq -r '.choices\[0\].message.content'"
+hold 1
+
+if {![wait_for_pane_token $sock $sess 0 $back_tok 180]} {
+    send_user "\ndemo: timed out waiting for return swap token '${back_tok}' in top pane\n"
+    catch {exec tmux -L $sock kill-server}
+    exit 1
+}
+if {![wait_for_pane_token $sock $sess 0 "wake_complete | ${model_a}" 180]} {
+    send_user "\ndemo: timed out waiting for wake_complete of ${model_a}\n"
+    catch {exec tmux -L $sock kill-server}
+    exit 1
+}
+if {![wait_for_client_idle $sock $sess "ready" 180]} {
+    send_user "\ndemo: timed out waiting for Model A wake response\n"
+    catch {exec tmux -L $sock kill-server}
+    exit 1
+}
+hold 3
+
+# Step 4: Print the router Prometheus counters to summarize the swaps.
+type_line "curl -s localhost:${port}/metrics | grep '^ninfer:router_'"
+hold 1
+
+if {![wait_for_client_idle $sock $sess "ninfer:router_wakes_total" 30]} {
+    send_user "\ndemo: timed out waiting for ninfer:router_wakes_total in metrics output\n"
+    catch {exec tmux -L $sock kill-server}
+    exit 1
+}
+hold 5
+
+# Mark recording complete before shutting down tmux.
+set f [open "${root}/recorded.ok" w]
+close $f
+
+catch {exec tmux -L $sock kill-server}
+expect eof

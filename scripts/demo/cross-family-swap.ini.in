@@ -1,0 +1,17 @@
+# Router preset for the cross-family suspend + evict swap demo (24 GB GPU, 64+ GB RAM).
+# Qwen3.8-27B suspends to host RAM, while Gemma 4 26B-A4B evicts and reloads from page cache.
+# Replace the placeholder paths or let demo.mk expand MODEL_A_PATH and MODEL_B_PATH.
+
+[*]
+max-context = 16384
+
+[qwen3.8-27b]
+model = @MODEL_A_PATH@
+model-suspend = true
+suspend-weights = host
+suspend-snapshot = pinned
+load-on-startup = true
+
+[gemma-4-26b-a4b]
+model = @MODEL_B_PATH@
+kv-dtype = fp8
