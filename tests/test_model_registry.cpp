@@ -2011,6 +2011,60 @@ void memory_concurrent_loading_coordination() {
                    has_event("memory_shortage"),
                "router log observer receives all lifecycle and shortage events");
     }
+
+    // 7. Elastic host RAM / WDDM pin admission: evict idle models first, then admit on the
+    // non-elastic floor when the host has less RAM than full nominal expert + cache size.
+    {
+        Journal journal;
+        SimMemory mem;
+        mem.free_vram[0] = 11 * kGiB; // 10 GiB usable
+        mem.free_ram     = 10 * kGiB; // 7 GiB usable after 3 GiB default RAM reserve
+        mem.free_pinned  = 6 * kGiB;
+        const std::map<std::string, SimModelSpec> specs{
+            {"qwen4", {.device = 0, .vram_bytes = 5 * kGiB, .ram_bytes = 5 * kGiB, .pinned_bytes = 5 * kGiB, .suspendable = false}},
+            {"gemma4", {.device = 0, .vram_bytes = 5 * kGiB, .ram_bytes = 5 * kGiB, .pinned_bytes = 5 * kGiB, .suspendable = false}},
+            {"rigid", {.device = 0, .vram_bytes = 5 * kGiB, .ram_bytes = 21 * kGiB, .pinned_bytes = 21 * kGiB, .suspendable = false}},
+        };
+        auto elastic_estimator = [&](const ModelDefinition& def,
+                                     std::optional<ninfer::EngineMemoryBudget>) {
+            ninfer::LoadMemoryEstimate est = sim_estimator(specs)(def, std::nullopt);
+            if (def.id == "qwen4" || def.id == "gemma4") {
+                est.host.steady_ram_bytes     = 21 * kGiB;
+                est.host.steady_pinned_bytes  = 21 * kGiB;
+                est.host.peak_ram_bytes       = 21 * kGiB;
+                est.host.peak_pinned_bytes    = 21 * kGiB;
+                est.host.elastic_ram_bytes    = 20 * kGiB + 512 * kMiB;
+                est.host.elastic_pinned_bytes = 20 * kGiB + 512 * kMiB;
+                est.load_transition           = ninfer::runtime::build_load_transition(est.devices, est.host);
+            }
+            return est;
+        };
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        ModelRegistry reg(
+            {model("qwen4"), model("gemma4"), model("rigid")}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = elastic_estimator});
+
+        // Empty router admits qwen4 on its elastic floor despite 21 GiB nominal vs 7 GiB free RAM.
+        { auto lq = reg.acquire("qwen4"); }
+        // Switching to gemma4 evicts idle qwen4 first, then admits gemma4 cleanly.
+        { auto lg = reg.acquire("gemma4"); }
+        const RouterMetricsSnapshot m = reg.metrics();
+        expect(m.loads_total == 2 && m.evictions_total == 1 && m.models_loaded == 1,
+               "elastic host admission loads into tight RAM and evicts idle models before switching");
+        // A non-elastic 21 GiB model still refuses with ModelInsufficientMemory.
+        bool refused_rigid = false;
+        try {
+            (void)reg.acquire("rigid");
+        } catch (const ModelInsufficientMemory&) { refused_rigid = true; }
+        expect(refused_rigid, "non-elastic oversized RAM demand still refuses with ModelInsufficientMemory");
+    }
 }
 
 } // namespace

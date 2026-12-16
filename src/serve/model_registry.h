@@ -348,6 +348,7 @@ private:
         bool waking       = false;
         std::vector<ninfer::runtime::DeviceMemoryDemand> device_demands;
         ninfer::runtime::HostMemoryFootprint host_demand;
+        ninfer::runtime::HostMemoryFootprint min_host_demand;
         std::uint64_t model_vram_headroom = 0;
         std::uint64_t model_ram_headroom  = 0;
     };

@@ -707,6 +707,13 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
                 ? std::min(routed_expert_bytes, *options.hybrid_experts.host_bytes)
                 : routed_expert_bytes;
         out.host.expert_bytes = pinned_experts;
+        if (!options.hybrid_experts.host_bytes) {
+            // Without an explicit --expert-host-mib cap, artifact::materialize binds routed
+            // experts as PinnedOrFiles and leaves overflow experts in the artifact's files when
+            // host RAM or WDDM shared GPU memory is short.
+            out.host.elastic_ram_bytes = sat_add(out.host.elastic_ram_bytes, pinned_experts);
+            out.host.elastic_pinned_bytes = sat_add(out.host.elastic_pinned_bytes, pinned_experts);
+        }
     }
 
     std::uint64_t vision_device_bytes = 0;
@@ -747,14 +754,14 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
     if (off_gpu_experts) {
         // Whole-layer MoE delivery (Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, and
         // native Qwen3.5 MoE) allocates two double-buffered layer banks on each GPU beside any
-        // persistent expert cache; Qwen4Exp streams per-expert slots within its transfer buffer.
+        // persistent expert cache; Qwen4Exp's ExpertStream needs at least one layer's slots.
         const std::uint64_t layers =
             std::max<std::uint64_t>(1, json_u64(text_cfg, "num_hidden_layers", 1));
+        const std::uint64_t one_layer = (routed_expert_bytes + layers - 1) / layers;
         const std::uint64_t per_device_bank =
             is_qwen4_family(out.architecture)
-                ? kMinimumExpertBankBytes
-                : std::max(kMinimumExpertBankBytes,
-                           sat_mul(2ULL, (routed_expert_bytes + layers - 1) / layers));
+                ? std::max(kMinimumExpertBankBytes, one_layer)
+                : std::max(kMinimumExpertBankBytes, sat_mul(2ULL, one_layer));
         const std::uint64_t transfer_banks = sat_mul(per_device_bank, device_count);
         if (options.expert_cache_bytes) {
             total_expert_cache_bytes = sat_add(*options.expert_cache_bytes, transfer_banks);
@@ -779,6 +786,14 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
             out.host.kv_cache_bytes = 0;
         } else if (options.context_cache.mode == ContextCacheMode::Hybrid) {
             out.host.kv_cache_bytes = kDefaultHybridHostCacheBytes;
+            if (!is_qwen35_core(out.architecture)) {
+                // Non-Qwen3.5 families use ContextImageStore::pin_reserve, which shrinks an unset
+                // default host cache budget to what host RAM and WDDM shared memory allow.
+                out.host.elastic_ram_bytes =
+                    sat_add(out.host.elastic_ram_bytes, out.host.kv_cache_bytes);
+                out.host.elastic_pinned_bytes =
+                    sat_add(out.host.elastic_pinned_bytes, out.host.kv_cache_bytes);
+            }
         } else {
             out.host.kv_cache_bytes = options.context_cache.host_kv_capacity_bytes;
         }
@@ -959,8 +974,12 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
             .allow_unknown_ram   = !budget->host_ram_bytes.has_value(),
         };
         const HostMemoryFootprint host_demand{
-            .ram_bytes    = out.host.peak_ram_bytes,
-            .pinned_bytes = out.host.peak_pinned_bytes,
+            .ram_bytes = out.host.peak_ram_bytes > out.host.elastic_ram_bytes
+                             ? out.host.peak_ram_bytes - out.host.elastic_ram_bytes
+                             : 0ULL,
+            .pinned_bytes = out.host.peak_pinned_bytes > out.host.elastic_pinned_bytes
+                                ? out.host.peak_pinned_bytes - out.host.elastic_pinned_bytes
+                                : 0ULL,
         };
         const MemoryAdmissionResult admission =
             assess_memory_admission(device_budgets, host_budget, device_demands, host_demand);

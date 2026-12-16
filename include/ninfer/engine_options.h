@@ -911,6 +911,12 @@ struct HostMemoryEstimate {
     std::uint64_t transient_pinned_bytes        = 0;
     std::uint64_t peak_ram_bytes                = 0;
     std::uint64_t peak_pinned_bytes             = 0;
+    // Portion of peak_ram_bytes / peak_pinned_bytes that the Engine automatically sheds under
+    // host RAM or WDDM pin pressure without failing startup (unset --expert-host-mib
+    // PinnedOrFiles experts that spill to files, and unset ContextImageStore host prefix caches
+    // whose pin_reserve shrinks to what fits).
+    std::uint64_t elastic_ram_bytes             = 0;
+    std::uint64_t elastic_pinned_bytes          = 0;
     // Additional pageable host RAM allocated during suspend (0 when pinned snapshot was
     // pre-reserved or suspension is disabled).
     std::uint64_t suspend_additional_ram_bytes  = 0;

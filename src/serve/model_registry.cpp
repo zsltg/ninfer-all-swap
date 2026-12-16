@@ -838,7 +838,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                         : 0ULL;
             }
             const auto ceiling_res = ninfer::runtime::assess_memory_admission(
-                max_dev, max_host, self->device_demands, self->host_demand);
+                max_dev, max_host, self->device_demands, self->min_host_demand);
             if (!ceiling_res.admitted()) {
                 throw ModelInsufficientMemory(
                     format_refusal(models_[keep].definition.id, ceiling_res, held_blockers));
@@ -1020,6 +1020,49 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
             deadline += elapsed;
             switch_at += elapsed;
             continue;
+        }
+
+        // 2b. No idle victim covers a remaining elastic RAM or pinned deficit: if no other loaded
+        // or sleeping model can release host RAM or pinned memory (for example the router is empty)
+        // and the non-elastic minimum floor fits, admit now with the reservation clamped to what
+        // the host actually has available. The Engine spills overflow PinnedOrFiles experts to disk
+        // and shrinks unset ContextImageStore caches automatically.
+        if (!victim && dev_deficits.empty() && !count_deficit &&
+            (ram_deficit > 0 || pin_deficit > 0)) {
+            bool has_other_host_releaser = false;
+            for (std::size_t i = 0; i < models_.size(); ++i) {
+                if (i == keep) { continue; }
+                const Slot& slot = models_[i];
+                if (!slot.service ||
+                    (slot.state != ModelState::Loaded && slot.state != ModelState::Sleeping)) {
+                    continue;
+                }
+                if (slot.state == ModelState::Sleeping && slot.held) { continue; }
+                const auto u = slot.service->unload_transition();
+                if ((ram_deficit > 0 && u.released_ram_bytes > 0) ||
+                    (pin_deficit > 0 && u.released_pinned_bytes > 0)) {
+                    has_other_host_releaser = true;
+                    break;
+                }
+            }
+            if (!has_other_host_releaser && self_can_overlap) {
+                const auto elastic_res = ninfer::runtime::assess_memory_admission(
+                    self_dev_budgets, self_host_budget, self->device_demands,
+                    self->min_host_demand);
+                if (elastic_res.admitted()) {
+                    ActiveLoadReservation clamped = build_reservation(*self);
+                    clamped.peak_ram_bytes =
+                        std::min(clamped.peak_ram_bytes, usable_ram);
+                    const std::uint64_t pin_cap =
+                        usable_pin ? std::min(*usable_pin, usable_ram) : usable_ram;
+                    clamped.peak_pinned_bytes =
+                        std::min(clamped.peak_pinned_bytes, pin_cap);
+                    active_loads_.push_back(std::move(clamped));
+                    const bool multi_model = policy_.models_max != 1;
+                    return ninfer::runtime::build_engine_memory_budget(
+                        self_dev_budgets, self_host_budget, multi_model);
+                }
+            }
         }
 
         // 3. No idle victim covers the remaining deficit: after switch_after, reserve existing
@@ -1205,6 +1248,16 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             }
             entry.host_demand = {.ram_bytes    = cold_estimate->host.peak_ram_bytes,
                                  .pinned_bytes = cold_estimate->host.peak_pinned_bytes};
+            entry.min_host_demand = {
+                .ram_bytes =
+                    cold_estimate->host.peak_ram_bytes > cold_estimate->host.elastic_ram_bytes
+                        ? cold_estimate->host.peak_ram_bytes - cold_estimate->host.elastic_ram_bytes
+                        : 0ULL,
+                .pinned_bytes =
+                    cold_estimate->host.peak_pinned_bytes > cold_estimate->host.elastic_pinned_bytes
+                        ? cold_estimate->host.peak_pinned_bytes -
+                              cold_estimate->host.elastic_pinned_bytes
+                        : 0ULL};
             if (cold_estimate->resolved_options.kv_capacity.mode ==
                 ninfer::KvCapacityMode::Automatic) {
                 entry.model_vram_headroom =
@@ -1220,6 +1273,7 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             entry.host_demand = {
                 .ram_bytes    = wake_transition->additional_peak_ram_bytes,
                 .pinned_bytes = wake_transition->additional_peak_pinned_bytes};
+            entry.min_host_demand = entry.host_demand;
         }
 
         const auto attempt = std::make_shared<LoadAttempt>();
@@ -1399,10 +1453,25 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                 done.guaranteed_device_peaks.push_back(
                     {.device = d.device, .budget_bytes = d.peak_bytes});
             }
+            const std::uint64_t min_ram =
+                cold_estimate->host.peak_ram_bytes > cold_estimate->host.elastic_ram_bytes
+                    ? cold_estimate->host.peak_ram_bytes - cold_estimate->host.elastic_ram_bytes
+                    : 0ULL;
+            const std::uint64_t min_pinned =
+                cold_estimate->host.peak_pinned_bytes > cold_estimate->host.elastic_pinned_bytes
+                    ? cold_estimate->host.peak_pinned_bytes -
+                          cold_estimate->host.elastic_pinned_bytes
+                    : 0ULL;
             done.guaranteed_ram_peak    = cold_estimate->host.peak_ram_bytes;
             done.guaranteed_pinned_peak = cold_estimate->host.peak_pinned_bytes;
             if (done.service) {
                 const auto backing = done.service->current_backing();
+                if (cold_estimate->host.elastic_ram_bytes > 0) {
+                    done.guaranteed_ram_peak = std::max(backing.ram_bytes, min_ram);
+                }
+                if (cold_estimate->host.elastic_pinned_bytes > 0) {
+                    done.guaranteed_pinned_peak = std::max(backing.pinned_bytes, min_pinned);
+                }
                 ninfer::runtime::PeakObservation obs;
                 for (const auto& d : backing.devices) { obs.device_peak_bytes[d.device] = d.budget_bytes; }
                 obs.host_ram_peak_bytes    = backing.ram_bytes;
@@ -1669,10 +1738,26 @@ void ModelRegistry::load_startup_models() {
                     std::max(peak_dev[d.device], sat_add(steady_dev[d.device], d.peak_bytes));
                 steady_dev[d.device] = sat_add(steady_dev[d.device], d.steady_bytes);
             }
-            peak_ram      = std::max(peak_ram, sat_add(steady_ram, est.host.peak_ram_bytes));
-            steady_ram    = sat_add(steady_ram, est.host.steady_ram_bytes);
-            peak_pinned   = std::max(peak_pinned, sat_add(steady_pinned, est.host.peak_pinned_bytes));
-            steady_pinned = sat_add(steady_pinned, est.host.steady_pinned_bytes);
+            const std::uint64_t min_peak_ram =
+                est.host.peak_ram_bytes > est.host.elastic_ram_bytes
+                    ? est.host.peak_ram_bytes - est.host.elastic_ram_bytes
+                    : 0ULL;
+            const std::uint64_t min_steady_ram =
+                est.host.steady_ram_bytes > est.host.elastic_ram_bytes
+                    ? est.host.steady_ram_bytes - est.host.elastic_ram_bytes
+                    : 0ULL;
+            const std::uint64_t min_peak_pin =
+                est.host.peak_pinned_bytes > est.host.elastic_pinned_bytes
+                    ? est.host.peak_pinned_bytes - est.host.elastic_pinned_bytes
+                    : 0ULL;
+            const std::uint64_t min_steady_pin =
+                est.host.steady_pinned_bytes > est.host.elastic_pinned_bytes
+                    ? est.host.steady_pinned_bytes - est.host.elastic_pinned_bytes
+                    : 0ULL;
+            peak_ram      = std::max(peak_ram, sat_add(steady_ram, min_peak_ram));
+            steady_ram    = sat_add(steady_ram, min_steady_ram);
+            peak_pinned   = std::max(peak_pinned, sat_add(steady_pinned, min_peak_pin));
+            steady_pinned = sat_add(steady_pinned, min_steady_pin);
         }
         const std::vector<int> dev_list(all_devs.begin(), all_devs.end());
         const SystemMemorySample sample = memory_hooks_.probe(dev_list);

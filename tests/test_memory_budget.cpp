@@ -454,6 +454,39 @@ void test_v3_bindings_routed_expert_and_component_classification() {
         expect(disk_est.devices[0].weights_bytes == 3 * kGiB && disk_est.host.expert_bytes == 0,
                "v3 slash bindings keep disk experts out of both GPU VRAM and pinned host RAM");
     }
+
+    // Elastic host experts (unset --expert-host-mib) and unset ContextImageStore host prefix
+    // caches shrink under tight host RAM / WDDM pin limits without refusing startup, while
+    // explicit caps stay non-elastic.
+    {
+        const auto q4 = make_bound_dir("Qwen4ExpForCausalLM", "text/layers/0/moe/experts/0/gate");
+        EngineOptions opts;
+        opts.device                = 0;
+        opts.expert_residency      = ExpertResidency::Host;
+        opts.context_cache.enabled = true;
+        opts.context_cache.mode    = ContextCacheMode::Hybrid;
+        EngineMemoryBudget tight_host;
+        tight_host.devices            = {{.device = 0, .budget_bytes = 10 * kGiB}};
+        tight_host.host_ram_bytes     = 7 * kGiB;
+        tight_host.host_pinned_bytes  = 6 * kGiB;
+        tight_host.multi_model_sizing = true;
+
+        const LoadMemoryEstimate elastic = estimate_artifact_load(opts, q4, tight_host);
+        expect(elastic.host.elastic_ram_bytes ==
+                       elastic.host.expert_bytes + elastic.host.kv_cache_bytes &&
+                   elastic.host.elastic_pinned_bytes == elastic.host.elastic_ram_bytes &&
+                   elastic.fits,
+               "unset host-expert cap and default ContextImageStore cache are elastic and fit tight RAM");
+        expect(elastic.devices[0].expert_cache_bytes == 512 * kMiB,
+               "Qwen4Exp off-GPU bank reserves at least one layer of routed experts (12 GiB / 24 layers)");
+
+        EngineOptions strict_opts                         = opts;
+        strict_opts.hybrid_experts.host_bytes             = 10 * kGiB;
+        strict_opts.context_cache.host_cache_budget_bytes = 2 * kGiB;
+        const LoadMemoryEstimate strict = estimate_artifact_load(strict_opts, q4, tight_host);
+        expect(strict.host.elastic_ram_bytes == 0 && !strict.fits,
+               "explicit --expert-host-mib and --host-cache-mib stay non-elastic and refuse tight RAM");
+    }
 }
 
 int main() {

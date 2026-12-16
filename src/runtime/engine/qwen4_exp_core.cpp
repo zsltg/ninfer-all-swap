@@ -479,9 +479,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     const bool multi_model_auto_experts =
         !options.expert_cache_bytes && options.memory_budget &&
         options.memory_budget->multi_model_sizing;
+    // Keep a non-zero minimum device expert cache (256 MiB per device) under multi-model sizing
+    // so disk-resident or partial-host spillover experts can still construct an ExpertStream
+    // without taking excess VRAM needed by co-resident models.
+    const std::uint64_t multi_model_min_cache =
+        (std::uint64_t{256} << 20) * std::max<std::size_t>(1U, device.size());
     executor.expert_cache_bytes =
         options.expert_cache_bytes.value_or(
-            multi_model_auto_experts ? std::uint64_t{0}
+            multi_model_auto_experts ? multi_model_min_cache
                                      : models::qwen4_exp::ExecutorOptions::kAutoExpertCache);
     // Flash-Next and Edge0 keep their graphs with host or disk experts on every driver: Edge0's
     // host experts served with them on Windows (#357).
