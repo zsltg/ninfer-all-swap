@@ -308,10 +308,13 @@ int main() {
                 const Json models_json = Json::parse(models_res->body);
                 for (const auto& entry : models_json.at("data")) {
                     if (entry.at("id") == "huge") {
-                        huge_not_failed = !entry.at("status").contains("failed") &&
-                                          entry.at("status").at("value") == "unloaded" &&
-                                          entry.at("status").at("memory").at("estimated_vram_bytes") ==
-                                              (12 * kGiB);
+                        const auto& mem = entry.at("status").at("memory");
+                        huge_not_failed =
+                            !entry.at("status").contains("failed") &&
+                            entry.at("status").at("value") == "unloaded" &&
+                            mem.at("load_peak").at("devices").at("0") == (12 * kGiB) &&
+                            mem.at("blocked").at("resource") == "vram" &&
+                            mem.at("blocked").at("missing_bytes").get<std::uint64_t>() > 0;
                     }
                     if (entry.at("id") == "broken") {
                         broken_failed = entry.at("status").value("failed", false) &&

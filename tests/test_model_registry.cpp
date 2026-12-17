@@ -2813,6 +2813,119 @@ void review_followup_regressions() {
         run_case(false);
         run_case(true);
     }
+
+    // 17. P1.1: Cancel abandoned wait before eviction preserves A and clears drain/reservations;
+    // owner disconnect with a second waiting caller transfers ownership and loads B cleanly.
+    {
+        SimMemory mem;
+        mem.free_vram[0] = 10 * kGiB; // 9 GiB usable -> A (6 GiB) and B (6 GiB) cannot coexist
+        mem.free_ram     = 32 * kGiB;
+        Journal journal;
+        const std::map<std::string, SimModelSpec> specs{
+            {"a", {.device = 0, .vram_bytes = 6 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = false}},
+            {"b", {.device = 0, .vram_bytes = 6 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = false}},
+        };
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        policy.switch_after = std::chrono::seconds(2);
+        policy.hold_min     = std::chrono::seconds(0);
+        policy.room_timeout = std::chrono::seconds(5);
+        ModelRegistry reg(
+            {model("a"), model("b")}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        // Case A: Single waiter for B disconnects while A is busy -> A remains loaded, 0 evictions.
+        {
+            auto lease_a = reg.acquire("a");
+            std::atomic<bool> cancel_b{false};
+            bool b_cancelled = false;
+            std::thread tb([&] {
+                try {
+                    auto lb = reg.acquire("b", std::nullopt, {}, [&] { return cancel_b.load(); });
+                } catch (const ModelAdmissionCancelled&) { b_cancelled = true; }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            cancel_b.store(true);
+            tb.join();
+            expect(b_cancelled && reg.metrics().cancelled_admissions_total == 1 &&
+                       reg.metrics().evictions_total == 0 && reg.metrics().pending_loads == 0 &&
+                       reg.metrics().waiting_requests == 0,
+                   "abandoned wait before eviction cancels cleanly without disturbing A");
+        }
+
+        // Case B: Two waiters for B; first caller disconnects -> second caller takes over and loads B.
+        {
+            auto lease_a = std::make_unique<ModelRegistry::Lease>(reg.acquire("a"));
+            std::atomic<bool> cancel_b1{false};
+            bool b1_cancelled = false;
+            bool b2_loaded    = false;
+            std::thread tb1([&] {
+                try {
+                    auto lb = reg.acquire("b", std::nullopt, {}, [&] { return cancel_b1.load(); });
+                } catch (const ModelAdmissionCancelled&) { b1_cancelled = true; }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            std::thread tb2([&] {
+                auto lb   = reg.acquire("b");
+                b2_loaded = static_cast<bool>(lb);
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            cancel_b1.store(true);
+            tb1.join();
+            // Release A so B's second caller can evict A and load B.
+            lease_a.reset();
+            tb2.join();
+            expect(b1_cancelled && b2_loaded &&
+                       reg.metrics().cancelled_admissions_total == 1 &&
+                       reg.metrics().models_loaded == 1 &&
+                       reg.status("b")->state == ModelState::Loaded,
+                   "owner disconnect transfers admission to remaining caller without cancelling attempt");
+        }
+    }
+
+    // 18. P1.3 & P1.2: Optional background catalog estimator populates structured memory report
+    // and emits model_memory SSE events without loading weights.
+    {
+        SimMemory mem;
+        mem.free_vram[0] = 24 * kGiB;
+        mem.free_ram     = 32 * kGiB;
+        Journal journal;
+        const std::map<std::string, SimModelSpec> specs{
+            {"bg_model", {.device = 0, .vram_bytes = 5 * kGiB, .ram_bytes = 2 * kGiB}},
+        };
+        RegistryPolicy policy;
+        policy.models_max          = 0;
+        policy.memory_aware        = true;
+        policy.background_estimate = true;
+        ModelRegistry reg(
+            {model("bg_model")}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        bool got_memory = false;
+        for (int i = 0; i < 40; ++i) {
+            const auto st = reg.status("bg_model");
+            if (st && st->memory.populated &&
+                st->memory.preferred.devices.count(0) &&
+                st->memory.preferred.devices.at(0) == 5 * kGiB) {
+                got_memory = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        expect(got_memory && reg.metrics().models_loaded == 0,
+               "background catalog estimator populates structured memory report without loading");
+    }
 }
 
 } // namespace

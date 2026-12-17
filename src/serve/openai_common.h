@@ -3,6 +3,7 @@
 // OpenAI wire objects shared by Chat Completions and Responses HTTP handlers.
 
 #include "ninfer/observability/snapshot.h"
+#include "serve/model_memory_report.h"
 #include "serve/request.h"
 #include "serve/request_json.h"
 
@@ -65,14 +66,13 @@ struct ModelDescription {
     // A router's loaded model that takes no new requests until it has made way for another.
     bool draining = false;
     // Memory and lifecycle telemetry reported by router mode when available.
-    std::uint64_t estimated_device_bytes = 0;
-    std::uint64_t estimated_ram_bytes    = 0;
-    std::uint64_t measured_device_bytes  = 0;
-    std::uint64_t measured_ram_bytes     = 0;
+    ModelMemoryReport memory;
     double last_load_seconds             = 0.0;
     double last_evict_seconds            = 0.0;
     std::string last_eviction_reason;
 };
+
+nlohmann::json serialize_model_memory_report(const ModelMemoryReport& report);
 
 std::string make_models_list(const ModelDescription& model, std::int64_t created);
 std::string make_models_list(const std::vector<ModelDescription>& models, std::int64_t created);

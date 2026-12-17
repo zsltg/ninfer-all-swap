@@ -26,6 +26,7 @@
 #include "runtime/engine/peak_observations.h"
 #include "serve/conversation_homes.h"
 #include "serve/generation_service.h"
+#include "serve/model_memory_report.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -83,10 +84,7 @@ struct ModelStatusSnapshot {
     bool draining = false;
     std::string copy_of;
     // Memory observability (populated when memory-aware routing or live Engine stats apply).
-    std::uint64_t estimated_device_bytes = 0;
-    std::uint64_t estimated_ram_bytes    = 0;
-    std::uint64_t measured_device_bytes  = 0;
-    std::uint64_t measured_ram_bytes     = 0;
+    ModelMemoryReport memory;
     double last_load_seconds             = 0.0;
     double last_evict_seconds            = 0.0;
     std::string last_eviction_reason;
@@ -114,6 +112,8 @@ struct RegistryPolicy {
     std::chrono::seconds switch_after{30};
     // A model loaded or woken less than this long ago is not drained.
     std::chrono::seconds hold_min{60};
+    // Optional single background worker that estimates catalog artifact metadata when idle.
+    bool background_estimate = false;
 };
 
 // Live (or simulated, in tests) system free memory sample used by memory-aware routing.
@@ -127,18 +127,30 @@ struct SystemMemorySample {
 };
 
 struct RouterMetricsSnapshot {
-    std::uint64_t loads_total            = 0;
-    std::uint64_t wakes_total            = 0;
-    std::uint64_t load_failures_total    = 0;
-    std::uint64_t memory_shortages_total = 0;
-    std::uint64_t room_timeouts_total    = 0;
-    std::uint64_t suspensions_total      = 0;
-    std::uint64_t evictions_total        = 0;
-    std::uint64_t oom_recoveries_total   = 0;
-    std::uint64_t models_loaded          = 0;
-    std::uint64_t models_sleeping        = 0;
-    std::uint64_t models_loading         = 0;
+    std::uint64_t loads_total                = 0;
+    std::uint64_t wakes_total                = 0;
+    std::uint64_t load_failures_total        = 0;
+    std::uint64_t memory_shortages_total     = 0;
+    std::uint64_t room_timeouts_total        = 0;
+    std::uint64_t suspensions_total          = 0;
+    std::uint64_t evictions_total            = 0;
+    std::uint64_t oom_recoveries_total       = 0;
+    std::uint64_t cancelled_admissions_total = 0;
+    std::uint64_t models_loaded              = 0;
+    std::uint64_t models_sleeping            = 0;
+    std::uint64_t models_loading             = 0;
+    std::uint64_t pending_loads              = 0;
+    std::uint64_t waiting_requests           = 0;
+    std::map<int, std::uint64_t> reserved_vram_bytes;
+    std::uint64_t reserved_ram_bytes         = 0;
+    std::uint64_t reserved_pinned_bytes      = 0;
+    RouterHistogramSnapshot swap_duration_seconds;
+    RouterHistogramSnapshot admission_wait_seconds;
+    std::map<EstimationErrorKey, RouterHistogramSnapshot> estimation_overestimate_bytes;
+    std::map<EstimationErrorKey, RouterHistogramSnapshot> estimation_underestimate_bytes;
 };
+
+using CancelCheck = std::function<bool()>;
 
 using MemoryProbe = std::function<SystemMemorySample(const std::vector<int>& devices)>;
 using LoadEstimator = std::function<ninfer::LoadMemoryEstimate(
@@ -243,12 +255,14 @@ private:
     std::unique_ptr<GenerationService> service_;
 };
 
-// One status change, for GET /models/sse.
+// One status or memory event, for GET /models/sse.
 struct ModelEvent {
     std::string model;
-    ModelState state = ModelState::Unloaded;
-    bool failed      = false;
+    std::string event = "model_status";
+    ModelState state  = ModelState::Unloaded;
+    bool failed       = false;
     std::string error;
+    std::optional<ModelMemoryReport> memory;
 };
 
 class ModelRegistry {
@@ -296,7 +310,7 @@ public:
     // not be, and ModelLoadFailed when loading or waking fails. Of a model with copies, `marks`
     // (conversation_marks) picks the copy; a copy named by its own id is taken as it is.
     Lease acquire(std::string_view model, std::optional<bool> autoload = std::nullopt,
-                  const std::vector<PrefixMark>& marks = {});
+                  const std::vector<PrefixMark>& marks = {}, CancelCheck is_cancelled = {});
     // Whether requests for `model` choose between copies, and so whether acquire needs marks.
     [[nodiscard]] bool has_copies(std::string_view model) const;
 
@@ -347,6 +361,10 @@ private:
 
     struct LoadAttempt {
         std::uint32_t waiters        = 0;
+        std::uint32_t interested     = 0;
+        bool owner_transferred       = false;
+        bool cancelled               = false;
+        std::chrono::steady_clock::time_point deadline{};
         LoadFailureKind failure_kind = LoadFailureKind::None;
         std::string failure;
     };
@@ -404,19 +422,21 @@ private:
         ConversationHomes homes;
         // Memory-aware tracking for this slot.
         std::optional<ninfer::LoadMemoryEstimate> last_estimate;
+        std::string estimate_cache_key;
         std::vector<ninfer::DeviceMemoryCeiling> guaranteed_device_peaks;
         std::uint64_t guaranteed_ram_peak    = 0;
         std::uint64_t guaranteed_pinned_peak = 0;
-        std::uint64_t estimated_device_bytes = 0;
-        std::uint64_t estimated_ram_bytes    = 0;
-        std::uint64_t measured_device_bytes  = 0;
-        std::uint64_t measured_ram_bytes     = 0;
-        double last_load_seconds             = 0.0;
-        double last_evict_seconds            = 0.0;
+        ModelMemoryReport memory_report;
+        std::string last_blocked_resource;
+        std::uint64_t last_blocked_missing_bytes = 0;
+        double last_load_seconds                 = 0.0;
+        double last_evict_seconds                = 0.0;
         std::string last_eviction_reason;
     };
 
     [[nodiscard]] ModelStatusSnapshot snapshot_locked(const Slot& slot) const;
+    [[nodiscard]] ModelMemoryReport build_memory_report_locked(const Slot& slot) const;
+    void publish_memory_locked(std::size_t index, std::string error = {});
     [[nodiscard]] std::optional<std::size_t> find_locked(std::string_view model) const;
     [[nodiscard]] std::size_t require_locked(std::string_view model) const;
     // The copy of the model in slot `index` that a request with `marks` runs on.
@@ -424,13 +444,15 @@ private:
                                           const std::vector<PrefixMark>& marks) const;
     // Brings `index` to Loaded, releasing the lock while the service loads or wakes.
     void make_loaded_locked(std::unique_lock<std::mutex>& lock, std::size_t index,
-                            bool respect_hold = false);
+                            bool respect_hold = false, const CancelCheck& is_cancelled = {});
     // Frees room for `keep`, waiting for idle models and draining busy ones after
     // RegistryPolicy::switch_after. Returns the resolved EngineMemoryBudget when memory-aware
     // routing admitted the load; throws ModelInsufficientMemory or ModelRoomTimeout on refusal.
     std::optional<ninfer::EngineMemoryBudget>
     make_room_locked(std::unique_lock<std::mutex>& lock, std::size_t keep,
-                     std::chrono::steady_clock::time_point deadline);
+                     std::chrono::steady_clock::time_point deadline,
+                     const CancelCheck& is_cancelled = {},
+                     std::optional<std::chrono::steady_clock::time_point>* first_evict_at = nullptr);
     bool begin_unload_locked(std::unique_lock<std::mutex>& lock, std::size_t index);
     bool put_to_sleep_locked(std::unique_lock<std::mutex>& lock, std::size_t index,
                              bool hold = false, std::string reason = {});
@@ -439,6 +461,8 @@ private:
     void publish_locked(std::size_t index);
     void release(std::size_t index, bool use) noexcept;
     void idle_loop();
+    void background_estimate_loop();
+    [[nodiscard]] static std::string compute_estimate_cache_key(const ModelDefinition& def);
     [[nodiscard]] std::size_t loaded_count_locked() const;
     [[nodiscard]] bool memory_routing_active() const noexcept;
     [[nodiscard]] bool concurrent_loading_enabled() const noexcept;
@@ -478,8 +502,18 @@ private:
     std::uint64_t room_timeouts_total_    = 0;
     std::uint64_t suspensions_total_      = 0;
     std::uint64_t evictions_total_        = 0;
-    std::uint64_t oom_recoveries_total_   = 0;
+    std::uint64_t oom_recoveries_total_       = 0;
+    std::uint64_t cancelled_admissions_total_ = 0;
+    RouterHistogramSnapshot swap_duration_hist_;
+    RouterHistogramSnapshot admission_wait_hist_;
+    std::map<EstimationErrorKey, RouterHistogramSnapshot> estimation_over_hist_;
+    std::map<EstimationErrorKey, RouterHistogramSnapshot> estimation_under_hist_;
     std::thread idle_thread_;
+    std::thread estimate_thread_;
+};
+
+struct ModelAdmissionCancelled : std::runtime_error {
+    using std::runtime_error::runtime_error;
 };
 
 struct ModelUnknown : std::invalid_argument {

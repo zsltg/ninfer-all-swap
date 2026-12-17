@@ -194,21 +194,33 @@ int main() {
                           empty.count("ninfer:router_loads_total") == 0,
                       "an idle single-model server reports zero and omits router series");
 
-    const RouterMetrics router_snap{
-        .loads_total            = 5,
-        .wakes_total            = 2,
-        .load_failures_total    = 1,
-        .memory_shortages_total = 3,
-        .room_timeouts_total    = 1,
-        .suspensions_total      = 4,
-        .evictions_total        = 2,
-        .oom_recoveries_total   = 1,
-        .models_loaded          = 2,
-        .models_sleeping        = 1,
-        .models_loading         = 1,
+    RouterMetrics router_snap{
+        .loads_total                = 5,
+        .wakes_total                = 2,
+        .load_failures_total        = 1,
+        .memory_shortages_total     = 3,
+        .room_timeouts_total        = 1,
+        .suspensions_total          = 4,
+        .evictions_total            = 2,
+        .oom_recoveries_total       = 1,
+        .cancelled_admissions_total = 2,
+        .models_loaded              = 2,
+        .models_sleeping            = 1,
+        .models_loading             = 1,
+        .pending_loads              = 1,
+        .waiting_requests           = 3,
+        .reserved_vram_bytes        = {{0, 1024}},
+        .reserved_ram_bytes         = 4096,
+        .reserved_pinned_bytes      = 2048,
     };
-    const auto router_values =
-        samples(metrics.render(capacity, sample, {}, router_snap));
+    router_snap.admission_wait_seconds = {
+        .bucket_bounds = {0.1, 1.0}, .bucket_counts = {1, 1}, .count = 1, .sum = 0.05};
+    router_snap.estimation_overestimate_bytes[{.resource = "vram", .phase = "load"}] = {
+        .bucket_bounds = {0.0, 1024.0}, .bucket_counts = {0, 1}, .count = 1, .sum = 512.0};
+    router_snap.estimation_underestimate_bytes[{.resource = "vram", .phase = "load"}] = {
+        .bucket_bounds = {0.0, 1024.0}, .bucket_counts = {1, 1}, .count = 1, .sum = 0.0};
+    const std::string router_text = metrics.render(capacity, sample, {}, router_snap);
+    const auto router_values      = samples(router_text);
     failures += check(router_values.at("ninfer:router_models_loaded") == 2.0 &&
                           router_values.at("ninfer:router_models_sleeping") == 1.0 &&
                           router_values.at("ninfer:router_models_loading") == 1.0 &&
@@ -219,8 +231,20 @@ int main() {
                           router_values.at("ninfer:router_room_timeouts_total") == 1.0 &&
                           router_values.at("ninfer:router_suspensions_total") == 4.0 &&
                           router_values.at("ninfer:router_evictions_total") == 2.0 &&
-                          router_values.at("ninfer:router_oom_recoveries_total") == 1.0,
-                      "router Prometheus series report lifecycle counters and state gauges");
+                          router_values.at("ninfer:router_oom_recoveries_total") == 1.0 &&
+                          router_values.at("ninfer:router_cancelled_admissions_total") == 2.0 &&
+                          router_values.at("ninfer:router_pending_loads") == 1.0 &&
+                          router_values.at("ninfer:router_waiting_requests") == 3.0 &&
+                          router_values.at("ninfer:router_reserved_ram_bytes") == 4096.0 &&
+                          router_values.at("ninfer:router_reserved_pinned_bytes") == 2048.0 &&
+                          router_text.find("ninfer:router_reserved_vram_bytes{device=\"0\"} 1024") !=
+                              std::string::npos &&
+                          router_text.find("ninfer:router_admission_wait_seconds_count 1") !=
+                              std::string::npos &&
+                          router_text.find(
+                              "ninfer:router_estimation_overestimate_bytes_sum{resource=\"vram\",phase=\"load\"} 512") !=
+                              std::string::npos,
+                      "router Prometheus series report lifecycle counters, gauges, and histograms");
     if (failures != 0) { return 1; }
     std::cout << "serve metrics render llama.cpp-compatible Prometheus series\n";
     return 0;

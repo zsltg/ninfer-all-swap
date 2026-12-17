@@ -620,6 +620,10 @@ void HttpServer::register_routes() {
             ensure_openai_request_id(req, res);
             try {
                 std::rethrow_exception(ep);
+            } catch (const ModelAdmissionCancelled&) {
+                // Client disconnected while waiting for model admission; do not write to the
+                // closed socket or count this as an HTTP 503 or load failure.
+                return;
             } catch (const ApiException& e) {
                 if (e.error().status >= 500) {
                     operational_log_.http_failure(
@@ -1136,17 +1140,27 @@ void HttpServer::handle_metrics(const httplib::Request& req, httplib::Response& 
         if (registry_ != nullptr && registry_->router()) {
             const RouterMetricsSnapshot snap = registry_->metrics();
             router_metrics                   = RouterMetrics{
-                                  .loads_total            = snap.loads_total,
-                                  .wakes_total            = snap.wakes_total,
-                                  .load_failures_total    = snap.load_failures_total,
-                                  .memory_shortages_total = snap.memory_shortages_total,
-                                  .room_timeouts_total    = snap.room_timeouts_total,
-                                  .suspensions_total      = snap.suspensions_total,
-                                  .evictions_total        = snap.evictions_total,
-                                  .oom_recoveries_total   = snap.oom_recoveries_total,
-                                  .models_loaded          = snap.models_loaded,
-                                  .models_sleeping        = snap.models_sleeping,
-                                  .models_loading         = snap.models_loading,
+                                  .loads_total                    = snap.loads_total,
+                                  .wakes_total                    = snap.wakes_total,
+                                  .load_failures_total            = snap.load_failures_total,
+                                  .memory_shortages_total         = snap.memory_shortages_total,
+                                  .room_timeouts_total            = snap.room_timeouts_total,
+                                  .suspensions_total              = snap.suspensions_total,
+                                  .evictions_total                = snap.evictions_total,
+                                  .oom_recoveries_total           = snap.oom_recoveries_total,
+                                  .cancelled_admissions_total     = snap.cancelled_admissions_total,
+                                  .models_loaded                  = snap.models_loaded,
+                                  .models_sleeping                = snap.models_sleeping,
+                                  .models_loading                 = snap.models_loading,
+                                  .pending_loads                  = snap.pending_loads,
+                                  .waiting_requests               = snap.waiting_requests,
+                                  .reserved_vram_bytes            = snap.reserved_vram_bytes,
+                                  .reserved_ram_bytes             = snap.reserved_ram_bytes,
+                                  .reserved_pinned_bytes          = snap.reserved_pinned_bytes,
+                                  .swap_duration_seconds          = snap.swap_duration_seconds,
+                                  .admission_wait_seconds         = snap.admission_wait_seconds,
+                                  .estimation_overestimate_bytes  = snap.estimation_overestimate_bytes,
+                                  .estimation_underestimate_bytes = snap.estimation_underestimate_bytes,
             };
         }
         res.set_content(metrics_.render(model_facts(lease).capacity, load_sample(lease.service()),
@@ -1258,10 +1272,7 @@ void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) 
             description.failed                  = status.failed;
             description.last_error              = status.last_error;
             description.draining                = status.draining;
-            description.estimated_device_bytes  = status.estimated_device_bytes;
-            description.estimated_ram_bytes     = status.estimated_ram_bytes;
-            description.measured_device_bytes   = status.measured_device_bytes;
-            description.measured_ram_bytes      = status.measured_ram_bytes;
+            description.memory                  = status.memory;
             description.last_load_seconds       = status.last_load_seconds;
             description.last_evict_seconds      = status.last_evict_seconds;
             description.last_eviction_reason    = status.last_eviction_reason;
@@ -1276,10 +1287,7 @@ void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) 
                                           .failed                 = status.failed,
                                           .last_error             = status.last_error,
                                           .draining               = status.draining,
-                                          .estimated_device_bytes = status.estimated_device_bytes,
-                                          .estimated_ram_bytes    = status.estimated_ram_bytes,
-                                          .measured_device_bytes  = status.measured_device_bytes,
-                                          .measured_ram_bytes     = status.measured_ram_bytes,
+                                          .memory                 = status.memory,
                                           .last_load_seconds      = status.last_load_seconds,
                                           .last_evict_seconds     = status.last_evict_seconds,
                                           .last_eviction_reason   = status.last_eviction_reason});
@@ -1463,10 +1471,7 @@ void HttpServer::handle_model(const httplib::Request& req, httplib::Response& re
             description.failed                 = status->failed;
             description.last_error             = status->last_error;
             description.draining               = status->draining;
-            description.estimated_device_bytes = status->estimated_device_bytes;
-            description.estimated_ram_bytes    = status->estimated_ram_bytes;
-            description.measured_device_bytes  = status->measured_device_bytes;
-            description.measured_ram_bytes     = status->measured_ram_bytes;
+            description.memory                 = status->memory;
             description.last_load_seconds      = status->last_load_seconds;
             description.last_evict_seconds     = status->last_evict_seconds;
             description.last_eviction_reason   = status->last_eviction_reason;
@@ -1483,10 +1488,7 @@ void HttpServer::handle_model(const httplib::Request& req, httplib::Response& re
                                            .failed                 = status->failed,
                                            .last_error             = status->last_error,
                                            .draining               = status->draining,
-                                           .estimated_device_bytes = status->estimated_device_bytes,
-                                           .estimated_ram_bytes    = status->estimated_ram_bytes,
-                                           .measured_device_bytes  = status->measured_device_bytes,
-                                           .measured_ram_bytes     = status->measured_ram_bytes,
+                                           .memory                 = status->memory,
                                            .last_load_seconds      = status->last_load_seconds,
                                            .last_evict_seconds     = status->last_evict_seconds,
                                            .last_eviction_reason   = status->last_eviction_reason},
@@ -1506,9 +1508,12 @@ ModelRegistry::Lease HttpServer::lease_model(std::string_view model, const httpl
         if (request != nullptr && registry_->has_copies(model)) {
             marks = conversation_marks(*request);
         }
-        ModelRegistry::Lease lease = registry_->acquire(model, autoload, marks);
+        ModelRegistry::Lease lease = registry_->acquire(
+            model, autoload, marks, [&req]() { return req.is_connection_closed(); });
         (void)model_facts(lease);
         return lease;
+    } catch (const ModelAdmissionCancelled&) {
+        throw;
     } catch (const ModelUnknown& error) {
         ApiError api;
         api.status  = 404;
@@ -1658,6 +1663,22 @@ void HttpServer::handle_models_sse(const httplib::Request&, httplib::Response& r
             *cursor = registry_->events(*cursor, std::chrono::seconds(5), events);
             std::string out;
             for (const ModelEvent& event : events) {
+                if (event.event == "model_memory") {
+                    nlohmann::json data = event.memory
+                                              ? serialize_model_memory_report(*event.memory)
+                                              : nlohmann::json::object();
+                    if (event.failed) {
+                        data["failed"] = true;
+                        data["error"]  = event.error;
+                    }
+                    out += "data: " +
+                           nlohmann::json{{"model", event.model},
+                                          {"event", "model_memory"},
+                                          {"data", std::move(data)}}
+                               .dump() +
+                           "\n\n";
+                    continue;
+                }
                 nlohmann::json data{{"status", model_state_name(event.state)}};
                 if (event.failed) {
                     data["failed"] = true;

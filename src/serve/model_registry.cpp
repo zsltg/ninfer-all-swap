@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <sstream>
@@ -18,6 +19,71 @@ using Clock = std::chrono::steady_clock;
 // Events kept for GET /models/sse subscribers that fall behind.
 constexpr std::size_t kKeptEvents = 256;
 constexpr std::uint64_t kMiB      = std::uint64_t{1} << 20;
+constexpr auto kCancelPollInterval = std::chrono::milliseconds(50);
+
+RouterHistogramSnapshot make_duration_histogram() {
+    RouterHistogramSnapshot h;
+    h.bucket_bounds = {0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0};
+    h.bucket_counts.assign(h.bucket_bounds.size(), 0);
+    return h;
+}
+
+RouterHistogramSnapshot make_error_bytes_histogram() {
+    RouterHistogramSnapshot h;
+    // Include 0 as the first bucket boundary so exact matches and opposite-sign zeros
+    // stay separate from small positive estimation errors.
+    h.bucket_bounds = {
+        0.0,
+        static_cast<double>(16ULL * kMiB),
+        static_cast<double>(64ULL * kMiB),
+        static_cast<double>(256ULL * kMiB),
+        static_cast<double>(512ULL * kMiB),
+        static_cast<double>(1024ULL * kMiB),
+        static_cast<double>(2048ULL * kMiB),
+        static_cast<double>(4096ULL * kMiB),
+    };
+    h.bucket_counts.assign(h.bucket_bounds.size(), 0);
+    return h;
+}
+
+void observe_histogram(RouterHistogramSnapshot& h, double value) noexcept {
+    if (value < 0.0) { value = 0.0; }
+    for (std::size_t i = 0; i < h.bucket_bounds.size(); ++i) {
+        if (value <= h.bucket_bounds[i]) { ++h.bucket_counts[i]; }
+    }
+    ++h.count;
+    h.sum += value;
+}
+
+void record_estimation_error(std::map<EstimationErrorKey, RouterHistogramSnapshot>& over_map,
+                             std::map<EstimationErrorKey, RouterHistogramSnapshot>& under_map,
+                             const std::string& resource, const std::string& phase,
+                             std::uint64_t predicted, std::uint64_t observed) {
+    const EstimationErrorKey key{.resource = resource, .phase = phase};
+    auto& over  = over_map.try_emplace(key, make_error_bytes_histogram()).first->second;
+    auto& under = under_map.try_emplace(key, make_error_bytes_histogram()).first->second;
+    if (predicted > observed) {
+        observe_histogram(over, static_cast<double>(predicted - observed));
+        observe_histogram(under, 0.0);
+    } else if (observed > predicted) {
+        observe_histogram(over, 0.0);
+        observe_histogram(under, static_cast<double>(observed - predicted));
+    } else {
+        observe_histogram(over, 0.0);
+        observe_histogram(under, 0.0);
+    }
+}
+
+bool poll_cancelled_unlocked(std::unique_lock<std::mutex>& lock, const CancelCheck& is_cancelled) {
+    if (!is_cancelled) { return false; }
+    lock.unlock();
+    bool cancelled = false;
+    try {
+        cancelled = is_cancelled();
+    } catch (...) { cancelled = true; }
+    lock.lock();
+    return cancelled;
+}
 
 std::uint64_t sat_add(std::uint64_t a, std::uint64_t b) noexcept {
     const std::uint64_t max = std::numeric_limits<std::uint64_t>::max();
@@ -147,14 +213,20 @@ ModelRegistry::ModelRegistry(std::vector<ModelDefinition> models, RegistryPolicy
         }
         first->copies.push_back(index);
     }
+    swap_duration_hist_  = make_duration_histogram();
+    admission_wait_hist_ = make_duration_histogram();
     // A router also watches for models whose Engine failed, which it unloads.
     if (router_ || policy_.sleep_idle.count() > 0 || policy_.unload_idle.count() > 0) {
         idle_thread_ = std::thread([this] { idle_loop(); });
+    }
+    if (memory_routing_active() && policy_.background_estimate) {
+        estimate_thread_ = std::thread([this] { background_estimate_loop(); });
     }
 }
 
 ModelRegistry::~ModelRegistry() {
     stop();
+    if (estimate_thread_.joinable()) { estimate_thread_.join(); }
     if (idle_thread_.joinable()) { idle_thread_.join(); }
     std::unique_lock lock(mutex_);
     for (Slot& slot : models_) {
@@ -204,16 +276,87 @@ std::vector<int> ModelRegistry::all_tracked_devices_locked() const {
     return std::vector<int>(ordinals.begin(), ordinals.end());
 }
 
-void ModelRegistry::refresh_slot_backing_locked(std::size_t index) {
-    Slot& slot = models_[index];
-    if (!slot.service) {
-        slot.measured_device_bytes = 0;
-        slot.measured_ram_bytes    = 0;
-        return;
+ModelMemoryReport ModelRegistry::build_memory_report_locked(const Slot& slot) const {
+    ModelMemoryReport rep;
+    if (slot.last_estimate) {
+        rep.populated = true;
+        const auto& est = *slot.last_estimate;
+        for (const auto& d : est.devices) {
+            const std::uint64_t steady = d.steady_bytes > 0 ? d.steady_bytes : d.peak_bytes;
+            rep.minimum.devices[d.device]             = steady;
+            rep.preferred.devices[d.device]           = steady;
+            rep.load_peak.devices[d.device]           = d.peak_bytes;
+            rep.suspended_predicted.devices[d.device] = d.suspend_retained_bytes;
+        }
+        const std::uint64_t min_ram =
+            est.host.steady_ram_bytes > est.host.elastic_ram_bytes
+                ? est.host.steady_ram_bytes - est.host.elastic_ram_bytes
+                : 0ULL;
+        const std::uint64_t min_pin =
+            est.host.steady_pinned_bytes > est.host.elastic_pinned_bytes
+                ? est.host.steady_pinned_bytes - est.host.elastic_pinned_bytes
+                : 0ULL;
+        rep.minimum.ram_bytes                = min_ram;
+        rep.minimum.pinned_bytes             = min_pin;
+        rep.preferred.ram_bytes              = est.host.steady_ram_bytes;
+        rep.preferred.pinned_bytes           = est.host.steady_pinned_bytes;
+        rep.load_peak.ram_bytes              = est.host.peak_ram_bytes;
+        rep.load_peak.pinned_bytes           = est.host.peak_pinned_bytes;
+        rep.suspended_predicted.ram_bytes    = est.host.suspend_retained_ram_bytes;
+        rep.suspended_predicted.pinned_bytes = est.host.suspend_retained_pinned_bytes;
     }
-    const auto backing         = slot.service->current_backing();
-    slot.measured_device_bytes = sum_device_bytes(backing.devices);
-    slot.measured_ram_bytes    = backing.ram_bytes;
+    if (!slot.guaranteed_device_peaks.empty() || slot.guaranteed_ram_peak > 0 ||
+        slot.guaranteed_pinned_peak > 0) {
+        rep.populated = true;
+        for (const auto& g : slot.guaranteed_device_peaks) {
+            rep.guaranteed.devices[g.device] = g.budget_bytes;
+        }
+        rep.guaranteed.ram_bytes    = slot.guaranteed_ram_peak;
+        rep.guaranteed.pinned_bytes = slot.guaranteed_pinned_peak;
+    }
+    if (slot.service) {
+        rep.populated = true;
+        const auto backing = slot.service->current_backing();
+        for (const auto& d : backing.devices) { rep.effective.devices[d.device] = d.budget_bytes; }
+        rep.effective.ram_bytes    = backing.ram_bytes;
+        rep.effective.pinned_bytes = backing.pinned_bytes;
+        if (slot.state == ModelState::Sleeping) {
+            rep.suspended_observed = rep.effective;
+            const auto wt          = slot.service->wake_transition();
+            for (const auto& d : wt.additional_peak_devices) {
+                rep.wake_peak.devices[d.device] = d.budget_bytes;
+            }
+            rep.wake_peak.ram_bytes    = wt.additional_peak_ram_bytes;
+            rep.wake_peak.pinned_bytes = wt.additional_peak_pinned_bytes;
+        }
+    }
+    if (!slot.last_blocked_resource.empty()) {
+        rep.populated             = true;
+        rep.blocked_resource      = slot.last_blocked_resource;
+        rep.blocked_missing_bytes = slot.last_blocked_missing_bytes;
+    }
+    return rep;
+}
+
+void ModelRegistry::refresh_slot_backing_locked(std::size_t index) {
+    Slot& slot         = models_[index];
+    slot.memory_report = build_memory_report_locked(slot);
+}
+
+void ModelRegistry::publish_memory_locked(std::size_t index, std::string error) {
+    Slot& slot         = models_[index];
+    slot.memory_report = build_memory_report_locked(slot);
+    events_.push_back(ModelEvent{.model  = slot.definition.id,
+                                 .event  = "model_memory",
+                                 .state  = slot.state,
+                                 .failed = !error.empty(),
+                                 .error  = std::move(error),
+                                 .memory = slot.memory_report});
+    while (events_.size() > kKeptEvents) {
+        events_.pop_front();
+        ++first_event_;
+    }
+    changed_.notify_all();
 }
 
 void ModelRegistry::emit_router_log(std::string_view event, std::string_view model,
@@ -384,8 +527,7 @@ bool ModelRegistry::unload_locked(std::unique_lock<std::mutex>& lock, std::size_
     slot.guaranteed_device_peaks.clear();
     slot.guaranteed_ram_peak    = 0;
     slot.guaranteed_pinned_peak = 0;
-    slot.measured_device_bytes  = 0;
-    slot.measured_ram_bytes     = 0;
+    refresh_slot_backing_locked(index);
     slot.last_evict_seconds     = std::chrono::duration<double>(Clock::now() - started).count();
     const std::string why       = reason.empty() ? "unspecified" : reason;
     if (!reason.empty()) { slot.last_eviction_reason = std::move(reason); }
@@ -398,8 +540,19 @@ bool ModelRegistry::unload_locked(std::unique_lock<std::mutex>& lock, std::size_
 }
 
 std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
-    std::unique_lock<std::mutex>& lock, std::size_t keep, Clock::time_point deadline) {
+    std::unique_lock<std::mutex>& lock, std::size_t keep, Clock::time_point deadline,
+    const CancelCheck& is_cancelled, std::optional<Clock::time_point>* first_evict_at) {
     Clock::time_point switch_at = Clock::now() + policy_.switch_after;
+    const auto wait_for_room = [&](Clock::time_point wake) {
+        const Clock::time_point step_wake =
+            is_cancelled ? std::min(wake, Clock::now() + kCancelPollInterval) : wake;
+        const auto status = changed_.wait_until(lock, step_wake);
+        if (is_cancelled && poll_cancelled_unlocked(lock, is_cancelled)) {
+            throw ModelAdmissionCancelled("admission cancelled for model '" +
+                                          models_[keep].definition.id + "'");
+        }
+        return status;
+    };
     struct DrainGuard {
         ModelRegistry& registry;
         std::size_t owner;
@@ -689,6 +842,10 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
 
     for (;;) {
         if (stopping_) { throw ModelLoadFailed("the server is stopping"); }
+        if (is_cancelled && poll_cancelled_unlocked(lock, is_cancelled)) {
+            throw ModelAdmissionCancelled("admission cancelled for model '" +
+                                          models_[keep].definition.id + "'");
+        }
 
         const bool any_unloading =
             eviction_owner_.has_value() ||
@@ -703,7 +860,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
         if (!mem_mode) {
             // Count-only legacy mode: strict FIFO queue + single-transition serialization.
             if (router_ && (admissions_.front().index != keep || any_transition)) {
-                if (changed_.wait_until(lock, deadline) == std::cv_status::timeout &&
+                if (wait_for_room(deadline) == std::cv_status::timeout &&
                     Clock::now() >= deadline) {
                     throw ModelRoomTimeout("timed out waiting for room to load model '" +
                                            models_[keep].definition.id + "'");
@@ -724,6 +881,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
             }
             if (victim) {
                 const auto start = Clock::now();
+                if (first_evict_at && !first_evict_at->has_value()) { *first_evict_at = start; }
                 eviction_owner_  = keep;
                 bool ok          = true;
                 if (models_[*victim].service->suspendable()) {
@@ -789,7 +947,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                     wake = std::min(deadline, switch_at);
                 }
             }
-            if (changed_.wait_until(lock, wake) == std::cv_status::timeout &&
+            if (wait_for_room(wake) == std::cv_status::timeout &&
                 Clock::now() >= deadline) {
                 throw ModelRoomTimeout("timed out waiting for room to load model '" +
                                        models_[keep].definition.id + "'");
@@ -799,7 +957,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
 
         // ---- Memory-aware admission path ----
         if (any_unloading || (any_loading && !concurrent_loading_enabled())) {
-            if (changed_.wait_until(lock, deadline) == std::cv_status::timeout &&
+            if (wait_for_room(deadline) == std::cv_status::timeout &&
                 Clock::now() >= deadline) {
                 throw ModelRoomTimeout("timed out waiting for room to load model '" +
                                        models_[keep].definition.id + "'");
@@ -1006,6 +1164,17 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
             const auto ceiling_res = ninfer::runtime::assess_memory_admission(
                 max_dev, max_host, self->device_demands, self->min_host_demand);
             if (!ceiling_res.admitted()) {
+                models_[keep].last_blocked_resource =
+                    ceiling_res.failure == ninfer::runtime::MemoryAdmissionFailure::Vram
+                        ? "vram"
+                    : ceiling_res.failure == ninfer::runtime::MemoryAdmissionFailure::PinnedMemory
+                        ? "pinned_memory"
+                        : "ram";
+                models_[keep].last_blocked_missing_bytes =
+                    ceiling_res.required_bytes > ceiling_res.available_bytes
+                        ? ceiling_res.required_bytes - ceiling_res.available_bytes
+                        : 0ULL;
+                publish_memory_locked(keep);
                 throw ModelInsufficientMemory(
                     format_refusal(models_[keep].definition.id, ceiling_res, held_blockers));
             }
@@ -1045,7 +1214,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
         if (oldest_feasible.has_value() || !active_loads_.empty() ||
             admissions_.front().index != keep) {
             if (oldest_feasible.has_value()) { changed_.notify_all(); }
-            if (changed_.wait_until(lock, deadline) == std::cv_status::timeout &&
+            if (wait_for_room(deadline) == std::cv_status::timeout &&
                 Clock::now() >= deadline) {
                 throw ModelRoomTimeout("timed out waiting for room to load model '" +
                                        models_[keep].definition.id + "'");
@@ -1183,6 +1352,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
 
         if (victim) {
             const auto start      = Clock::now();
+            if (first_evict_at && !first_evict_at->has_value()) { *first_evict_at = start; }
             const std::string why = primary_reason();
             eviction_owner_       = keep;
             bool ok               = true;
@@ -1434,7 +1604,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                 wake = std::min(deadline, switch_at);
             }
         }
-        if (changed_.wait_until(lock, wake) == std::cv_status::timeout &&
+        if (wait_for_room(wake) == std::cv_status::timeout &&
             Clock::now() >= deadline) {
             throw ModelRoomTimeout("timed out waiting for room to load model '" +
                                    models_[keep].definition.id + "'");
@@ -1443,14 +1613,19 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
 }
 
 void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::size_t index,
-                                       bool respect_hold) {
-    const Clock::time_point deadline = Clock::now() + policy_.room_timeout;
+                                       bool respect_hold, const CancelCheck& is_cancelled) {
+    Clock::time_point deadline       = Clock::now() + policy_.room_timeout;
+    const Clock::time_point queued_at = Clock::now();
     int oom_retries                  = 0;
     std::uint64_t attempt_seq        = 0;
     std::shared_ptr<LoadAttempt> owned_attempt;
     for (;;) {
         Slot& slot = models_[index];
         if (stopping_) { throw ModelLoadFailed("the server is stopping"); }
+        if (is_cancelled && poll_cancelled_unlocked(lock, is_cancelled)) {
+            throw ModelAdmissionCancelled("admission cancelled for model '" +
+                                          models_[index].definition.id + "'");
+        }
         if (slot.state == ModelState::Loaded) { return; }
         if (respect_hold && slot.state == ModelState::Sleeping && slot.held) {
             throw ModelNotLoaded("model '" + slot.definition.id + "' is suspended");
@@ -1458,8 +1633,46 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
         if (slot.load_attempt && slot.load_attempt != owned_attempt) {
             const std::shared_ptr<LoadAttempt> attempt = slot.load_attempt;
             ++attempt->waiters;
-            changed_.wait(lock, [&] { return slot.load_attempt != attempt || stopping_; });
+            ++attempt->interested;
+            bool took_over = false;
+            for (;;) {
+                if (slot.load_attempt != attempt || stopping_) { break; }
+                if (attempt->owner_transferred) {
+                    attempt->owner_transferred = false;
+                    owned_attempt              = attempt;
+                    if (attempt->deadline != Clock::time_point{}) { deadline = attempt->deadline; }
+                    took_over = true;
+                    break;
+                }
+                if (is_cancelled) {
+                    changed_.wait_for(lock, kCancelPollInterval);
+                    if (slot.load_attempt == attempt && !stopping_ &&
+                        !attempt->owner_transferred && poll_cancelled_unlocked(lock, is_cancelled)) {
+                        --attempt->waiters;
+                        if (attempt->interested > 0) { --attempt->interested; }
+                        changed_.notify_all();
+                        throw ModelAdmissionCancelled("admission cancelled for model '" +
+                                                      slot.definition.id + "'");
+                    }
+                } else {
+                    changed_.wait(lock, [&] {
+                        return slot.load_attempt != attempt || attempt->owner_transferred ||
+                               stopping_;
+                    });
+                }
+            }
             --attempt->waiters;
+            if (took_over) {
+                // Inherit the existing admission sequence if one is still queued.
+                for (const AdmissionEntry& e : admissions_) {
+                    if (e.index == index) {
+                        attempt_seq = e.seq;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (attempt->interested > 0) { --attempt->interested; }
             if (stopping_) { throw ModelLoadFailed("the server is stopping"); }
             if (attempt->failure_kind == LoadFailureKind::InsufficientMemory) {
                 throw ModelInsufficientMemory(attempt->failure);
@@ -1488,6 +1701,13 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             if (waking_initial && slot.service) {
                 wake_transition = slot.service->wake_transition();
             } else {
+                // Reuse a cached background estimate when its input key still matches; live
+                // free memory is always sampled fresh at admission.
+                const std::string cache_key = compute_estimate_cache_key(definition);
+                if (slot.last_estimate && slot.estimate_cache_key == cache_key) {
+                    cold_estimate = slot.last_estimate;
+                    peak_observations_.apply(*cold_estimate);
+                } else {
                 // Run Engine::estimate_load outside ModelRegistry::mutex_ because it reads
                 // artifact metadata from disk.
                 lock.unlock();
@@ -1513,6 +1733,7 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                     models_[index].failed     = true;
                     models_[index].last_error = detail;
                     publish_locked(index);
+                    publish_memory_locked(index, detail);
                     throw ModelLoadFailed("model '" + definition.id + "' failed to load: " +
                                           detail);
                 }
@@ -1538,10 +1759,13 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                     continue;
                 }
                 peak_observations_.apply(est);
-                cold_estimate = std::move(est);
-                models_[index].last_estimate = cold_estimate;
-                models_[index].estimated_device_bytes = sum_device_peaks(cold_estimate->devices);
-                models_[index].estimated_ram_bytes    = cold_estimate->host.peak_ram_bytes;
+                cold_estimate                     = std::move(est);
+                models_[index].last_estimate      = cold_estimate;
+                models_[index].estimate_cache_key = cache_key;
+                models_[index].last_blocked_resource.clear();
+                models_[index].last_blocked_missing_bytes = 0;
+                publish_memory_locked(index);
+                }
             }
         }
 
@@ -1597,11 +1821,21 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             entry.model_ram_headroom = explicit_model_ram_headroom(definition.options);
         }
 
-        const auto attempt = owned_attempt ? owned_attempt : std::make_shared<LoadAttempt>();
-        owned_attempt      = attempt;
+        const bool new_attempt = !owned_attempt;
+        const auto attempt     = owned_attempt ? owned_attempt : std::make_shared<LoadAttempt>();
+        if (new_attempt) {
+            attempt->interested = 1;
+            attempt->deadline   = deadline;
+        }
+        owned_attempt = attempt;
         if (attempt_seq == 0) { attempt_seq = next_admission_seq_++; }
         entry.seq = attempt_seq;
-        if (router_) { admissions_.push_back(entry); }
+        if (router_) {
+            const bool already_queued = std::any_of(
+                admissions_.begin(), admissions_.end(),
+                [index](const AdmissionEntry& e) { return e.index == index; });
+            if (!already_queued) { admissions_.push_back(entry); }
+        }
         models_[index].load_attempt = attempt;
 
         const auto erase_admission = [&] {
@@ -1610,9 +1844,28 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                           [&](const AdmissionEntry& e) { return e.index == index; });
         };
 
+        std::optional<Clock::time_point> first_evict_at;
         std::optional<ninfer::EngineMemoryBudget> admitted_budget;
         try {
-            admitted_budget = make_room_locked(lock, index, deadline);
+            admitted_budget =
+                make_room_locked(lock, index, deadline, is_cancelled, &first_evict_at);
+        } catch (const ModelAdmissionCancelled&) {
+            if (attempt->interested > 0) { --attempt->interested; }
+            if (attempt->interested > 0) {
+                // Transfer ownership to another waiting caller without losing queue order.
+                attempt->owner_transferred = true;
+                changed_.notify_all();
+            } else {
+                erase_admission();
+                release_active_load_locked(index);
+                if (eviction_owner_ == index) { eviction_owner_.reset(); }
+                attempt->cancelled = true;
+                ++cancelled_admissions_total_;
+                models_[index].load_attempt.reset();
+                changed_.notify_all();
+                emit_router_log("admission_cancelled", definition.id, "caller_disconnected");
+            }
+            throw;
         } catch (const ModelInsufficientMemory& error) {
             erase_admission();
             release_active_load_locked(index);
@@ -1668,12 +1921,24 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             continue;
         }
 
-        const bool waking           = models_[index].state == ModelState::Sleeping;
-        models_[index].state        = ModelState::Loading;
+        const bool waking    = models_[index].state == ModelState::Sleeping;
+        models_[index].state = ModelState::Loading;
+        models_[index].last_blocked_resource.clear();
+        models_[index].last_blocked_missing_bytes = 0;
+        const auto admitted_at = Clock::now();
+        const double wait_secs = std::chrono::duration<double>(
+            (first_evict_at ? *first_evict_at : admitted_at) - queued_at).count();
+        observe_histogram(admission_wait_hist_, wait_secs);
         publish_locked(index);
+        const std::uint64_t est_vram_log =
+            cold_estimate ? sum_device_peaks(cold_estimate->devices)
+                          : (wake_transition ? sum_device_bytes(wake_transition->additional_peak_devices) : 0ULL);
+        const std::uint64_t est_ram_log =
+            cold_estimate ? cold_estimate->host.peak_ram_bytes
+                          : (wake_transition ? wake_transition->target_ram_bytes : 0ULL);
         emit_router_log(waking ? "wake_admitted" : "load_admitted", definition.id,
-                        "estimated_vram=" + format_mib(models_[index].estimated_device_bytes) +
-                            " estimated_ram=" + format_mib(models_[index].estimated_ram_bytes));
+                        "estimated_vram=" + format_mib(est_vram_log) +
+                            " estimated_ram=" + format_mib(est_ram_log));
         ModelService* const sleeping = waking ? models_[index].service.get() : nullptr;
 
         ModelDefinition factory_def = definition;
@@ -1843,31 +2108,57 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                 obs.host_pinned_peak_bytes = backing.pinned_bytes;
                 peak_observations_.record(ninfer::runtime::make_peak_observation_key(*cold_estimate),
                                           obs);
+                const std::string phase = waking ? "wake" : "load";
+                record_estimation_error(estimation_over_hist_, estimation_under_hist_, "vram",
+                                        phase, sum_device_peaks(cold_estimate->devices),
+                                        sum_device_bytes(backing.devices));
+                record_estimation_error(estimation_over_hist_, estimation_under_hist_, "ram",
+                                        phase, cold_estimate->host.peak_ram_bytes,
+                                        backing.ram_bytes);
+                record_estimation_error(estimation_over_hist_, estimation_under_hist_, "pinned",
+                                        phase, cold_estimate->host.peak_pinned_bytes,
+                                        backing.pinned_bytes);
             }
         }
+        if (first_evict_at) {
+            observe_histogram(swap_duration_hist_,
+                              std::chrono::duration<double>(Clock::now() - *first_evict_at).count());
+        }
+        if (attempt->interested > 0) { --attempt->interested; }
         publish_locked(index);
+        if (memory_routing_active()) { publish_memory_locked(index); }
+        const auto log_backing = done.service ? done.service->current_backing()
+                                              : ninfer::CurrentBackingSnapshot{};
         emit_router_log(waking ? "wake_complete" : "load_complete", definition.id,
                         "seconds=" + std::to_string(done.last_load_seconds) +
-                            " measured_vram=" + format_mib(done.measured_device_bytes) +
-                            " measured_ram=" + format_mib(done.measured_ram_bytes));
+                            " measured_vram=" + format_mib(sum_device_bytes(log_backing.devices)) +
+                            " measured_ram=" + format_mib(log_backing.ram_bytes));
         return;
     }
 }
 
 ModelRegistry::Lease ModelRegistry::acquire(std::string_view model, std::optional<bool> autoload,
-                                            const std::vector<PrefixMark>& marks) {
+                                            const std::vector<PrefixMark>& marks,
+                                            CancelCheck is_cancelled) {
     std::unique_lock lock(mutex_);
     const std::size_t index                = copy_locked(require_locked(model), marks);
     const Clock::time_point drain_deadline = Clock::now() + policy_.room_timeout;
     for (;;) {
         Slot& slot = models_[index];
         if (stopping_) { throw ModelLoadFailed("the server is stopping"); }
+        if (is_cancelled && poll_cancelled_unlocked(lock, is_cancelled)) {
+            throw ModelAdmissionCancelled("admission cancelled for model '" +
+                                          slot.definition.id + "'");
+        }
         if (slot.state == ModelState::Sleeping && slot.held) {
             throw ModelNotLoaded("model '" + slot.definition.id + "' is suspended");
         }
         if (slot.state == ModelState::Loaded && slot.draining) {
             // It makes way for a waiting model first, then loads again for this request.
-            if (changed_.wait_until(lock, drain_deadline) == std::cv_status::timeout &&
+            const auto step_wake =
+                is_cancelled ? std::min(drain_deadline, Clock::now() + kCancelPollInterval)
+                             : drain_deadline;
+            if (changed_.wait_until(lock, step_wake) == std::cv_status::timeout &&
                 Clock::now() >= drain_deadline) {
                 throw ModelRoomTimeout("model '" + slot.definition.id +
                                        "' is making way for another model");
@@ -1879,7 +2170,7 @@ ModelRegistry::Lease ModelRegistry::acquire(std::string_view model, std::optiona
                 throw ModelNotLoaded("model '" + slot.definition.id + "' is " +
                                      model_state_name(slot.state) + " and autoload is off");
             }
-            make_loaded_locked(lock, index, true);
+            make_loaded_locked(lock, index, true, is_cancelled);
             continue;
         }
         ++slot.leases;
@@ -1968,26 +2259,23 @@ void ModelRegistry::sleep(std::string_view model, bool hold, bool wait) {
 }
 
 ModelStatusSnapshot ModelRegistry::snapshot_locked(const Slot& slot) const {
-    return ModelStatusSnapshot{.id                     = slot.definition.id,
-                               .aliases                = slot.definition.aliases,
-                               .state                  = slot.state,
-                               .arguments              = slot.definition.arguments,
-                               .failed                 = slot.failed,
-                               .last_error             = slot.last_error,
-                               .leases                 = slot.leases,
-                               .load_waiters           = slot.load_attempt ? slot.load_attempt->waiters : 0,
-                               .waiting_for_room       = slot.load_attempt && slot.state != ModelState::Loading,
-                               .last_used              = slot.last_used,
-                               .held                   = slot.held,
-                               .draining               = slot.draining,
-                               .copy_of                = slot.definition.copy_of,
-                               .estimated_device_bytes = slot.estimated_device_bytes,
-                               .estimated_ram_bytes    = slot.estimated_ram_bytes,
-                               .measured_device_bytes  = slot.measured_device_bytes,
-                               .measured_ram_bytes     = slot.measured_ram_bytes,
-                               .last_load_seconds      = slot.last_load_seconds,
-                               .last_evict_seconds     = slot.last_evict_seconds,
-                               .last_eviction_reason   = slot.last_eviction_reason};
+    return ModelStatusSnapshot{.id                   = slot.definition.id,
+                               .aliases              = slot.definition.aliases,
+                               .state                = slot.state,
+                               .arguments            = slot.definition.arguments,
+                               .failed               = slot.failed,
+                               .last_error           = slot.last_error,
+                               .leases               = slot.leases,
+                               .load_waiters         = slot.load_attempt ? slot.load_attempt->waiters : 0,
+                               .waiting_for_room     = slot.load_attempt && slot.state != ModelState::Loading,
+                               .last_used            = slot.last_used,
+                               .held                 = slot.held,
+                               .draining             = slot.draining,
+                               .copy_of              = slot.definition.copy_of,
+                               .memory               = build_memory_report_locked(slot),
+                               .last_load_seconds    = slot.last_load_seconds,
+                               .last_evict_seconds   = slot.last_evict_seconds,
+                               .last_eviction_reason = slot.last_eviction_reason};
 }
 
 std::vector<ModelStatusSnapshot> ModelRegistry::status() const {
@@ -2008,14 +2296,16 @@ std::optional<ModelStatusSnapshot> ModelRegistry::status(std::string_view model)
 RouterMetricsSnapshot ModelRegistry::metrics() const {
     std::lock_guard lock(mutex_);
     RouterMetricsSnapshot out;
-    out.loads_total            = loads_total_;
-    out.wakes_total            = wakes_total_;
-    out.load_failures_total    = load_failures_total_;
-    out.memory_shortages_total = memory_shortages_total_;
-    out.room_timeouts_total    = room_timeouts_total_;
-    out.suspensions_total      = suspensions_total_;
-    out.evictions_total        = evictions_total_;
-    out.oom_recoveries_total   = oom_recoveries_total_;
+    out.loads_total                = loads_total_;
+    out.wakes_total                = wakes_total_;
+    out.load_failures_total        = load_failures_total_;
+    out.memory_shortages_total     = memory_shortages_total_;
+    out.room_timeouts_total        = room_timeouts_total_;
+    out.suspensions_total          = suspensions_total_;
+    out.evictions_total            = evictions_total_;
+    out.oom_recoveries_total       = oom_recoveries_total_;
+    out.cancelled_admissions_total = cancelled_admissions_total_;
+    out.pending_loads              = admissions_.size();
     for (const Slot& slot : models_) {
         if (slot.state == ModelState::Loaded) {
             ++out.models_loaded;
@@ -2024,7 +2314,28 @@ RouterMetricsSnapshot ModelRegistry::metrics() const {
         } else if (slot.state == ModelState::Loading) {
             ++out.models_loading;
         }
+        if (slot.load_attempt) { out.waiting_requests += slot.load_attempt->interested; }
     }
+    for (const ActiveLoadReservation& res : active_loads_) {
+        for (const auto& [dev, bytes] : res.peak_device_bytes) {
+            out.reserved_vram_bytes[dev] = sat_add(out.reserved_vram_bytes[dev], bytes);
+        }
+        out.reserved_ram_bytes    = sat_add(out.reserved_ram_bytes, res.peak_ram_bytes);
+        out.reserved_pinned_bytes = sat_add(out.reserved_pinned_bytes, res.peak_pinned_bytes);
+    }
+    if (drain_reservation_) {
+        for (const auto& [dev, bytes] : drain_reservation_->reserved_device_bytes) {
+            out.reserved_vram_bytes[dev] = sat_add(out.reserved_vram_bytes[dev], bytes);
+        }
+        out.reserved_ram_bytes =
+            sat_add(out.reserved_ram_bytes, drain_reservation_->reserved_ram_bytes);
+        out.reserved_pinned_bytes =
+            sat_add(out.reserved_pinned_bytes, drain_reservation_->reserved_pinned_bytes);
+    }
+    out.swap_duration_seconds          = swap_duration_hist_;
+    out.admission_wait_seconds         = admission_wait_hist_;
+    out.estimation_overestimate_bytes  = estimation_over_hist_;
+    out.estimation_underestimate_bytes = estimation_under_hist_;
     return out;
 }
 
@@ -2476,6 +2787,98 @@ const std::string& ModelRegistry::Lease::model() const {
 const std::string& ModelRegistry::Lease::instance() const {
     if (owner_ == nullptr) { throw std::logic_error("empty model lease"); }
     return owner_->models_[index_].definition.id;
+}
+
+std::string ModelRegistry::compute_estimate_cache_key(const ModelDefinition& def) {
+    std::ostringstream key;
+    const auto add_file = [&](const std::filesystem::path& p) {
+        if (p.empty()) { return; }
+        std::error_code ec;
+        const auto canon = std::filesystem::weakly_canonical(p, ec);
+        key << (ec ? p.string() : canon.string()) << '|';
+        const auto sz = std::filesystem::file_size(p, ec);
+        key << (ec ? 0ULL : static_cast<std::uint64_t>(sz)) << '|';
+        const auto mtime = std::filesystem::last_write_time(p, ec);
+        key << (ec ? 0LL : static_cast<long long>(mtime.time_since_epoch().count())) << ';';
+    };
+    add_file(def.options.artifact_path);
+    add_file(def.options.ngram_table.path);
+    key << "dev=" << def.options.device << ";ctx=" << def.options.max_context
+        << ";conc=" << def.options.max_concurrency
+        << ";exp=" << static_cast<int>(def.options.expert_residency)
+        << ";susp=" << (def.options.suspend.enabled ? 1 : 0) << ':'
+        << static_cast<int>(def.options.suspend.weights) << ':'
+        << static_cast<int>(def.options.suspend.snapshot_memory)
+        << ";kv=" << static_cast<int>(def.options.kv_capacity.mode) << ':'
+        << def.options.kv_capacity.automatic_headroom_bytes
+        << ";hres=" << explicit_model_ram_headroom(def.options);
+    return key.str();
+}
+
+void ModelRegistry::background_estimate_loop() {
+    std::unique_lock lock(mutex_);
+    for (;;) {
+        if (stopping_) { return; }
+        const auto foreground_busy = [&] {
+            if (!startup_protected_.empty() || !admissions_.empty() || !active_loads_.empty() ||
+                eviction_owner_.has_value()) {
+                return true;
+            }
+            for (const Slot& s : models_) {
+                if (s.state == ModelState::Loading || s.state == ModelState::Unloading ||
+                    s.requests > 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (foreground_busy()) {
+            changed_.wait_for(lock, std::chrono::milliseconds(50));
+            continue;
+        }
+        std::optional<std::size_t> target;
+        std::string target_key;
+        for (std::size_t i = 0; i < models_.size(); ++i) {
+            const Slot& s = models_[i];
+            if (!s.definition.copy_of.empty()) { continue; }
+            const std::string k = compute_estimate_cache_key(s.definition);
+            if (!s.last_estimate || s.estimate_cache_key != k) {
+                target     = i;
+                target_key = k;
+                break;
+            }
+        }
+        if (!target) {
+            changed_.wait(lock, [&] { return stopping_; });
+            return;
+        }
+        const ModelDefinition def = models_[*target].definition;
+        lock.unlock();
+        std::optional<ninfer::LoadMemoryEstimate> est;
+        std::string error_text;
+        try {
+            est = memory_hooks_.estimator(def, std::nullopt);
+        } catch (const std::exception& err) {
+            error_text = err.what();
+        } catch (...) { error_text = "background estimation failed"; }
+        lock.lock();
+        if (stopping_) { return; }
+        Slot& slot = models_[*target];
+        if (compute_estimate_cache_key(slot.definition) != target_key) { continue; }
+        if (est) {
+            if (!slot.last_estimate || slot.estimate_cache_key != target_key) {
+                peak_observations_.apply(*est);
+                slot.last_estimate      = std::move(*est);
+                slot.estimate_cache_key = target_key;
+                publish_memory_locked(*target);
+            }
+        } else {
+            // Mark cache key so the worker does not spin on a broken artifact; foreground load
+            // still runs a fresh estimate if requested.
+            slot.estimate_cache_key = target_key;
+            publish_memory_locked(*target, error_text);
+        }
+    }
 }
 
 } // namespace ninfer::serve

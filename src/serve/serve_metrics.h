@@ -10,6 +10,7 @@
 #include "core/gpu_telemetry.h"
 #include "serve/generation_service.h"
 #include "serve/load_report.h"
+#include "serve/model_memory_report.h"
 
 #include <cstdint>
 #include <mutex>
@@ -20,17 +21,27 @@
 namespace ninfer::serve {
 
 struct RouterMetrics {
-    std::uint64_t loads_total            = 0;
-    std::uint64_t wakes_total            = 0;
-    std::uint64_t load_failures_total    = 0;
-    std::uint64_t memory_shortages_total = 0;
-    std::uint64_t room_timeouts_total    = 0;
-    std::uint64_t suspensions_total      = 0;
-    std::uint64_t evictions_total        = 0;
-    std::uint64_t oom_recoveries_total   = 0;
-    std::uint64_t models_loaded          = 0;
-    std::uint64_t models_sleeping        = 0;
-    std::uint64_t models_loading         = 0;
+    std::uint64_t loads_total                = 0;
+    std::uint64_t wakes_total                = 0;
+    std::uint64_t load_failures_total        = 0;
+    std::uint64_t memory_shortages_total     = 0;
+    std::uint64_t room_timeouts_total        = 0;
+    std::uint64_t suspensions_total          = 0;
+    std::uint64_t evictions_total            = 0;
+    std::uint64_t oom_recoveries_total       = 0;
+    std::uint64_t cancelled_admissions_total = 0;
+    std::uint64_t models_loaded              = 0;
+    std::uint64_t models_sleeping            = 0;
+    std::uint64_t models_loading             = 0;
+    std::uint64_t pending_loads              = 0;
+    std::uint64_t waiting_requests           = 0;
+    std::map<int, std::uint64_t> reserved_vram_bytes;
+    std::uint64_t reserved_ram_bytes         = 0;
+    std::uint64_t reserved_pinned_bytes      = 0;
+    RouterHistogramSnapshot swap_duration_seconds;
+    RouterHistogramSnapshot admission_wait_seconds;
+    std::map<EstimationErrorKey, RouterHistogramSnapshot> estimation_overestimate_bytes;
+    std::map<EstimationErrorKey, RouterHistogramSnapshot> estimation_underestimate_bytes;
 };
 
 class ServeMetrics {
