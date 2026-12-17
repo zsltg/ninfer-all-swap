@@ -1,106 +1,80 @@
-# Contributing to NInfer-all
+# Contributing to NInfer-all-swap
 
-NInfer-all welcomes precise problem reports, reproducible performance evidence, and carefully scoped
-code contributions. The most useful first contribution is often an Issue that establishes what is
-happening and why it matters. A pull request is an implementation of an agreed change, not the
-place to ask the maintainer to discover the problem, choose its semantics, or redesign its core
-approach.
+NInfer-all-swap adds memory-aware routing and model swapping to `ninfer-serve`.
+The [README](README.md) summarizes the fork's features. The
+[serving guide](docs/serving.md#several-models-router) explains how the router admits
+models, protects active requests and releases memory.
 
 ## Project scope and decisions
 
-NInfer-all is an intentionally focused inference engine. Contributions are evaluated against the
-supported product described in [`README.md`](README.md), the public documentation map in
-[`docs/README.md`](docs/README.md), and the applicable architecture documents. Broader
-compatibility or generality is not a benefit by itself when it adds a product contract or
-maintenance surface that the project does not intend to own.
+The fork maintainer decides which changes this project accepts and maintains. Preserve
+the inference behavior of [NInfer-all](https://github.com/iamwavecut/ninfer-all) outside
+the agreed scope. Use the [documentation map](docs/README.md) to find the relevant
+model, runtime and architecture contracts.
 
-The maintainer makes the final decision about product scope, architecture, and long-term
-maintenance. Establishing that a bug is real or that an idea is useful does not imply that a
-particular implementation will be accepted. The maintainer may preserve the report or core idea
-and implement it independently within the current architecture.
+## When to discuss a change
 
-## Start with an Issue
+The maintainer can work directly on the fork. Contributors can submit a focused bug fix,
+test or documentation correction directly. Include enough detail for a reviewer to
+reproduce the problem or understand the correction.
 
-Every bug, performance opportunity, feature request, protocol change, and architecture proposal
-must begin with an Issue before implementation starts. Use the Issue to establish:
-
-- the concrete problem or use case;
-- whether it occurs within the supported product scope;
-- the expected behavior or performance claim;
-- the affected contract and ownership boundary; and
-- whether an external implementation is appropriate.
-
-Wait for the maintainer to confirm the scope and implementation direction before investing in a
-pull request. Opening an Issue does not by itself approve a proposed design. A pull request without
-a linked, confirmed Issue may be closed without detailed review.
+For a substantial external contribution, open an issue or discussion in this fork before
+implementation. Describe the use case, expected behavior, affected interfaces and proposed
+design. Wait for the fork maintainer to agree on the scope and approach. This applies to
+new features, changes to public behavior and changes to architecture or ownership.
 
 ### Bug reports
 
-A bug report must contain enough information for the maintainer to locate and reason about the
-failure. Include, as applicable:
+Identify the fork commit or release, artifact source and any custom recipe. Give the
+GPU, driver, CUDA toolchain, build options and runtime options. Include the smallest
+command or request that triggers the failure and the relevant logs as text.
 
-- the exact NInfer commit or release, artifact source, and recipe when using custom weights;
-- the GPU, driver, CUDA toolchain, build configuration, and relevant runtime options;
-- the complete command, request, or smallest practical reproduction;
-- the expected behavior and the observed behavior;
-- relevant logs or error output as text;
-- the reproduction frequency and any known trigger or boundary condition; and
-- checks already performed, including anything that could not be verified.
-
-State clearly when a reproduction is incomplete or when the behavior occurs outside the advertised
-product target. An unsupported use case may still motivate a proposal, but it is not a defect in
-the supported product contract.
+Describe what you expected, what happened and how often the failure occurs. For
+router failures, include the model load order, active requests and available memory.
+List the cases you tried and any steps you could not reproduce.
 
 ### Performance reports
 
-A performance report must identify the level of the claim: operator, schedule, request phase, or
-end-to-end inference. Include the baseline and candidate measurements under comparable conditions,
-the exact workload and commands, hardware and toolchain, warmup and repetition method, and a useful
-summary of the results.
+State whether you measured an operator, a schedule, a request phase or end-to-end
+inference. Follow the [comparison rules](#comparable-measurements). Report the
+workload, commands, hardware, toolchain, warmup and repetitions.
 
-Account for relevant tradeoffs such as workspace, resident memory, transfer cost, numerical quality,
-and effects on other execution paths. End-to-end results can establish an end-to-end observation;
-they do not isolate an operator change. A proposed operator optimization should therefore include a
-direct operator benchmark and appropriate correctness evidence.
+Include changes in memory use, transfer cost, numerical quality and other affected
+paths. For an operator optimization, include a direct benchmark and correctness
+results. A whole request can spend time in many operators.
 
 ### Feature and architecture proposals
 
-Describe the real supported use case, the limitation of the current behavior, the desired semantics,
-and the new contract or maintenance responsibility the project would acquire. Explain why the
-existing architecture cannot satisfy the use case. Do not begin a broad implementation until the
-maintainer has accepted both the product direction and the proposed ownership model.
+Describe the use case and the limits of the current behavior. Explain what users
+need and which module will own the change. Identify any new interfaces or long-term
+maintenance responsibilities for this fork.
 
 ## Pull request scope
 
-A pull request is appropriate only after its linked Issue has established the problem and the
-maintainer has agreed to its scope and implementation direction. Target pull requests at the
-`master` branch.
+Target the fork's designated integration branch. Use the fork's default branch unless
+the maintainer names another target. Keep each pull request focused on one change.
+Include the implementation, tests, tools and documentation that the change needs.
 
-Each pull request must represent one coherent engineering decision:
+Separate independent fixes, optimizations and refactors. A change can cross several
+modules when they share a contract. Explain why each module needs to change and how
+the reviewer can test the result.
 
-- address one confirmed Issue with one consistent design;
-- include all implementation, tests, tooling, and active documentation required to close that
-  decision correctly;
-- keep independent bugs, optimizations, refactors, and product changes in separate pull requests;
-- exclude unrelated cleanup and speculative compatibility work; and
-- avoid changing public semantics or product scope beyond what was agreed in the Issue.
+## Upstream changes
 
-There is no mechanical line-count or file-count limit. A necessary solution may cross several
-files, but every changed part must belong to the same contract and be reviewable and verifiable as
-one unit. A large change that combines independent decisions, crosses ownership boundaries without
-prior agreement, or requires the maintainer to reconstruct its design is not maintainable and will
-not be accepted. Use the Issue, not a draft implementation, to resolve architecture and scope; a
-Draft PR is welcome for early measurement and testing once that direction is agreed.
+Use [NInfer-all](https://github.com/iamwavecut/ninfer-all) as the direct upstream.
+[Neroued/ninfer](https://github.com/Neroued/ninfer) is the original project.
+Prefer changes that upstream already merged. If you port work under review, link the
+proposal and explain why the fork needs it now.
 
-Work ported from a fork or from upstream keeps its author: port it as the original commits or with
-the author recorded, name the source repository and commit, and say whether the change is a clean
-cherry-pick or adapted to this tree. When the same change is still under review upstream, let it
-settle there before porting it.
+Preserve the original commits or record the original authors. Name the source repository
+and commit. State whether you applied the change as written or adapted it for this fork.
+When you update the upstream base, update the README badge to the integrated commit.
+Keep the [upstream credits](CONTRIBUTORS.md#upstream-contributors) intact.
 
 ## Engineering rules
 
-These rules apply to every change, from people and from coding agents. If a change cannot meet a
-rule, its pull request names the rule and gives the reason.
+These rules apply to people and coding agents. They cover direct changes and pull
+requests. If a change cannot meet a rule, name the rule and explain why in your report.
 
 ### Lossless by default
 
@@ -109,23 +83,24 @@ exact: device, host and disk residency and the CPU share of expert products give
 Floating-point changes stay within the oracle criterion of each Op
 ([Op development](docs/maintainer/op-development.md)).
 
-A change that trades accuracy for speed is lossy. Examples: skipped or truncated experts, tokens or
-vocabulary; approximate attention or sampling; lower precision than the current default in storage,
-accumulation or exchanged partials; early exits. A lossy change needs the maintainer's agreement in
-its Issue. It ships as an option that is off by default, and its pull request reports the quality
-cost (perplexity, task accuracy) next to the speed. Formats that the user selects, such as
-`--kv-dtype` and quantized artifacts, are options of this kind.
+A change that trades accuracy for speed is lossy. Examples include skipping experts or
+tokens, approximate attention, lower precision and early exits. Get the fork maintainer's
+explicit agreement before adding a lossy mode. Keep it off by default. Report its effect
+on perplexity or task accuracy alongside its speed. User options such as `--kv-dtype`
+and quantized artifacts can also change accuracy.
 
-After a change to expert residency, slot pools, prefetch or the expert cache, `ninfer-perplexity`
-gives the same value on the same text with `--expert-residency host` and with `disk`. Time a prompt
-of 5K tokens or more as well as short ones, and compare greedy token ids and logprobs with `master`
-on long prompts: a perplexity run does not reach every prompt path.
+After a change to expert residency, slot pools, prefetch or the expert cache, run
+`ninfer-perplexity` on the same text with `--expert-residency host` and with `disk`.
+The results must match. Time both short prompts and prompts of at least 5K tokens.
+On long prompts, compare greedy token IDs and log probabilities with the baseline
+commit. Perplexity alone does not exercise every prompt path.
 
 ### Every family
 
-A change to a shared mechanism covers every model family that uses that mechanism: Qwen3.5-core
-(dense and MoE releases), Qwen3.8-Flash-Next, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2. Shared
-mechanisms include KV formats, rotary scaling, prompt chunking, CUDA Graphs, concurrency,
+A change to a shared mechanism covers every family that uses it. These include Qwen3.5-core
+(dense and MoE), Qwen3.8-Flash-Next and its Qwen4 variants, Gemma 4, Flint, DeepSeek-V4.1,
+Hy4-Flash and Inkling 2. Shared mechanisms include KV formats, rotary scaling, prompt
+chunking, CUDA Graphs, concurrency,
 speculative decoding, sampling, expert residency and the CPU share, pipeline stages, tensor
 parallelism, serving features, and kernels that several families call.
 
@@ -140,10 +115,12 @@ parallelism, serving features, and kernels that several families call.
 
 ### Every platform
 
-A change builds and runs on every supported target: `sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89` and
-`120a`; CUDA 12.x and 13.x (`sm_70` builds only with 12.x, `120a` only with 13.1 or newer except 13.2.0 and 13.2.1); Linux
-with GCC and Windows with MSVC ([build system](docs/maintainer/build-system.md),
-[Windows build](docs/build-windows.md)).
+Changes must build and run on all supported targets. These include `sm_60`, `sm_61`,
+`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89` and `120a`. Support Linux with GCC and
+Windows with MSVC across the supported CUDA 12.x and 13.x builds. Pascal and Volta
+require CUDA 12.x. The `120a` build requires CUDA 13.1 or later and excludes 13.2.0
+and 13.2.1. See the [build system](docs/maintainer/build-system.md) and
+[Windows build guide](docs/build-windows.md) for the supported combinations.
 
 - A kernel that needs newer instructions or more shared memory is gated by compute capability, and
   the other targets keep a working route. A format, option or artifact that runs on one card class
@@ -171,6 +148,10 @@ measured on the affected families, card classes and KV formats.
 
 ### Comparable measurements
 
+Identify the baseline and candidate by repository and commit. Choose the baseline that
+matches the claim, such as the fork before a fix or the upstream commit for a comparison
+with NInfer-all. Label published upstream results separately from measurements on this fork.
+
 - A speed claim covers every affected family and card class, and every KV format that each family
   supports, with at least one point each. One short run per configuration is enough when it
   separates the arms. Report the worst change and every regression next to the best case.
@@ -184,27 +165,14 @@ measured on the affected families, card classes and KV formats.
 
 ### Documentation describes the current state
 
-- Documents describe what the project is and does now. They contain no dated logs, run or CI
-  histories, retry stories, accounts of what was tried, author host paths, server setups or copies
-  of upstream pages. Measurements are reference tables with their conditions. A rejected approach
-  gets at most one sentence, where it explains a current choice. Credits go to
-  [CONTRIBUTORS.md](CONTRIBUTORS.md); git history keeps the rest.
-- A user-visible change updates, in the same pull request, the family guide,
-  [docs/cli.md](docs/cli.md) and [docs/serving.md](docs/serving.md) where they apply, the
-  executable's `--help`, the README Artifacts table for a new artifact, and What's New when the
-  change is a novelty.
-- README's What's New lists novelties only. A novelty gives users something they did not have
-  before: a new model, family, artifact, platform, option, endpoint, format or mode, or a measured
-  speedup of a path that worked. A fix gets no item, whatever its size. A fix repairs a crash, wrong
-  output, a failed start, a missed case or a regression; a speedup that wins back a slowdown and an
-  option or default that a fix brings along are part of the fix. Guards, refusals, diagnostics,
-  internal changes, CI, build, tests, tooling and documentation get no item either. What's New is
-  not a chronicle of the day's work: a date without a novelty gets no line.
-- Each date with a novelty gets one short line. Each item names the novelty in a few words and
-  links inline to the document with its details. The item explains nothing: descriptions,
-  mechanisms, conditions, option values, lists of models or formats, measurements and hardware
-  belong in the linked documents, not in What's New. Speedups of one date share one "faster ..."
-  item. A later novelty of the same date adds an item to that line or extends an existing item.
+- Describe current behavior. Keep development history, failed attempts, local paths
+  and CI logs out of the product guides. Include test conditions with measurements.
+  Put credits in [CONTRIBUTORS.md](CONTRIBUTORS.md).
+- When the fork's features, defaults or examples change, update the
+  [README](README.md#what-this-fork-adds). Link to upstream for general background.
+- Update the applicable family guide, [CLI guide](docs/cli.md),
+  [serving guide](docs/serving.md) and executable `--help` in the same change.
+  For new artifacts, update the relevant model and [conversion guide](docs/weight-conversion.md).
 
 ### Tests and tooling
 
@@ -243,6 +211,22 @@ Run the focused checks needed to establish the changed behavior and its material
 exact commands and summarize the results. If a relevant check could not be run, state that
 limitation and its consequence. Do not claim validation that was not performed.
 
+### Router verification
+
+Select the cases that exercise the changed behavior. Use simulated services to control
+event order and memory limits. For claims about actual allocations, restoration or
+inference, exercise the affected Engine with a real model on the target hardware.
+
+| Change | Evidence |
+| --- | --- |
+| Admission and reservations | Test exact fits and shortages of one byte for each GPU, host RAM and pinned memory. Include pending growth and startup groups in different load orders. |
+| Concurrent loads and eviction | Control the order of loads, wakes and drains. Make sure that reservations prevent excess allocation and that eligible waiters can proceed. |
+| Active requests | Keep a request running during a competing load. Make sure that it finishes before its model releases memory. |
+| Suspension and restoration | Exercise supported snapshot and weight sources. Compare retained state and output after resume. Test eviction while asleep. |
+| Out-of-memory recovery | Force a load failure. Test the retry limit, errors for callers that share the attempt, release of reservations and the next request. |
+| Serving and single-model behavior | Exercise the affected routes, status codes and metrics. Run the same workload in single-model mode when the change affects shared code. |
+| Platform memory limits | Test Linux host and GPU limits and the local video memory and pin limits on Windows and WSL. Report which probes and platforms you exercised. |
+
 ## Contributor responsibility and AI assistance
 
 The contributor is responsible for every submitted change, regardless of which tools were used to
@@ -253,20 +237,17 @@ review generated output, perform the stated verification, and respond to technic
 that the contributor cannot explain, validate, or maintain is not ready for submission. Maintainer
 review is not a substitute for contributor debugging or engineering supervision.
 
+For agent commits, follow the [orchestrator attribution rule](.agents/commits.md).
+Preserve the original authors and their existing credits when importing upstream work.
+
 ## Pull request description
 
-Use the [PR template](.github/pull_request_template.md) to describe the problem and scope,
-implementation, and verification. One PR completes one agreed change, including its necessary
-implementation, verification and report; submit independent changes separately.
+Use the [PR template](.github/pull_request_template.md). Describe the problem, scope,
+design and affected contracts. Link the issue or discussion when one applies.
 
-A pull request description must include:
-
-- the linked Issue and the agreed scope;
-- the concrete design and why it fits the current architecture;
-- the affected behavior, ownership boundary, or public contract;
-- the exact verification commands and summarized results;
-- the workload, hardware, toolchain, and methodology for any performance claim; and
-- every relevant check that was not run and the resulting limitation.
+Include the exact commands and summarized results. For performance claims, include the
+baseline, workload, hardware, toolchain and method. State which relevant tests you
+could not run and how that limits your conclusions.
 
 Choose the verification details relevant to your change:
 
@@ -281,18 +262,9 @@ Choose the verification details relevant to your change:
 
 ## Review policy
 
-Review is a limited maintainer resource and is not guaranteed. A pull request may be closed without
-a line-by-line review when it:
-
-- was submitted before its problem, scope, or implementation direction was confirmed;
-- falls outside the supported product or expands an unapproved contract;
-- combines independent changes into an unreviewable implementation;
-- contains evident correctness, ownership, lifetime, state, or boundary problems;
-- lacks evidence appropriate to its correctness, numerical, or performance claims;
-- cannot be explained and supported by its contributor; or
-- would require the maintainer to redesign, split, debug, or complete its core implementation.
-
-Closing a pull request does not necessarily reject the underlying report or idea. It means that the
-submitted implementation does not meet the project's review and maintenance threshold. The
-maintainer may address a confirmed problem through a separate implementation and reference the
-original report where appropriate.
+The fork maintainer can close a substantial external contribution that skips the
+[scope discussion](#when-to-discuss-a-change). The maintainer can also close a pull
+request that combines unrelated work, exceeds the agreed scope or lacks evidence
+for its claims. Contributors remain responsible for resolving problems with correctness,
+ownership and resource lifetimes. The maintainer can use a separate implementation
+to address a confirmed report.

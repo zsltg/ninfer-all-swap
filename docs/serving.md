@@ -308,55 +308,103 @@ with `--vision-max-merged`) at `auto` and `high`, and a quarter of that at `low`
 
 ## Several models (router)
 
-Started with `--models-dir` or `--models-preset` and no artifact path, the server is a router in
-llama.cpp's sense: it serves every model of a catalog at one address, loads each on demand, and
-keeps at most `--models-max` loaded at once (default 1, 0 for no limit). Where llama.cpp's router
-starts one server process per model, every model here is an Engine in the one process.
+Started with `--models-dir` or `--models-preset` and no artifact path, the server runs in router
+mode. It serves every model of a catalog at one address, loads each model on demand, and keeps as
+many models resident as available GPU VRAM and host RAM allow. Every model runs as an `Engine` in
+the same process.
 
 ```bash
-./build/apps/ninfer-serve --models-dir models --models-max 1 --model-suspend \
+./build/apps/ninfer-serve --models-dir models --models-max auto --model-suspend \
   --max-context 65536 --sleep-idle-seconds 600
 ```
 
 - `--models-dir DIR` serves every `.ninfer` directly in `DIR` under its file stem, and every
-  subdirectory holding exactly one `.ninfer` under the subdirectory's name.
+  subdirectory holding one `.ninfer` under the subdirectory name.
 - `--models-preset FILE` is an INI file in llama.cpp's preset format. `[*]` holds options for every
-  model; any other section is a model: `model = PATH` (or `artifact`), `alias = a, b` for further
-  names, `load-on-startup = true`, and any serve option without its leading dashes, as in a
+  model. Every other section names a model with `model = PATH` (or `artifact`), `alias = a, b` for
+  extra names, `load-on-startup = true`, and any serve option without leading dashes, as in a
   [launch configuration file](cli.md#launch-configuration-files): `kv-capacity = 65536`, a switch
-  `model-suspend = true` or `false`, and every other word (`device-profile = off`) the option's
-  value. A section named after a model of `--models-dir` configures that model and needs no path.
+  `model-suspend = true` or `false`, and every other word (`device-profile = off`) as the option
+  value. A section named after a model in `--models-dir` configures that model and needs no path.
   Comments start with `;` or `#`.
-- Each model's options are layers, lowest first: `[*]`, the model's own section, the router's
-  `--config` files, then the router's command line. A later layer overrides an earlier one by the
-  rules of [launch configuration files](cli.md#launch-configuration-files). Each model is
-  configured exactly as a single-model server started with those options would be, except that the
-  host, port and API key are the router's.
+- `--models-max auto|N` controls how many models can stay loaded at once. The default is `auto`,
+  which uses GPU VRAM and host RAM budgets with no fixed count cap. A positive integer `N` adds a
+  count cap on top of the memory budgets. Passing `0` fails with an error because `auto` replaces
+  the old unbounded count value.
+- `--models-vram-reserve-mib N` and `--models-ram-reserve-mib N` set the router global free memory
+  reserves per GPU (default 1024 MiB) and on the host (default 3072 MiB). These two flags apply to
+  router mode only. Single-model runs and per-model preset sections reject them. The router uses the
+  larger of the global reserve and each model's own headroom once per resource.
+- `--models-load-concurrency 1|N|auto` limits how many model loads or wakes run at the same time in
+  router mode. The default is `1`, which loads and wakes one model at a time. A positive integer `N`
+  permits up to `N` simultaneous loads or wakes when their combined peak VRAM and host RAM
+  reservations fit. `auto` overlaps loads that target separate GPUs when host reservations fit, and
+  keeps loads that share a GPU sequential. Single-model runs and per-model preset sections reject
+  this flag.
+- Each model receives its configuration in layers, lowest first: `[*]`, the model section, the
+  router `--config` files, then the router command line. A later layer overrides an earlier one by
+  the rules of [launch configuration files](cli.md#launch-configuration-files). Each model runs
+  with the same configuration as a single-model server started with those arguments, except that
+  the router owns the host, port, API key, and memory admission budget.
 
-A request names its model in the body's `model` field (POST) or in the `model` query parameter
-(GET); a request that names none gets the most recently used loaded model. A model that is not
-loaded is loaded first, or woken when it sleeps, unless `--no-models-autoload` is set (per request,
-`?autoload=0|1` overrides it; `--models-autoload` names the default); the request then fails with
-503 `model_not_loaded`. An unknown name
-is a 404 `model_not_found`, and a failed load a 503 `model_load_failed`.
+All models marked `load-on-startup` must fit together within both the memory budgets and any
+positive `--models-max` limit. If the startup group does not fit, the router fails before it loads
+the first model. If a startup load fails, the router unloads the models that already loaded. Idle
+timers apply after the group finishes loading. Disabling autoload still permits explicit startup
+loads.
 
-To make room, the least recently used model without requests in flight goes to sleep when it was
-started with [`--model-suspend`](#model-suspend), and is unloaded otherwise. A sleeping model keeps
-its Engine, host caches and retained conversations and gives back its device memory; it wakes in
-about two seconds where a cold load takes over ten (27B, RTX 3090: 1.8 s against 11.6 s), and its
-retained conversations reuse their prefixes as before. A model with requests in flight is never put
-to sleep or unloaded under them: the request that needs the room waits for them to finish (up to
-ten minutes, then 503). When every loaded model has requests in flight and the request has waited
-`--models-switch-seconds N` (default 30), the least recently used busy model that has been loaded
-for `--models-hold-seconds N` (default 60) drains: it takes no new requests, which wait as for a
-model that is not loaded, finishes the ones it runs, and then makes way, and the room it leaves goes
-to the model the waiting request asked for before any other. A model under constant load so lets
-the others in after the switch delay plus its longest running request, and the hold time keeps two
-loaded models from changing places on every request. `--models-switch-seconds 0` never drains a
-model. `--sleep-idle-seconds N` puts a model idle for N seconds to sleep (it needs
-`--model-suspend`) and `--unload-idle-seconds N` unloads one; both apply to a single-model server
-too. Only requests count as use: polling a model's state (`/props`, `/metrics`, `/slots`) does not
-keep it awake. A model whose Engine fails Engine-wide is unloaded and loads again on its next request
+A request names its model in the body `model` field (POST) or in the `model` query parameter (GET).
+A request that names no model goes to the most recently used loaded model. If the target model is
+not loaded, the router loads it or wakes it from sleep unless `--no-models-autoload` is set (per
+request, `?autoload=0|1` overrides it, and `--models-autoload` names the default). If autoload is
+off, the request fails with HTTP 503 `model_not_loaded`. An unknown model name returns HTTP 404
+`model_not_found`. If a model cannot fit in available GPU VRAM, host RAM, or pinnable host memory
+even after evicting all eligible models, the router refuses the request before evicting any
+resident model and returns HTTP 503 `model_insufficient_memory`. If the request waits past the
+ten-minute room deadline, it returns HTTP 503 `model_room_timeout`. An actual load or wake failure
+returns HTTP 503 `model_load_failed` on inference routes and HTTP 500 on `POST /models/load` and
+`POST /v1/models/{id}/resume`.
+
+Before loading a model, the router estimates its per-device VRAM and host RAM footprint from
+artifact metadata outside the registry lock, then probes live free VRAM (clamped to the OS local
+video memory budget on Windows and WSL where available), free host RAM, and pinnable host memory.
+When several models wait for room, the router admits the oldest waiting model that fits right now,
+so a small model on a free GPU or in unreserved headroom can load while a larger model waits. Once
+a waiting model reaches `--models-switch-seconds`, the router reserves existing headroom for it
+while its drain victims finish so smaller models cannot starve it. Active loads and wakes follow
+`--models-load-concurrency` (default `1`) and reserve their peak VRAM and host RAM before starting.
+Evictions run one at a time so two operations never pick the same victim, while requests for other
+resident models continue. If several callers
+join one attempt and it fails, they receive the same error. The ten-minute room timeout includes
+queue time and excludes eviction and load or wake time for that attempt.
+
+To make room, the router evicts only models that release a resource the incoming model lacks, in
+strict least-recently-used order. If host RAM or pinnable memory is short, the router unloads
+eligible sleeping models before evicting loaded models. If GPU VRAM is short, an idle loaded model
+goes to sleep only when it was started with [`--model-suspend`](#model-suspend) and host memory can
+hold both its snapshot and the incoming model load. Otherwise the router unloads it. If suspension
+fails for a reason other than a settling request, the router unloads the idle model instead. When
+the router evicts a sleeping model, it saves host-resident hybrid prefix caches without resuming
+the model on the GPU and logs a warning if GPU-dependent disk KV flushing is skipped. A sleeping
+model keeps its Engine, host caches, and retained conversations and gives back its device memory.
+It wakes in about two seconds where a cold load takes over ten (27B, RTX 3090: 1.8 s against
+11.6 s), and its retained conversations reuse their prefixes as before. If an external process
+causes a CUDA or host out-of-memory error during a load, the router evicts an eligible idle model
+and retries.
+
+A model with requests in flight is never suspended or unloaded while those requests run. When busy
+models block the oldest waiter for `--models-switch-seconds N` (default 30), the router drains the
+smallest least-recently-used set of busy models that cover the deficit and have stayed loaded for
+at least `--models-hold-seconds N` (default 60). A draining model accepts no new requests, finishes
+its active requests, and then makes way for the waiting model. `--models-switch-seconds 0` never
+drains a model. `--sleep-idle-seconds N` puts a model idle for N seconds to sleep (it needs
+`--model-suspend`) and `--unload-idle-seconds N` unloads an idle model. Both idle timers apply to
+a single-model server too. If you suspend a model with `auto_resume: false`, the router keeps it
+asleep until you explicitly resume or unload it, and names that held model in any
+`model_insufficient_memory` error it blocks. Polling a model state (`/props`, `/metrics`, `/slots`)
+does not keep it awake. Once the router selects an idle model for eviction, it stops accepting new
+observations and waits for existing readers before releasing the service.
+A model whose Engine fails Engine-wide is unloaded and loads again on its next request
 (see [Stop the server](#stop-the-server)).
 
 On an RTX 3090 with Ternary Bonsai 2 27B and Qwen3.8-27B in the catalog (`--models-max 1
@@ -368,16 +416,68 @@ sent during the switch waited for Qwen's answer and Bonsai's load (8.8 s).
 
 | Method and path | Behavior |
 |---|---|
-| `GET /models` | every catalog model: `status.value` (`unloaded`, `loading`, `loaded`, `sleeping`, `unloading`), `status.args` (its serve arguments), `status.draining` while a loaded model takes no new requests to make way for another, `status.failed` and `status.error` after a failed load, `aliases`, `path`; a loaded or sleeping model adds the fields of [`GET /v1/models`](#models) |
+| `GET /models` | every catalog model: `status.value` (`unloaded`, `loading`, `loaded`, `sleeping`, `unloading`), `status.args` (its serve arguments), `status.draining` while a loaded model takes no new requests to make way for another, `status.memory` (structured per-GPU, host RAM, and pinned byte views under `minimum`, `preferred`, `load_peak`, `wake_peak`, `effective`, `guaranteed`, `suspended.predicted`, `suspended.observed`, plus `blocked.resource` and `blocked.missing_bytes` when admission was blocked), `status.last_load_ms`, `status.last_evict_ms`, `status.last_eviction_reason` (`vram`, `ram`, `pinned_memory`, `count_limit`, `idle`, `manual`, `oom_recovery`), `status.failed` and `status.error` after a failed load, `aliases`, and `path`. A loaded or sleeping model adds the fields of [`GET /v1/models`](#models) |
 | `POST /models/load` | `{"model": "<id>"}`: load the model, or wake it when it sleeps |
 | `POST /models/unload` | `{"model": "<id>"}`: unload it once its requests have finished |
 | `POST /models/sleep` | `{"model": "<id>"}`: NInfer's addition, put an idle model to sleep; `409 model_busy` while it has requests |
-| `GET /models/sse` | one event per status change: `{"model": "<id>", "event": "model_status", "data": {"status": "<state>"}}`, with `failed` and `error` after a failed load |
+| `POST /models/plan` | `{"model": "<id>"}`: read-only admission preview returning `fits`, `already_loaded`, `requires_eviction`, ordered `actions` (`suspend`, `unload`, or `drain`), per-device `remaining_vram_bytes`, `remaining_ram_bytes`, `remaining_pinned_bytes`, and `blocked` details without reserving memory or mutating model state |
+| `GET /models/sse` | one event per status change (`{"model": "<id>", "event": "model_status", "data": {"status": "<state>"}}`, with `failed` and `error` after a failed load) and one `model_memory` event whenever a memory estimate becomes available, changes, or fails |
+
+If an HTTP client disconnects while waiting for model admission, the router polls the connection status, removes the caller from the shared attempt, transfers ownership when other callers remain, and releases queue entries and drain flags when the last caller leaves before eviction or reservation commitment.
 
 Read-only endpoints (`/props`, `/slots`, `/v1/load`, `/metrics`, `/v1/models/{id}/residency`) report
 a sleeping model as it is and neither load nor wake it. Neither do `/tokenize`, `/detokenize` and
 `/apply-template`, which run on the host. The `/models` routes exist on a single-model server too,
 whose catalog is its one model.
+
+## Copies of one model
+
+`--copies "0;1"` loads the artifact once per device list, separated by `;`, and serves the copies
+under the model's one name at one address: every copy is an Engine in the one process, with its own
+weights, caches and `--max-concurrency` requests. A list of several devices is one copy split over
+them, as `--devices` splits it, so `--copies "0,1;2,3"` runs two copies of two GPUs each. Every
+other option applies to each copy; one that needs several devices (`--tensor-parallel`,
+`--stage-layers`) is dropped for a copy that has one.
+
+```bash
+./build/apps/ninfer-serve models/qwen4-35b-a3b.ninfer --copies "0;1" --max-concurrency 8
+```
+
+Each request goes to the copy that will answer it first by this rule: the bytes of the prompt that
+the copy has not read yet, plus 32 KiB for every request it is running, plus 128 KiB for every
+request that would wait there for a place. A conversation therefore returns to the copy that holds
+its prefix, and new conversations spread over the copies. The server remembers what a copy read by
+hashes of the conversation's text, at every message and every 4 KiB; a model's reasoning does not
+count, because clients leave it out of the next turn.
+
+- `/v1/models` lists the model once. A copy after the first one is `NAME@2`, `NAME@3`: a request that
+  names such an id runs on that copy, and `/metrics`, `/slots`, `/props` and `/v1/load`, which report
+  the first copy, report another with `?model=NAME@2`. The request counters of `/metrics` count all
+  copies.
+- `/health` stays `ok` while one copy serves. Requests go around a copy whose Engine failed.
+- `--prefix-cache-file` and `--disk-kv-path` get the suffix `.copy2`, `.copy3` for the copies after
+  the first, so each keeps its own file.
+- Every copy holds its whole share in host memory too: an n-gram table with `--ngram-residency
+  ram`, host experts and `--host-kv-mib` count once per copy.
+- `--copies` serves one artifact: it excludes `--device`, `--devices` and the router's
+  `--models-dir` and `--models-preset`.
+
+Copies multiply the speed of many requests at once; one request runs at the speed of one copy. For
+one fast request, or a model larger than one card, split the model instead
+(`--devices`, `--tensor-parallel`). Qwen4-35B-A3B UD-IQ4_XS on two RTX 3090 (390 W and 350 W, PCIe
+4.0 x8 each), 16,384-token contexts, `--kv-dtype int8`, no drafts, 16 places per copy, 512 tokens a
+request, decode tok/s of all requests together:
+
+| Requests at once | One GPU | `--copies "0;1"` | `--devices 0,1 --tensor-parallel` |
+|---:|---:|---:|---:|
+| 1 | 176.4 | 173.0 | 196.7 |
+| 2 | 267.6 | 349.9 | 198.5 |
+| 4 | 394.8 | 537.5 | 345.6 |
+| 8 | 566.3 | 801.9 | 538.2 |
+| 16 | 633.2 | 1,136.2 | 555.4 |
+
+With 32 requests one GPU runs 16 and queues the rest: the batch, prompts included, gives 420 tok/s
+there and 772 tok/s over two copies.
 
 ## Structured output
 
@@ -813,7 +913,7 @@ off.
 | `POST /v1/rerank`, `POST /rerank` (and `/reranking`) | documents ranked by relevance to a query, scored by the model (see [Rerank](#rerank)) |
 | `POST /v1/systemone` | typed questions about a state answered by the model, TypeSafe's System One API (see [Typed decisions](#typed-decisions)) |
 | `POST /v1/decisions` | the same reads in OpenAI's Decisions API shape |
-| `GET /models`, `POST /models/load\|unload\|sleep`, `GET /models/sse` | llama.cpp's router API: the catalog and its lifecycle (see [Several models](#several-models-router)) |
+| `GET /models`, `POST /models/load\|unload\|sleep\|plan`, `GET /models/sse` | llama.cpp's router API plus NInfer's read-only admission preview: the catalog and its lifecycle (see [Several models](#several-models-router)) |
 | `POST /v1/responses` | OpenAI Responses Core generation, state, typed Items, and SSE |
 | `POST /v1/responses/input_tokens` | Responses prompt-token count without generation |
 | `GET /v1/responses/{id}` | retrieve a locally stored terminal Response |
@@ -1050,8 +1150,8 @@ otherwise it exits without saving what only the device held.
 |---|---|
 | `--suspend-snapshot pageable` | default: the retained state goes to ordinary host memory allocated at suspend, sized to what is live (free KV pages are skipped), and freed after the resume |
 | `--suspend-snapshot pinned` | a page-locked block sized for the whole persistent state is reserved at startup and kept: transfers at full bus speed, that much host memory for the life of the server |
-| `--suspend-weights artifact` | default: a resume reads the weights again from the artifact, whose files the server keeps open |
-| `--suspend-weights host` | a suspend copies the weights to host memory (in the snapshot memory): as much host memory as the weights while suspended, resume at bus speed |
+| `--suspend-weights artifact` | default: a resume reads the weights again from the artifact, whose files the server keeps open. On fast NVMe with a warm OS page cache, this avoids copying the weights to host RAM while still preserving conversation prefixes across swaps |
+| `--suspend-weights host` | a suspend copies the weights to host memory (in the snapshot memory): uses as much host memory as the weights while suspended and adds weight-copy time to the swap-out step, in exchange for the fastest bus-speed resume when returning to the model |
 
 `GET /v1/models/{id}/residency` returns `state` (`resident` or `suspended`), `auto_resume`,
 `releasable_device_bytes`, `host_snapshot_bytes` and `host_reserved_bytes`, the suspend and resume
@@ -2856,6 +2956,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--log-level trace\|debug\|info\|warning\|error\|critical\|off` | pretty stderr verbosity | `info` |
 | `--device N` | CUDA device index | `0` |
 | `--devices A,B,...` | one pipeline stage per listed CUDA device (2 to 8; the cards may differ where the build runs on each; see [pipeline stages](maintainer/pipeline-stages.md)); on the Qwen3.5 family MTP, DFlash, DFlash2 and resident or CPU Vision run across the stages (the Vision tower stays on the first device; `--vision-residency overlay` is refused); overrides `--device` | none |
+| `--copies "A;B,C;..."` | one copy of the model per device list (2 to 8 lists), served under one name; each request goes to the copy that holds its prefix or has the most room ([copies of one model](#copies-of-one-model)) | none |
 | `--stage-layers A,B,...` | layers per stage, in `--devices` order; omitted means a split chosen from each device's free memory | memory-balanced |
 | `--tensor-parallel` | the `--devices` share every layer instead of dividing the layers: GDN heads, KV heads with their query heads and cache, and dense FFN rows or MoE experts per device, the head, the shared expert and MTP on the first; Qwen3.5-core models in every weight format, MoE experts on the devices ([tensor parallelism](maintainer/pipeline-stages.md#tensor-parallelism)); Qwen3.8-Flash-Next by GDN key heads, sparse-attention KV heads and GGUF expert banks on the devices ([its tensor parallelism](maintainer/pipeline-stages.md#tensor-parallelism-of-qwen38-flash-next)); Gemma 4, Flint and Inkling 2 divide only their routed experts on the devices, DeepSeek-V4.1-Flash its host or disk experts ([expert parallelism](maintainer/pipeline-stages.md#expert-parallelism-of-the-other-moe-families)) | off |
 | `--tensor-split A,B,...` | with `--tensor-parallel`, the relative size of each device's share, one positive number per `--devices` entry; shares end on whole stored blocks, so the split is the nearest one the weights allow; on a Qwen MoE divided by whole experts the first device's share includes the shared expert it runs, so it takes fewer routed experts | by each card's measured copy bandwidth (cards of one model take the mean of theirs), capped by its free memory beside the Engine's reservation |

@@ -93,6 +93,9 @@ struct ServeOptions {
     // head and round state. Empty keeps the single-device route selected by `device`. Mutually
     // exclusive with --device.
     std::vector<int> devices;
+    // --copies: the device list of each copy of the model, one Engine per entry behind the one
+    // name (copy_options gives each its options). Empty runs one Engine on `device` or `devices`.
+    std::vector<std::string> copies;
     // Layers per stage, one count per entry of `devices`. Empty lets the engine choose.
     std::vector<std::uint32_t> stage_layers;
     // The `devices` share every layer instead (tensor parallelism).
@@ -153,7 +156,19 @@ struct ServeOptions {
     // load on demand. Every other option on the command line applies to each model.
     std::optional<std::filesystem::path> models_dir;
     std::optional<std::filesystem::path> models_preset;
-    std::uint32_t models_max = 1;
+    // Maximum models loaded at once; 0 means auto (bounded by VRAM and RAM budgets).
+    std::uint32_t models_max = 0;
+    // Enables VRAM- and RAM-aware model admission and eviction in router mode.
+    bool models_memory_aware = true;
+    // Optional global VRAM and host RAM reserves for router mode (--models-vram-reserve-mib,
+    // --models-ram-reserve-mib). Unset uses the Engine defaults (1 GiB VRAM, 3 GiB RAM).
+    std::optional<std::uint64_t> models_vram_reserve_bytes;
+    std::optional<std::uint64_t> models_ram_reserve_bytes;
+    // Maximum simultaneous model loads or wakes in router mode (--models-load-concurrency
+    // 1|N|auto). Default 1 keeps loads sequential. When models_load_concurrency_auto is true,
+    // loads on disjoint GPUs overlap while loads sharing a GPU stay sequential.
+    std::uint32_t models_load_concurrency = 1;
+    bool models_load_concurrency_auto     = false;
     bool models_autoload     = true;
     // Seconds a model may sit idle before it is put to sleep (needs --model-suspend) or unloaded;
     // zero keeps it loaded. Both modes.
@@ -269,6 +284,9 @@ struct ServeOptions {
     bool gumbel_sampling        = false; // --gumbel-sampling (EngineOptions::gumbel_sampling)
     product::LogLevel log_level = product::LogLevel::Info;
 
+    // Runtime memory ceilings assigned by the router when admitting a model.
+    std::optional<EngineMemoryBudget> memory_budget;
+
     // Exact process argv for the server-start record. Secret-bearing option values are redacted
     // while parsing; this is provenance only and never affects execution.
     std::vector<std::string> startup_argv;
@@ -294,6 +312,10 @@ struct ServeOptions {
 ServeOptions parse_serve_options(int argc, char** argv);
 // One run's artifact and option layers: a router's model.
 ServeOptions parse_serve_options(const product::CommandLine& command_line);
+// The options copy `index` of --copies runs with: the server's, parsed again with that copy's
+// device list in place of --copies, so options that need several devices fall away where it has
+// one. Copies after the first keep files of their own (--prefix-cache-file, --disk-kv-path).
+ServeOptions copy_options(const ServeOptions& options, std::size_t index);
 std::string resolve_public_model_id(const ServeOptions& options,
                                     std::string_view artifact_model_name);
 std::string serve_usage_text(const char* argv0);

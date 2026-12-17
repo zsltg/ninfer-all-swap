@@ -238,7 +238,9 @@ DeviceContext::DeviceContext(std::span<const int> device_ids) {
             }
             if (sync_flags.has_value()) {
                 err = cudaSetDeviceFlags(*sync_flags);
-                if (err != cudaSuccess) {
+                if (err == cudaErrorSetOnActiveProcess) {
+                    (void)cudaGetLastError();
+                } else if (err != cudaSuccess) {
                     throw std::runtime_error(cuda_error_message("cudaSetDeviceFlags failed", err));
                 }
             }

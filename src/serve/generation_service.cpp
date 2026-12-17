@@ -1,17 +1,24 @@
 #include "serve/generation_service.h"
 
+#include "core/device_buffer.h"
+#include "core/host_memory.h"
+#include "core/pinned_memory.h"
 #include "product/media_acquire/acquire.h"
+#include "runtime/engine/memory_budget.h"
 #include "serve/console_log.h"
+#include "serve/model_registry.h"
 #include "serve/structured_output.h"
 #include "serve/translate.h"
 
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <iterator>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -378,6 +385,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.media_cache_bytes        = options.media_cache_bytes;
     engine_options.media_live_bytes         = options.media_live_bytes;
     engine_options.media_preprocess_threads = options.media_preprocess_threads;
+    engine_options.memory_budget            = options.memory_budget;
     return engine_options;
 }
 
@@ -1042,6 +1050,63 @@ void GenerationService::warmup() {
                                 CacheParticipation::Disabled, DeadlinePolicy::UnboundedStartup));
     PreparedRequest prepared = std::move(submit_group(std::move(staged)).front());
     run(prepared, nullptr);
+}
+
+MemoryControllerHooks make_router_memory_hooks() {
+    auto logged_budget_unavailable = std::make_shared<std::atomic<bool>>(false);
+    MemoryControllerHooks hooks;
+    hooks.probe = [logged_budget_unavailable](const std::vector<int>& devices) -> SystemMemorySample {
+        SystemMemorySample sample;
+        sample.host_ram_free_bytes = ninfer::available_host_memory_bytes();
+
+        int previous_device = -1;
+        const bool had_device = cudaGetDevice(&previous_device) == cudaSuccess;
+        std::optional<std::uint64_t> min_pinned;
+
+        for (const int dev : devices) {
+            cudaDeviceProp props{};
+            if (cudaGetDeviceProperties(&props, dev) != cudaSuccess) { continue; }
+            if (cudaSetDevice(dev) != cudaSuccess) { continue; }
+            std::size_t free_bytes  = 0;
+            std::size_t total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) { continue; }
+
+            std::optional<std::uint64_t> local_budget;
+            std::optional<std::uint64_t> local_usage;
+            if (const auto local = ninfer::local_video_memory_bytes(props.luid)) {
+                local_budget = local->budget_bytes;
+                local_usage  = local->usage_bytes;
+            } else if (props.luidDeviceNodeMask != 0) {
+                sample.os_vram_budget_unavailable = true;
+                if (!logged_budget_unavailable->exchange(true, std::memory_order_relaxed)) {
+                    write_console_log(
+                        ConsoleLogLevel::Warning,
+                        "OS local video memory budget is unavailable on this adapter; memory-aware "
+                        "routing falls back to CUDA free memory only");
+                }
+            }
+            sample.device_free_bytes[dev] = ninfer::runtime::effective_device_free_bytes(
+                free_bytes, local_budget, local_usage);
+
+            if (const auto pinnable = ninfer::pinnable_host_memory_bytes(props.luid)) {
+                min_pinned = min_pinned ? std::min(*min_pinned, *pinnable) : *pinnable;
+            }
+        }
+        if (had_device && previous_device >= 0) { (void)cudaSetDevice(previous_device); }
+        sample.host_pinned_free_bytes = min_pinned;
+        return sample;
+    };
+    hooks.estimator = [](const ModelDefinition& definition,
+                         std::optional<ninfer::EngineMemoryBudget> budget) {
+        ninfer::EngineOptions engine_options = make_engine_options(definition.options);
+        return ninfer::Engine::estimate_load(engine_options, std::move(budget));
+    };
+    hooks.is_oom_failure = [](const std::exception& error) noexcept {
+        return dynamic_cast<const ninfer::DeviceMemoryExhausted*>(&error) != nullptr ||
+               dynamic_cast<const ninfer::HostMemoryExhausted*>(&error) != nullptr ||
+               dynamic_cast<const std::bad_alloc*>(&error) != nullptr;
+    };
+    return hooks;
 }
 
 } // namespace ninfer::serve

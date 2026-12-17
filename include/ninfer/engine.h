@@ -85,6 +85,15 @@ inline constexpr std::size_t kMaximumGenerationBranches = 1024;
 
 class Engine {
 public:
+    // Resolves `options` (including automatic speculation, vision, adapters, tables, cache
+    // defaults and device splits) from artifact metadata and estimates the device and host
+    // memory required to load the Engine under an optional `budget`. Returns the resolved plan
+    // and its minimum requirements even when they exceed `budget` (`fits == false`). Runs on
+    // the host without allocating model VRAM.
+    [[nodiscard]] static LoadMemoryEstimate
+    estimate_load(EngineOptions options,
+                  std::optional<EngineMemoryBudget> budget = std::nullopt);
+
     explicit Engine(EngineOptions options);
     ~Engine();
 
@@ -203,6 +212,10 @@ public:
     [[nodiscard]] LoadSummary load_summary() const;
     [[nodiscard]] ModelMetadata model_metadata() const;
     [[nodiscard]] MemorySummary memory_summary() const;
+    // Currently backed device and host bytes for this Engine, sampled before probing live
+    // free VRAM and RAM so router admission never under-counts concurrent growth.
+    [[nodiscard]] CurrentBackingSnapshot current_backing() const;
+    [[nodiscard]] BackingEpoch backing_epoch() const noexcept;
     [[nodiscard]] RuntimeStats runtime_stats() const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
     [[nodiscard]] bool is_available() const;
@@ -230,6 +243,12 @@ public:
     // Engine then saves its prefix cache file, when configured. Destruction waits for the stop.
     // Idempotent and callable from any thread.
     void stop() noexcept;
+
+    // Begins an orderly stop for router eviction without resuming a suspended model on the GPU.
+    // Host-resident hybrid prefix cache data is still saved if configured. Any persistence tier
+    // that requires GPU state is skipped and reported through diagnostic_observer. When the model
+    // is not suspended, this behaves the same as stop().
+    void stop_for_eviction() noexcept;
 
     // Session persistence for one private context-cache catalog cell (slot_states().size()
     // cells). save_slot writes the cell's retained session to `path`; restore_slot rebuilds the

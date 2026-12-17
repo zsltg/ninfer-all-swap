@@ -1686,6 +1686,48 @@ int test_common_objects() {
                       "models list exposes the llama.cpp-compatible model meta");
     failures += check(models["data"][0]["status"]["value"] == "loaded",
                       "models list marks the resident model as loaded");
+    failures += check(!models["data"][0]["status"].contains("memory"),
+                      "models list omits memory telemetry when unset");
+    {
+        ModelDescription telemetry               = vision;
+        telemetry.status                         = "sleeping";
+        telemetry.memory.populated               = true;
+        telemetry.memory.minimum.devices[0]      = 5ULL << 30;
+        telemetry.memory.minimum.ram_bytes       = 1ULL << 30;
+        telemetry.memory.minimum.pinned_bytes    = 1ULL << 30;
+        telemetry.memory.preferred.devices[0]    = 6ULL << 30;
+        telemetry.memory.preferred.ram_bytes     = 2ULL << 30;
+        telemetry.memory.preferred.pinned_bytes  = 2ULL << 30;
+        telemetry.memory.load_peak.devices[0]    = 6ULL << 30;
+        telemetry.memory.load_peak.ram_bytes     = 2ULL << 30;
+        telemetry.memory.effective.devices[0]    = 0;
+        telemetry.memory.effective.ram_bytes     = 4ULL << 30;
+        telemetry.memory.effective.pinned_bytes  = 4ULL << 30;
+        telemetry.memory.guaranteed.devices[0]   = 6ULL << 30;
+        telemetry.memory.guaranteed.ram_bytes    = 4ULL << 30;
+        telemetry.memory.suspended_observed      = telemetry.memory.effective;
+        telemetry.memory.blocked_resource        = "vram";
+        telemetry.memory.blocked_missing_bytes   = 512ULL << 20;
+        telemetry.last_load_seconds              = 1.25;
+        telemetry.last_evict_seconds             = 0.5;
+        telemetry.last_eviction_reason           = "vram";
+        const Json tel_json                      = Json::parse(make_model_object(telemetry, 7));
+        const Json& st                           = tel_json["status"];
+        const Json& mem                          = st["memory"];
+        failures += check(st["value"] == "sleeping" &&
+                              mem["minimum"]["devices"]["0"] == (5ULL << 30) &&
+                              mem["preferred"]["devices"]["0"] == (6ULL << 30) &&
+                              mem["load_peak"]["ram_bytes"] == (2ULL << 30) &&
+                              mem["load_peak"]["pinned_bytes"].is_null() &&
+                              mem["effective"]["devices"]["0"] == 0 &&
+                              mem["effective"]["ram_bytes"] == (4ULL << 30) &&
+                              mem["suspended"]["observed"]["ram_bytes"] == (4ULL << 30) &&
+                              mem["blocked"]["resource"] == "vram" &&
+                              mem["blocked"]["missing_bytes"] == (512ULL << 20) &&
+                              st["last_load_ms"] == 1250.0 && st["last_evict_ms"] == 500.0 &&
+                              st["last_eviction_reason"] == "vram",
+                          "model status exposes structured memory plan and eviction telemetry");
+    }
     const Json index = make_api_index("qwen");
     failures += check(index["object"] == "api_base" && index["model"] == "qwen",
                       "the API base index names the configured model alias");

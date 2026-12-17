@@ -187,7 +187,8 @@ void ServeMetrics::record_rejection() {
 }
 
 std::string ServeMetrics::render(const LoadCapacity& capacity, const LoadSample& sample,
-                                 std::span<const ninfer::GpuReading> gpus) const {
+                                 std::span<const ninfer::GpuReading> gpus,
+                                 std::optional<RouterMetrics> router) const {
     const ninfer::RuntimeStats& stats = sample.stats;
     // An Engine without KV pages counts its device KV in tokens.
     const bool paged = capacity.kv_capacity_pages != 0;
@@ -320,6 +321,178 @@ std::string ServeMetrics::render(const LoadCapacity& capacity, const LoadSample&
            static_cast<double>(stats.parked_requests));
     append_context_cache(out, stats, paged, kv_tokens);
     append_gpus(out, gpus);
+    if (router) {
+        append(out, "ninfer:router_models_loaded", "gauge",
+               "Catalog models currently loaded on GPU.",
+               static_cast<double>(router->models_loaded));
+        append(out, "ninfer:router_models_sleeping", "gauge",
+               "Catalog models currently suspended in host memory.",
+               static_cast<double>(router->models_sleeping));
+        append(out, "ninfer:router_models_loading", "gauge",
+               "Catalog models currently loading or waking.",
+               static_cast<double>(router->models_loading));
+        append(out, "ninfer:router_loads_total", "counter",
+               "Cold model loads completed by the router.",
+               static_cast<double>(router->loads_total));
+        append(out, "ninfer:router_wakes_total", "counter",
+               "Suspended model wakes completed by the router.",
+               static_cast<double>(router->wakes_total));
+        append(out, "ninfer:router_load_failures_total", "counter",
+               "Model load or wake attempts that ended in an error.",
+               static_cast<double>(router->load_failures_total));
+        append(out, "ninfer:router_memory_shortages_total", "counter",
+               "Model admissions refused for insufficient VRAM, host RAM, or pinned memory.",
+               static_cast<double>(router->memory_shortages_total));
+        append(out, "ninfer:router_room_timeouts_total", "counter",
+               "Model admissions that timed out waiting for room.",
+               static_cast<double>(router->room_timeouts_total));
+        append(out, "ninfer:router_suspensions_total", "counter",
+               "Model suspensions completed by the router.",
+               static_cast<double>(router->suspensions_total));
+        append(out, "ninfer:router_evictions_total", "counter",
+               "Non-manual model unloads performed by the router.",
+               static_cast<double>(router->evictions_total));
+        append(out, "ninfer:router_oom_recoveries_total", "counter",
+               "Out-of-memory load failures that evicted an idle model and retried.",
+               static_cast<double>(router->oom_recoveries_total));
+        append(out, "ninfer:router_cancelled_admissions_total", "counter",
+               "Admission attempts abandoned by all callers before load or wake commitment.",
+               static_cast<double>(router->cancelled_admissions_total));
+        append(out, "ninfer:router_pending_loads", "gauge",
+               "Models currently waiting for admission.",
+               static_cast<double>(router->pending_loads));
+        append(out, "ninfer:router_waiting_requests", "gauge",
+               "Waiting callers, including callers sharing a load or wake attempt.",
+               static_cast<double>(router->waiting_requests));
+        if (!router->reserved_vram_bytes.empty()) {
+            out += "# HELP ninfer:router_reserved_vram_bytes Outstanding VRAM reservations per GPU.\n";
+            out += "# TYPE ninfer:router_reserved_vram_bytes gauge\n";
+            for (const auto& [dev, bytes] : router->reserved_vram_bytes) {
+                out += "ninfer:router_reserved_vram_bytes{device=\"" + std::to_string(dev) + "\"} " +
+                       std::to_string(bytes) + "\n";
+            }
+        }
+        append(out, "ninfer:router_reserved_ram_bytes", "gauge",
+               "Total outstanding host RAM reservations, including pinned bytes.",
+               static_cast<double>(router->reserved_ram_bytes));
+        append(out, "ninfer:router_reserved_pinned_bytes", "gauge",
+               "Pinned subset of outstanding host reservations.",
+               static_cast<double>(router->reserved_pinned_bytes));
+
+        const auto append_hist = [&](std::string_view name, std::string_view help,
+                                     const RouterHistogramSnapshot& h,
+                                     std::string_view extra_labels = {}) {
+            if (h.bucket_bounds.empty()) { return; }
+            out += "# HELP ";
+            out += name;
+            out += ' ';
+            out += help;
+            out += '\n';
+            out += "# TYPE ";
+            out += name;
+            out += " histogram\n";
+            for (std::size_t i = 0; i < h.bucket_bounds.size(); ++i) {
+                out += name;
+                out += "_bucket{";
+                if (!extra_labels.empty()) {
+                    out += extra_labels;
+                    out += ',';
+                }
+                out += "le=\"";
+                out += std::to_string(h.bucket_bounds[i]);
+                out += "\"} ";
+                out += std::to_string(h.bucket_counts[i]);
+                out += '\n';
+            }
+            out += name;
+            out += "_bucket{";
+            if (!extra_labels.empty()) {
+                out += extra_labels;
+                out += ',';
+            }
+            out += "le=\"+Inf\"} ";
+            out += std::to_string(h.count);
+            out += '\n';
+            out += name;
+            out += "_sum";
+            if (!extra_labels.empty()) {
+                out += '{';
+                out += extra_labels;
+                out += '}';
+            }
+            out += ' ';
+            out += std::to_string(h.sum);
+            out += '\n';
+            out += name;
+            out += "_count";
+            if (!extra_labels.empty()) {
+                out += '{';
+                out += extra_labels;
+                out += '}';
+            }
+            out += ' ';
+            out += std::to_string(h.count);
+            out += '\n';
+        };
+        append_hist("ninfer:router_swap_duration_seconds",
+                    "Time from the first eviction action until the requested model is ready.",
+                    router->swap_duration_seconds);
+        append_hist("ninfer:router_admission_wait_seconds",
+                    "Admission queue time excluding transition time.",
+                    router->admission_wait_seconds);
+
+        const auto append_error_hist_map =
+            [&](std::string_view name, std::string_view help,
+                const std::map<EstimationErrorKey, RouterHistogramSnapshot>& m) {
+                if (m.empty()) { return; }
+                out += "# HELP ";
+                out += name;
+                out += ' ';
+                out += help;
+                out += '\n';
+                out += "# TYPE ";
+                out += name;
+                out += " histogram\n";
+                for (const auto& [key, h] : m) {
+                    const std::string labels =
+                        "resource=\"" + key.resource + "\",phase=\"" + key.phase + "\"";
+                    for (std::size_t i = 0; i < h.bucket_bounds.size(); ++i) {
+                        out += name;
+                        out += "_bucket{";
+                        out += labels;
+                        out += ",le=\"";
+                        out += std::to_string(h.bucket_bounds[i]);
+                        out += "\"} ";
+                        out += std::to_string(h.bucket_counts[i]);
+                        out += '\n';
+                    }
+                    out += name;
+                    out += "_bucket{";
+                    out += labels;
+                    out += ",le=\"+Inf\"} ";
+                    out += std::to_string(h.count);
+                    out += '\n';
+                    out += name;
+                    out += "_sum{";
+                    out += labels;
+                    out += "} ";
+                    out += std::to_string(h.sum);
+                    out += '\n';
+                    out += name;
+                    out += "_count{";
+                    out += labels;
+                    out += "} ";
+                    out += std::to_string(h.count);
+                    out += '\n';
+                }
+            };
+        append_error_hist_map("ninfer:router_estimation_overestimate_bytes",
+                              "Positive excess of the predicted peak over the observed peak.",
+                              router->estimation_overestimate_bytes);
+        append_error_hist_map("ninfer:router_estimation_underestimate_bytes",
+                              "Positive excess of the observed peak over the predicted peak.",
+                              router->estimation_underestimate_bytes);
+    }
     return out;
 }
 

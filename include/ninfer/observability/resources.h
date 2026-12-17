@@ -111,6 +111,8 @@ struct MemorySummary {
     std::size_t host_kv_page_group_bytes = 0;
     // Engaged only when the single host RAM budget mode is active.
     std::size_t host_cache_budget_bytes = 0;
+    // RAM-resident n-gram or Engram table bytes held on the host (0 for file-backed tables).
+    std::size_t host_ngram_bytes = 0;
     // Host or disk routed experts: persistent device cache bytes, over every device. Native
     // Qwen delivery windows are counted separately in workspace.
     std::size_t expert_cache_bytes = 0;

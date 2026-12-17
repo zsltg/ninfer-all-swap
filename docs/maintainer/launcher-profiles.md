@@ -24,7 +24,7 @@ Every other model or adapter key starts `ninfer-serve <model> --config configs/<
 Tables and drafters are fetched, not served by themselves.
 
 The Docker image's `run <model> [profile]` command runs `run.sh` inside the container
-([README](../../README.md#docker)). Started that way with driver 580.159.03, `run qwen38-27b` took
+([upstream README](https://github.com/iamwavecut/ninfer-all#docker)). Started that way with driver 580.159.03, `run qwen38-27b` took
 the full 262,144-token context on an RTX 5090 and 196,608 on an RTX 3090 after two of the
 launcher's step-downs.
 

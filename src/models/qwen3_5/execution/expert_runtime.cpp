@@ -161,6 +161,10 @@ std::uint64_t NativeExpertRuntime::shrink_cache(std::uint64_t bytes) {
 void NativeExpertRuntime::set_keep_free_bytes(std::uint64_t bytes) {
     for (const auto& rank : ranks_) { if (rank) { rank->set_keep_free_bytes(bytes); } }
 }
+
+void NativeExpertRuntime::set_max_cache_bytes(std::optional<std::uint64_t> bytes) {
+    for (const auto& rank : ranks_) { if (rank) { rank->set_max_cache_bytes(bytes); } }
+}
 std::string NativeExpertRuntime::cpu_description() const {
     for (std::size_t rank = 0; rank < ranks_.size(); ++rank) {
         if (ranks_[rank] && cpu_[rank]) {

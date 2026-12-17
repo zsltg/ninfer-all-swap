@@ -14,11 +14,13 @@
 #include "core/startup.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
+#include "runtime/engine/backing_tracker.h"
 #include "runtime/engine/causal_score_core.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/diagnostics.h"
+#include "runtime/engine/load_estimate.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/deepseek_v41_core.h"
 #include "runtime/engine/flint_core.h"
@@ -725,6 +727,36 @@ public:
                 "--vision-adaptive-video requires --vision on Qwen4/Flash-Next");
         }
         report_gpu_clock_floor(options, clock_floor);
+        // Enforce router host RAM and pinned ceilings on optional PinnedOrFiles experts
+        // so overflow experts spill to disk rather than exceeding the admitted host budget.
+        if (options.memory_budget && options.expert_residency == ExpertResidency::Host &&
+            (options.memory_budget->host_ram_bytes || options.memory_budget->host_pinned_bytes)) {
+            const LoadMemoryEstimate est = Engine::estimate_load(options, std::nullopt);
+            const std::uint64_t non_elastic_ram =
+                est.host.peak_ram_bytes > est.host.elastic_ram_bytes
+                    ? est.host.peak_ram_bytes - est.host.elastic_ram_bytes
+                    : 0ULL;
+            const std::uint64_t non_elastic_pin =
+                est.host.peak_pinned_bytes > est.host.elastic_pinned_bytes
+                    ? est.host.peak_pinned_bytes - est.host.elastic_pinned_bytes
+                    : 0ULL;
+            std::uint64_t cap = options.hybrid_experts.host_bytes.value_or(
+                std::numeric_limits<std::uint64_t>::max());
+            if (options.memory_budget->host_ram_bytes) {
+                const std::uint64_t avail = *options.memory_budget->host_ram_bytes > non_elastic_ram
+                                                ? *options.memory_budget->host_ram_bytes - non_elastic_ram
+                                                : 0ULL;
+                cap = std::min(cap, avail);
+            }
+            if (options.memory_budget->host_pinned_bytes) {
+                const std::uint64_t avail =
+                    *options.memory_budget->host_pinned_bytes > non_elastic_pin
+                        ? *options.memory_budget->host_pinned_bytes - non_elastic_pin
+                        : 0ULL;
+                cap = std::min(cap, avail);
+            }
+            options.hybrid_experts.host_bytes = cap;
+        }
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
         construct(std::move(engine_options));
     }
@@ -991,6 +1023,26 @@ public:
             core);
     }
 
+    void stop_for_eviction() noexcept {
+        if (stop_requested.exchange(true)) { return; }
+        if (persists_prefix_cache()) {
+            runtime::publish_diagnostic(
+                options.diagnostic_observer, DiagnosticLevel::Info, "saving the prefix cache to %s",
+                options.context_cache.hybrid.persistent_file.string().c_str());
+        }
+        std::visit(
+            [](auto& state) {
+                using CoreState = std::remove_cvref_t<decltype(state)>;
+                if constexpr (std::is_same_v<CoreState, std::unique_ptr<GenerationCore>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<HybridGenerationCore>>) {
+                    state->stop_for_eviction();
+                } else if constexpr (!std::is_same_v<CoreState, std::monostate>) {
+                    state->stop();
+                }
+            },
+            core);
+    }
+
     [[nodiscard]] bool persists_prefix_cache() const noexcept {
         return std::holds_alternative<std::unique_ptr<HybridGenerationCore>>(core) &&
                !options.context_cache.hybrid.persistent_file.empty();
@@ -1129,6 +1181,7 @@ public:
     ModelMetadata model_metadata;
     ModelSamplingDefaults sampling_defaults;
     Core core;
+    runtime::BackingTracker backing_tracker;
     std::atomic<bool> stop_requested{false};
     SlotSpillGuard spill_guard;
     std::mutex slot_io_mutex;
@@ -1263,6 +1316,28 @@ private:
     bool writer_stop = false;
     std::thread writer;
 };
+
+LoadMemoryEstimate Engine::estimate_load(EngineOptions options,
+                                         std::optional<EngineMemoryBudget> budget) {
+    EngineOptions resolved = prepared_engine_options(std::move(options));
+    if (resolved.speculative.backend == SpeculativeBackend::DMtp &&
+        !runtime::is_qwen4_exp_artifact(resolved.artifact_path)) {
+        throw std::invalid_argument("--spec dmtp requires Qwen4-35B-A3B");
+    }
+    if (resolved.kv_page_budget_mib && !runtime::is_inkling2_artifact(resolved.artifact_path)) {
+        throw std::invalid_argument("--kv-page-budget requires Inkling 2");
+    }
+    if (resolved.vision_adaptive_video &&
+        (!resolved.enable_vision || !runtime::is_qwen4_exp_artifact(resolved.artifact_path))) {
+        throw std::invalid_argument(
+            "--vision-adaptive-video requires --vision on Qwen4/Flash-Next");
+    }
+    std::vector<std::filesystem::path> overlays;
+    if (!resolved.loop_depth.adapter.empty()) { overlays.push_back(resolved.loop_depth.adapter); }
+    const artifact::Reader reader(resolved.artifact_path, overlays);
+    return runtime::estimate_artifact_load(std::move(resolved), reader.directory(),
+                                           std::move(budget));
+}
 
 Engine::Engine(EngineOptions options) {
     // Opt out of Windows EcoQoS CPU/timer throttling before loading or spawning worker threads.
@@ -1889,6 +1964,7 @@ bool Engine::has_failed() const {
 
 ResidencyStatus Engine::suspend(std::optional<bool> auto_resume) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    auto backing_scope = impl_->backing_tracker.begin_change();
     return std::visit(
         [&](auto& core) -> ResidencyStatus {
             using CoreState = std::remove_cvref_t<decltype(core)>;
@@ -1904,6 +1980,7 @@ ResidencyStatus Engine::suspend(std::optional<bool> auto_resume) {
 
 ResidencyStatus Engine::resume() {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    auto backing_scope = impl_->backing_tracker.begin_change();
     return std::visit(
         [&](auto& core) -> ResidencyStatus {
             using CoreState = std::remove_cvref_t<decltype(core)>;
@@ -1932,8 +2009,37 @@ ResidencyStatus Engine::residency() const {
         impl_->core);
 }
 
+CurrentBackingSnapshot Engine::current_backing() const {
+    const MemorySummary memory       = memory_summary();
+    const ResidencyStatus status     = residency();
+    const std::uint64_t host_pinned  = load_summary().pinned_weight_bytes;
+    const TransitionMemoryEstimate u = runtime::build_unload_transition(
+        memory, status, host_pinned, memory.host_ngram_bytes, options().suspend);
+    return CurrentBackingSnapshot{
+        .devices      = u.source_devices,
+        .ram_bytes    = u.source_ram_bytes,
+        .pinned_bytes = u.source_pinned_bytes,
+    };
+}
+
+BackingEpoch Engine::backing_epoch() const noexcept {
+    if (impl_ == nullptr) { return {}; }
+    const auto token = impl_->backing_tracker.begin_sample();
+    return BackingEpoch{.epoch = token.epoch, .in_flight = token.in_flight};
+}
+
 void Engine::stop() noexcept {
-    if (impl_ != nullptr) { impl_->stop(); }
+    if (impl_ != nullptr) {
+        auto backing_scope = impl_->backing_tracker.begin_change();
+        impl_->stop();
+    }
+}
+
+void Engine::stop_for_eviction() noexcept {
+    if (impl_ != nullptr) {
+        auto backing_scope = impl_->backing_tracker.begin_change();
+        impl_->stop_for_eviction();
+    }
 }
 
 void Engine::reset_memory_peaks() noexcept {

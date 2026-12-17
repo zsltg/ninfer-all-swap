@@ -1106,6 +1106,8 @@ public:
     // Whether the orderly stop writes anything out (a hybrid prefix cache file, the disk tier):
     // only then is a suspended model worth resuming at shutdown.
     [[nodiscard]] bool shutdown_persists() const noexcept;
+    // Whether the disk KV tier is configured and requires GPU state to flush on shutdown.
+    [[nodiscard]] bool has_disk_kv() const noexcept;
     DeviceSnapshot::Stats suspend_device_state(DeviceSnapshot& snapshot);
     DeviceSnapshot::Stats resume_device_state(DeviceSnapshot& snapshot);
     // True while the sequence's next media item is still encoding in a concurrent overlay Vision
@@ -1238,6 +1240,9 @@ public:
     // tier is saved once every lane has written its blocks through and before the cleanup drops
     // it; hybrid_shutdown_save() reports the result.
     [[nodiscard]] std::optional<PhysicalUsageSnapshot> shutdown_cleanup() noexcept;
+    // fail_all_cleanup for evicting a suspended model without resuming it on the GPU. Saves the
+    // host-resident hybrid cache tier when configured and skips GPU-dependent disk KV flushes.
+    [[nodiscard]] std::optional<PhysicalUsageSnapshot> suspended_eviction_cleanup() noexcept;
 
     // Session persistence. Both run only when no context transaction is open. Save copies a
     // catalogued continuation to host bytes without changing it. Restore builds a new catalogued

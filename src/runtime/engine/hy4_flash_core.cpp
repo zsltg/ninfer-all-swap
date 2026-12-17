@@ -246,7 +246,12 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     executor.sequences                 = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs               = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens              = lookup_drafts;
-    executor.expert_cache_bytes        = options.expert_cache_bytes;
+    executor.expert_cache_bytes =
+        options.expert_cache_bytes
+            ? options.expert_cache_bytes
+            : (options.memory_budget && options.memory_budget->multi_model_sizing
+                   ? std::optional<std::uint64_t>{0ULL}
+                   : std::nullopt);
     executor.expert_dma_share          = hybrid.dma_share;
     executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.expert_cpu_threads        = hybrid.cpu_threads;
@@ -631,7 +636,8 @@ struct Hy4FlashCore::Impl {
             // The host tier's budget, sized here once the weights are loaded when it is
             // automatic, and pinned now in whole pages.
             const ContextCacheOptions& cache = options.context_cache;
-            const ContextCacheOptions sized  = resolve_auto_host_cache_now(cache, 0U, device);
+            const ContextCacheOptions sized =
+                resolve_auto_host_cache_now(cache, 0U, device, options.memory_budget);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             auto* executor            = i.executor.get();
@@ -3348,6 +3354,21 @@ MemorySummary Hy4FlashCore::memory_summary() const {
         memory.experts.cache_bytes + memory.experts.bank_bytes + memory.experts.metadata_bytes;
     out.available_after_weights_bytes = impl_->instance.free_after_weights;
     out.available_after_startup_bytes = impl_->instance.free_after_startup;
+    out.host_ngram_bytes              = memory.engram_resident_bytes;
+    if (impl_->device.size() > 1) {
+        out.devices.reserve(impl_->device.size());
+        out.devices.push_back({.device             = out.device,
+                               .weights            = out.weights,
+                               .sequence           = out.sequence,
+                               .workspace          = out.workspace,
+                               .expert_cache_bytes = out.expert_cache_bytes});
+        for (std::size_t r = 1; r < impl_->device.size(); ++r) {
+            const std::uint64_t rw =
+                r < stats.device_capacity_by_rank.size() ? stats.device_capacity_by_rank[r] : 0;
+            out.devices.push_back({.device  = impl_->device.rank(r).device,
+                                   .weights = arena(rw)});
+        }
+    }
     return out;
 }
 

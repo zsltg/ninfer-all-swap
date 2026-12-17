@@ -89,9 +89,13 @@ $VcVars could not select MSVC toolset 14.44 (MSVC 19.44), the oldest qualified c
 Update Visual Studio 2022 to 17.14, or install its 14.44 build tools in the Visual Studio Installer.
 "@
 }
+$SavedVcpkgRoot = $env:VCPKG_ROOT
 $VcVarsOutput | ForEach-Object {
     if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
 }
+# vcvars64.bat sets VCPKG_ROOT to Visual Studio's bundled empty vcpkg directory. Keep the caller's
+# VCPKG_ROOT so CMake finds a standalone vcpkg tree (for example C:\vcpkg).
+if ($SavedVcpkgRoot) { $env:VCPKG_ROOT = $SavedVcpkgRoot }
 $env:CUDACXX = $Nvcc
 
 $cl = (Get-Command cl.exe -ErrorAction SilentlyContinue)

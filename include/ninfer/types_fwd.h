@@ -66,7 +66,14 @@ enum class SuspendWeightSource : std::uint8_t;
 struct ModelSuspendOptions;
 struct HybridExpertOptions;
 struct NgramTableOptions;
+struct DeviceMemoryCeiling;
+struct EngineMemoryBudget;
 struct EngineOptions;
+struct DeviceMemoryEstimate;
+struct HostMemoryEstimate;
+struct TransitionMemoryEstimate;
+struct CurrentBackingSnapshot;
+struct LoadMemoryEstimate;
 
 // ninfer/request.h
 enum class SamplingMode : std::uint8_t;

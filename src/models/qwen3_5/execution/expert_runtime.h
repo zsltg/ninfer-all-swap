@@ -71,6 +71,7 @@ public:
     std::uint64_t grow_cache();
     std::uint64_t shrink_cache(std::uint64_t bytes);
     void set_keep_free_bytes(std::uint64_t bytes);
+    void set_max_cache_bytes(std::optional<std::uint64_t> bytes);
     // With a CPU share: its threads and vector backend, e.g. "15 pinned threads, avx2"; else empty.
     [[nodiscard]] std::string cpu_description() const;
     // The route bias toward the experts the device holds (HybridExpertOptions::route_bias) of

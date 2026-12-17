@@ -174,6 +174,7 @@ std::string read_ui_settings(const char* path) {
 // Spellings of one setting: a later layer's option replaces an earlier layer's other spelling.
 constexpr product::SettingAlias kSettingAliases[] = {
     {"device", "devices"},
+    {"copies", "devices"},
     {"vram-headroom-mib", "kv-headroom-mib"},
     {"full-draft-head", "lm-head-draft"},
     {"vision-offload", "vision-residency"},
@@ -194,9 +195,10 @@ constexpr std::string_view kContextCapacitySettings[] = {
 // Options of the router itself; every other option of a router's layers is each model's.
 bool router_option(std::string_view argument) {
     return argument == "--models-dir" || argument == "--models-preset" ||
-           argument == "--models-max" || argument == "--sleep-idle-seconds" ||
-           argument == "--unload-idle-seconds" || argument == "--models-switch-seconds" ||
-           argument == "--models-hold-seconds";
+           argument == "--models-max" || argument == "--models-vram-reserve-mib" ||
+           argument == "--models-ram-reserve-mib" || argument == "--models-load-concurrency" ||
+           argument == "--sleep-idle-seconds" || argument == "--unload-idle-seconds" ||
+           argument == "--models-switch-seconds" || argument == "--models-hold-seconds";
 }
 
 ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::string>& arguments,
@@ -253,6 +255,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --device N                    CUDA device index (default 0)\n"
            "  --devices A,B,...             one pipeline stage per listed device, 2..8;\n"
            "                                excludes --device\n"
+           "  --copies \"A;B,C;...\"         one copy of the model per device list, 2..8, each\n"
+           "                                with its own lanes and caches, behind one name; a\n"
+           "                                conversation returns to the copy that read it\n"
            "  --stage-layers A,B,...        layers per stage in --devices order (default:\n"
            "                                split by free memory)\n"
            "  --tensor-parallel             the --devices share every layer: GDN heads, KV\n"
@@ -356,14 +361,27 @@ std::string serve_usage_text(const char* argv0) {
            "                                holding one) by its file or directory name\n"
            "  --models-preset FILE          INI presets: [id] sections with model = PATH and\n"
            "                                options without dashes; [*] applies to all\n"
-           "  --models-max N                models loaded at once (default 1, 0 = no limit);\n"
-           "                                the least recently used idle one sleeps (with\n"
-           "                                --model-suspend) or unloads to make room\n"
+           "  --models-max auto|N           models loaded at once (default auto: fit models by\n"
+           "                                available GPU VRAM and host RAM; positive N also caps\n"
+           "                                the loaded count). Idle least recently used models\n"
+           "                                sleep (with --model-suspend when RAM allows) or unload\n"
+           "                                to make room. All startup models must fit together.\n"
+           "  --models-vram-reserve-mib N   router-only global free VRAM reserve per GPU in MiB\n"
+           "                                (default 1024; effective reserve is max of global and\n"
+           "                                model headroom)\n"
+           "  --models-ram-reserve-mib N    router-only global free host RAM reserve in MiB\n"
+           "                                (default 3072; effective reserve is max of global and\n"
+           "                                model headroom)\n"
+           "  --models-load-concurrency 1|N|auto\n"
+           "                                router-only limit on simultaneous model loads or wakes\n"
+           "                                (default 1: sequential; positive N: up to N when\n"
+           "                                combined reservations fit; auto: overlap loads on\n"
+           "                                separate GPUs and keep shared-GPU loads sequential)\n"
            "  --no-models-autoload          a request for a model that is not loaded fails\n"
            "                                instead of loading it (?autoload=1 overrides)\n"
            "  --sleep-idle-seconds N        put a model idle for N s to sleep (needs\n"
            "                                --model-suspend); also without a router\n"
-           "  --unload-idle-seconds N       unload a model idle for N s\n"
+           "  --unload-idle-seconds N       unload a model idle for N s unless held asleep\n"
            "  --models-switch-seconds N     after N s without room, the least recently used\n"
            "                                busy model takes no new requests and makes way\n"
            "                                once its own are done (default 30, 0 = never)\n"
@@ -638,7 +656,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                with no device Vision memory, and caps\n"
            "                                --vision-max-merged at 256 unless given\n"
            "  --vision-cpu                  --vision with --vision-residency cpu\n"
-           "  --vision-embedding-cache      reuse Qwen4/Flash-Next Vision outputs in RAM (default off)\n"
+           "  --vision-embedding-cache      reuse Qwen4/Flash-Next Vision outputs in RAM (default "
+           "off)\n"
            "  --vision-adaptive-video       opt-in Qwen4/Flash-Next video geometry\n"
            "                                (default off; preserves frame sampling)\n"
            "  --vision-max-merged N         merged tokens of one media item, 64..16384\n"
@@ -818,6 +837,31 @@ std::vector<int> parse_device_list(std::string_view value) {
     return devices;
 }
 
+// "0;1,2": one copy of the model on device 0 and one on devices 1 and 2.
+std::vector<std::string> parse_copies(std::string_view value) {
+    std::vector<std::string> copies;
+    std::vector<int> seen;
+    for (;;) {
+        const std::size_t end = value.find(';');
+        copies.emplace_back(value.substr(0, end));
+        for (const int device : parse_device_list(copies.back())) {
+            if (std::find(seen.begin(), seen.end(), device) != seen.end()) {
+                throw std::invalid_argument("--copies names device " + std::to_string(device) +
+                                            " twice");
+            }
+            seen.push_back(device);
+        }
+        if (end == std::string_view::npos) { break; }
+        value.remove_prefix(end + 1);
+    }
+    if (copies.size() < 2 || copies.size() > kMaximumDevices) {
+        throw std::invalid_argument("--copies takes between two and " +
+                                    std::to_string(kMaximumDevices) +
+                                    " device lists separated by ';'");
+    }
+    return copies;
+}
+
 // "30,34": the layers each pipeline stage owns, one count per device in --devices. Whether they add
 // up to the model's layers is checked when the model loads; this only parses the shape.
 std::vector<std::uint32_t> parse_stage_layers(std::string_view text) {
@@ -859,6 +903,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     bool spec_explicit                = false;
     bool kv_dtype_explicit            = false;
     bool vision_max_merged_explicit   = false;
+    bool models_load_concurrency_explicit = false;
     std::optional<std::size_t> kv_headroom_mib;
     // Last flag seen that belongs to only one prefix-cache mode, for the cross-mode error.
     const char* legacy_cache_flag  = nullptr;
@@ -1192,8 +1237,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             }
             const auto bytes = static_cast<std::size_t>(mib << 20);
             if (arg == "--host-cache-reserve-mib") {
-                options.context_cache.host_cache_reserve_bytes = bytes;
-                host_cache_reserve_explicit                    = true;
+                options.context_cache.host_cache_reserve_bytes    = bytes;
+                options.context_cache.host_cache_reserve_explicit = true;
+                host_cache_reserve_explicit                       = true;
             } else {
                 options.context_cache.host_cache_max_bytes = bytes;
             }
@@ -1407,6 +1453,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--device") {
             options.device = parse_nonnegative_int(require_value("--device"), "device");
             device_explicit = true;
+            continue;
+        }
+        if (arg == "--copies") {
+            options.copies = parse_copies(require_value("--copies"));
             continue;
         }
         if (arg == "--devices") {
@@ -1783,8 +1833,56 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--models-max") {
-            options.models_max = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--models-max"), "models-max"));
+            const std::string value = require_value("--models-max");
+            if (value == "auto") {
+                options.models_max          = 0;
+                options.models_memory_aware = true;
+                continue;
+            }
+            const int parsed = parse_nonnegative_int(value.c_str(), "models-max");
+            if (parsed == 0) {
+                throw std::invalid_argument(
+                    "--models-max 0 is no longer accepted. Use --models-max auto for automatic "
+                    "memory-aware sizing or a positive integer N for an additional model-count "
+                    "cap.");
+            }
+            options.models_max          = static_cast<std::uint32_t>(parsed);
+            options.models_memory_aware = true;
+            continue;
+        }
+        if (arg == "--models-vram-reserve-mib") {
+            const std::uint64_t mib =
+                parse_u64(require_value("--models-vram-reserve-mib"), "models-vram-reserve-mib");
+            if (mib > std::numeric_limits<std::uint64_t>::max() / (1ULL << 20)) {
+                throw std::invalid_argument("--models-vram-reserve-mib is out of range");
+            }
+            options.models_vram_reserve_bytes = mib << 20;
+            continue;
+        }
+        if (arg == "--models-ram-reserve-mib") {
+            const std::uint64_t mib =
+                parse_u64(require_value("--models-ram-reserve-mib"), "models-ram-reserve-mib");
+            if (mib > std::numeric_limits<std::uint64_t>::max() / (1ULL << 20)) {
+                throw std::invalid_argument("--models-ram-reserve-mib is out of range");
+            }
+            options.models_ram_reserve_bytes = mib << 20;
+            continue;
+        }
+        if (arg == "--models-load-concurrency") {
+            const std::string value          = require_value("--models-load-concurrency");
+            models_load_concurrency_explicit = true;
+            if (value == "auto") {
+                options.models_load_concurrency      = 0;
+                options.models_load_concurrency_auto = true;
+                continue;
+            }
+            const int parsed = parse_nonnegative_int(value.c_str(), "models-load-concurrency");
+            if (parsed == 0) {
+                throw std::invalid_argument(
+                    "--models-load-concurrency must be auto or a positive integer");
+            }
+            options.models_load_concurrency      = static_cast<std::uint32_t>(parsed);
+            options.models_load_concurrency_auto = false;
             continue;
         }
         if (product::switch_option(arg, "models-autoload",
@@ -2174,6 +2272,23 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     if (!options.devices.empty() && device_explicit) {
         throw std::invalid_argument("--device and --devices are mutually exclusive");
     }
+    if (!options.copies.empty()) {
+        if (device_explicit || !options.devices.empty()) {
+            throw product::OptionConflict({"copies", "devices"},
+                                          "--copies names every copy's devices: it excludes "
+                                          "--device and --devices");
+        }
+        if (options.router()) {
+            throw product::OptionConflict({"copies", "models-dir", "models-preset"},
+                                          "--copies serves one model: give an artifact path");
+        }
+        // The server's own options are checked against the copy with the most devices; each
+        // copy's are parsed again with its devices (copy_options).
+        for (const std::string& devices : options.copies) {
+            std::vector<int> list = parse_device_list(devices);
+            if (list.size() > options.devices.size()) { options.devices = std::move(list); }
+        }
+    }
     if (!options.stage_layers.empty() && options.devices.size() < 2) {
         throw product::OptionConflict(
             {"stage-layers", "devices"}, "--stage-layers needs --devices naming more than one device");
@@ -2331,6 +2446,18 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             "router mode takes its models from --models-dir / --models-preset, not an artifact "
             "path");
     }
+    if (artifact_given &&
+        (options.models_vram_reserve_bytes.has_value() ||
+         options.models_ram_reserve_bytes.has_value())) {
+        throw std::invalid_argument(
+            "--models-vram-reserve-mib and --models-ram-reserve-mib apply only to router mode, "
+            "not a single model or per-model preset section");
+    }
+    if (artifact_given && models_load_concurrency_explicit) {
+        throw std::invalid_argument(
+            "--models-load-concurrency applies only to router mode, not a single model or "
+            "per-model preset section");
+    }
     if (options.sleep_idle_seconds != 0 && !options.suspend.enabled && !options.router()) {
         throw product::OptionConflict({"sleep-idle-seconds", "model-suspend"},
                                       "--sleep-idle-seconds requires --model-suspend");
@@ -2390,6 +2517,23 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     options.startup_argv =
         product::redact_arguments(std::move(startup), {"--api-key", "--admin-token"});
     return options;
+}
+
+ServeOptions copy_options(const ServeOptions& options, std::size_t index) {
+    product::CommandLine command_line{.program  = options.startup_argv.front(),
+                                      .artifact = options.artifact_path,
+                                      .layers   = options.model_layers};
+    command_line.layers.push_back(
+        {.source = "--copies", .arguments = {"--devices", options.copies.at(index)}});
+    ServeOptions copy = parse_serve_options(command_line);
+    if (index != 0) {
+        const std::string suffix = ".copy" + std::to_string(index + 1);
+        for (std::filesystem::path* path :
+             {&copy.context_cache.hybrid.persistent_file, &copy.context_cache.disk_kv_path}) {
+            if (!path->empty()) { *path += suffix; }
+        }
+    }
+    return copy;
 }
 
 std::string resolve_public_model_id(const ServeOptions& options,

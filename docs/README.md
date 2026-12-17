@@ -40,7 +40,7 @@ spelling and defaults.
 
 The artifacts converted for this engine (Ternary Bonsai 2 and 2.5, the Qwen3.8-27B, Flash-Next, Qwen4-35B-A3B and DeepSeek-V4.1 loop adapters, the GSQ-RCO and Flash-Next conversions,
 the Qwen3.8-27B fine-tunes, Qwen3.6-35B-A3B NVFP4 and the Qwen3.8-27B DSpine drafter) are in the
-README's [Supported Models](../README.md#supported-models); their cards live on Hugging Face. The official NInfer
+upstream README's [Supported Models](https://github.com/iamwavecut/ninfer-all#supported-models); their cards live on Hugging Face. The official NInfer
 artifacts load as well; their cards on Hugging Face give upstream's requirements and its
 measurements on one RTX 5090. The `groupwise-int` artifacts run on every supported card. The
 `nvfp4` ones run on the FP4 tensor cores of a `120a` build and, on cards without them, through

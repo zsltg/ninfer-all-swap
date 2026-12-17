@@ -459,6 +459,7 @@ struct PendingCandidate {
 enum class ProgramCleanup : std::uint8_t {
     Failure,
     Shutdown,
+    SuspendedEviction,
 };
 
 enum class Lifecycle : std::uint8_t {
@@ -794,6 +795,7 @@ public:
     [[nodiscard]] bool shutdown_persists() const noexcept {
         return (hybrid_ && !hybrid_file_.empty()) || disk_kv != nullptr;
     }
+    [[nodiscard]] bool has_disk_kv() const noexcept { return disk_kv != nullptr; }
     [[nodiscard]] std::uint64_t device_state_backing_bytes() const noexcept;
     DeviceSnapshot::Stats suspend_device_state(DeviceSnapshot& snapshot);
     DeviceSnapshot::Stats resume_device_state(DeviceSnapshot& snapshot);
@@ -1503,7 +1505,7 @@ private:
                                             std::uint32_t destination);
     // Writes the Host tier to the attached file once every Host write has landed. Called by the
     // shutdown cleanup after the lanes wrote their blocks through.
-    void save_hybrid_cache_for_shutdown() noexcept;
+    void save_hybrid_cache_for_shutdown(bool device_suspended = false) noexcept;
     [[nodiscard]] MaterializationResult
     progress_hybrid_materialization(runtime::CancellationFlagView cancellation);
     // Pins the quoted path and snapshot, reserves every Device page the admission needs and

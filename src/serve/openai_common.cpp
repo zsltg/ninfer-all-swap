@@ -279,10 +279,41 @@ namespace {
 // llama.cpp's `meta` carries facts about the registered artifact behind the alias: n_ctx is the
 // per-request context ceiling, n_ctx_train the model's native context, ftype the registered
 // weights profile.
+Json footprint_view_json(const MemoryFootprintView& view) {
+    Json devs = Json::object();
+    for (const auto& [ordinal, bytes] : view.devices) {
+        if (bytes.has_value()) {
+            devs[std::to_string(ordinal)] = *bytes;
+        } else {
+            devs[std::to_string(ordinal)] = nullptr;
+        }
+    }
+    Json out = {{"devices", std::move(devs)}};
+    if (view.ram_bytes.has_value()) {
+        out["ram_bytes"] = *view.ram_bytes;
+    } else {
+        out["ram_bytes"] = nullptr;
+    }
+    if (view.pinned_bytes.has_value()) {
+        out["pinned_bytes"] = *view.pinned_bytes;
+    } else {
+        out["pinned_bytes"] = nullptr;
+    }
+    return out;
+}
+
 Json model_status_json(const ModelDescription& model) {
     Json status = {{"value", model.status}};
     if (!model.args.empty()) { status["args"] = model.args; }
     if (model.draining) { status["draining"] = true; }
+    if (model.memory.populated) { status["memory"] = serialize_model_memory_report(model.memory); }
+    if (model.last_load_seconds > 0.0) { status["last_load_ms"] = model.last_load_seconds * 1000.0; }
+    if (model.last_evict_seconds > 0.0) {
+        status["last_evict_ms"] = model.last_evict_seconds * 1000.0;
+    }
+    if (!model.last_eviction_reason.empty()) {
+        status["last_eviction_reason"] = model.last_eviction_reason;
+    }
     if (model.failed) {
         status["failed"] = true;
         if (!model.last_error.empty()) { status["error"] = model.last_error; }
@@ -328,6 +359,23 @@ Json model_json(const ModelDescription& model, std::int64_t created) {
 }
 
 } // namespace
+
+nlohmann::json serialize_model_memory_report(const ModelMemoryReport& report) {
+    Json out = {{"minimum", footprint_view_json(report.minimum)},
+                {"preferred", footprint_view_json(report.preferred)},
+                {"load_peak", footprint_view_json(report.load_peak)},
+                {"wake_peak", footprint_view_json(report.wake_peak)},
+                {"effective", footprint_view_json(report.effective)},
+                {"guaranteed", footprint_view_json(report.guaranteed)},
+                {"suspended",
+                 Json{{"predicted", footprint_view_json(report.suspended_predicted)},
+                      {"observed", footprint_view_json(report.suspended_observed)}}}};
+    if (!report.blocked_resource.empty()) {
+        out["blocked"] = Json{{"resource", report.blocked_resource},
+                              {"missing_bytes", report.blocked_missing_bytes}};
+    }
+    return out;
+}
 
 std::string make_models_list(const ModelDescription& model, std::int64_t created) {
     return Json{{"object", "list"}, {"data", Json::array({model_json(model, created)})}}.dump();
