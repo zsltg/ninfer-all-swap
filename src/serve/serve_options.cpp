@@ -1237,8 +1237,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             }
             const auto bytes = static_cast<std::size_t>(mib << 20);
             if (arg == "--host-cache-reserve-mib") {
-                options.context_cache.host_cache_reserve_bytes = bytes;
-                host_cache_reserve_explicit                    = true;
+                options.context_cache.host_cache_reserve_bytes    = bytes;
+                options.context_cache.host_cache_reserve_explicit = true;
+                host_cache_reserve_explicit                       = true;
             } else {
                 options.context_cache.host_cache_max_bytes = bytes;
             }

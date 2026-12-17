@@ -25,18 +25,21 @@ build_load_transition(const std::vector<DeviceMemoryEstimate>& devices,
 // allocated pageable snapshots.
 [[nodiscard]] TransitionMemoryEstimate
 build_sleep_transition(const MemorySummary& memory, const ResidencyStatus& residency,
-                       std::uint64_t host_expert_bytes = 0,
-                       std::uint64_t host_ngram_bytes  = 0);
+                       std::uint64_t host_expert_bytes             = 0,
+                       std::uint64_t host_ngram_bytes              = 0,
+                       std::optional<ModelSuspendOptions> suspend       = std::nullopt);
 
 [[nodiscard]] TransitionMemoryEstimate
 build_wake_transition(const MemorySummary& memory, const ResidencyStatus& residency,
-                      std::uint64_t host_expert_bytes = 0,
-                      std::uint64_t host_ngram_bytes  = 0);
+                      std::uint64_t host_expert_bytes              = 0,
+                      std::uint64_t host_ngram_bytes               = 0,
+                      std::optional<ModelSuspendOptions> suspend        = std::nullopt);
 
 [[nodiscard]] TransitionMemoryEstimate
 build_unload_transition(const MemorySummary& memory, const ResidencyStatus& residency,
-                        std::uint64_t host_expert_bytes = 0,
-                        std::uint64_t host_ngram_bytes  = 0);
+                        std::uint64_t host_expert_bytes            = 0,
+                        std::uint64_t host_ngram_bytes             = 0,
+                        std::optional<ModelSuspendOptions> suspend      = std::nullopt);
 
 // Estimate device and host memory requirements from normalized EngineOptions and an artifact's
 // parsed directory without allocating GPU memory. Returns the resolved plan and its minimum

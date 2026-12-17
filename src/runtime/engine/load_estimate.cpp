@@ -300,9 +300,19 @@ scale_device_bytes(const std::vector<DeviceMemoryCeiling>& totals,
     return out;
 }
 
+std::uint64_t total_device_weight_capacity(const MemorySummary& memory) noexcept {
+    if (!memory.devices.empty()) {
+        std::uint64_t total = 0;
+        for (const auto& d : memory.devices) { total = sat_add(total, d.weights.capacity_bytes); }
+        return total;
+    }
+    return memory.weights.capacity_bytes;
+}
+
 std::pair<std::uint64_t, std::uint64_t>
 live_host_resident_bytes(const MemorySummary& memory, const ResidencyStatus& residency,
-                         std::uint64_t host_expert_bytes, std::uint64_t host_ngram_bytes) {
+                         std::uint64_t host_expert_bytes, std::uint64_t host_ngram_bytes,
+                         std::optional<ModelSuspendOptions> suspend = std::nullopt) {
     const std::uint64_t kv_host = sat_add(memory.kv_host_tier_bytes, memory.host_kv_capacity_bytes);
     const std::uint64_t state_host =
         sat_mul(memory.host_state_capacity_slots, memory.host_state_image_bytes);
@@ -310,10 +320,14 @@ live_host_resident_bytes(const MemorySummary& memory, const ResidencyStatus& res
         memory.host_cache_budget_bytes > 0 ? memory.host_cache_budget_bytes
                                            : sat_add(kv_host, state_host);
     const std::uint64_t pinned_base = sat_add(cache_host, host_expert_bytes);
-    const std::uint64_t pinned_total = sat_add(pinned_base, residency.host_reserved_bytes);
+    const bool snapshot_is_pinned   = suspend
+                                          ? (suspend->snapshot_memory == SuspendSnapshotMemory::Pinned)
+                                          : (residency.host_reserved_bytes > 0);
+    const std::uint64_t pinned_snapshot = snapshot_is_pinned ? residency.host_reserved_bytes : 0ULL;
+    const std::uint64_t pinned_total    = sat_add(pinned_base, pinned_snapshot);
     const std::uint64_t pageable_snapshot =
-        residency.state == ModelResidency::Suspended && residency.host_reserved_bytes == 0
-            ? residency.host_snapshot_bytes
+        (!snapshot_is_pinned && residency.state == ModelResidency::Suspended)
+            ? std::max(residency.host_snapshot_bytes, residency.host_reserved_bytes)
             : 0ULL;
     const std::uint64_t ram_total =
         sat_add(sat_add(pinned_total, host_ngram_bytes), pageable_snapshot);
@@ -506,7 +520,8 @@ build_load_transition(const std::vector<DeviceMemoryEstimate>& devices,
 
 TransitionMemoryEstimate
 build_sleep_transition(const MemorySummary& memory, const ResidencyStatus& residency,
-                       std::uint64_t host_expert_bytes, std::uint64_t host_ngram_bytes) {
+                       std::uint64_t host_expert_bytes, std::uint64_t host_ngram_bytes,
+                       std::optional<ModelSuspendOptions> suspend) {
     TransitionMemoryEstimate out;
     const auto totals = live_device_totals(memory);
     const auto released =
@@ -524,18 +539,22 @@ build_sleep_transition(const MemorySummary& memory, const ResidencyStatus& resid
     }
 
     const auto [source_ram, source_pinned] =
-        live_host_resident_bytes(memory, residency, host_expert_bytes, host_ngram_bytes);
+        live_host_resident_bytes(memory, residency, host_expert_bytes, host_ngram_bytes, suspend);
     out.source_ram_bytes    = source_ram;
     out.source_pinned_bytes = source_pinned;
 
     // Pinned snapshots were already reserved at initial load; pageable snapshots allocate new
-    // host RAM during suspension.
-    const bool pre_reserved_pinned = residency.host_reserved_bytes > 0;
+    // host RAM during suspension (including the weight copy when --suspend-weights host is set).
+    const bool pre_reserved_pinned = suspend
+                                         ? (suspend->snapshot_memory == SuspendSnapshotMemory::Pinned)
+                                         : (residency.host_reserved_bytes > 0);
+    const bool weights_to_host     = suspend && suspend->weights == SuspendWeightSource::Host;
+    const std::uint64_t planned_pageable = sat_add(
+        memory.sequence.capacity_bytes, weights_to_host ? total_device_weight_capacity(memory) : 0ULL);
     const std::uint64_t pageable_needed =
         (!residency.enabled || pre_reserved_pinned || residency.state == ModelResidency::Suspended)
             ? 0ULL
-            : (residency.host_snapshot_bytes > 0 ? residency.host_snapshot_bytes
-                                                 : memory.sequence.capacity_bytes);
+            : (residency.host_snapshot_bytes > 0 ? residency.host_snapshot_bytes : planned_pageable);
     out.additional_peak_ram_bytes    = pageable_needed;
     out.additional_peak_pinned_bytes = 0;
     out.target_ram_bytes             = sat_add(source_ram, pageable_needed);
@@ -547,7 +566,8 @@ build_sleep_transition(const MemorySummary& memory, const ResidencyStatus& resid
 
 TransitionMemoryEstimate
 build_wake_transition(const MemorySummary& memory, const ResidencyStatus& residency,
-                      std::uint64_t host_expert_bytes, std::uint64_t host_ngram_bytes) {
+                      std::uint64_t host_expert_bytes, std::uint64_t host_ngram_bytes,
+                      std::optional<ModelSuspendOptions> suspend) {
     TransitionMemoryEstimate out;
     const auto full_totals = live_device_totals(memory);
     const auto needed =
@@ -565,11 +585,16 @@ build_wake_transition(const MemorySummary& memory, const ResidencyStatus& reside
     }
 
     const auto [source_ram, source_pinned] =
-        live_host_resident_bytes(memory, residency, host_expert_bytes, host_ngram_bytes);
+        live_host_resident_bytes(memory, residency, host_expert_bytes, host_ngram_bytes, suspend);
     // The existing snapshot stays live until restoration finishes, without charging it twice.
     // Pageable snapshots release after wake; pre-reserved pinned snapshots stay reserved.
+    const bool snapshot_is_pinned = suspend
+                                        ? (suspend->snapshot_memory == SuspendSnapshotMemory::Pinned)
+                                        : (residency.host_reserved_bytes > 0);
     const std::uint64_t released_pageable =
-        residency.host_reserved_bytes == 0 ? residency.host_snapshot_bytes : 0ULL;
+        !snapshot_is_pinned
+            ? std::max(residency.host_snapshot_bytes, residency.host_reserved_bytes)
+            : 0ULL;
     out.source_ram_bytes             = source_ram;
     out.source_pinned_bytes          = source_pinned;
     out.additional_peak_ram_bytes    = 0;
@@ -584,7 +609,8 @@ build_wake_transition(const MemorySummary& memory, const ResidencyStatus& reside
 
 TransitionMemoryEstimate
 build_unload_transition(const MemorySummary& memory, const ResidencyStatus& residency,
-                        std::uint64_t host_expert_bytes, std::uint64_t host_ngram_bytes) {
+                        std::uint64_t host_expert_bytes, std::uint64_t host_ngram_bytes,
+                        std::optional<ModelSuspendOptions> suspend) {
     TransitionMemoryEstimate out;
     const auto full_totals = live_device_totals(memory);
     const bool sleeping    = residency.state == ModelResidency::Suspended;
@@ -606,7 +632,7 @@ build_unload_transition(const MemorySummary& memory, const ResidencyStatus& resi
     }
 
     const auto [source_ram, source_pinned] =
-        live_host_resident_bytes(memory, residency, host_expert_bytes, host_ngram_bytes);
+        live_host_resident_bytes(memory, residency, host_expert_bytes, host_ngram_bytes, suspend);
     out.source_ram_bytes             = source_ram;
     out.source_pinned_bytes          = source_pinned;
     out.target_ram_bytes             = 0;

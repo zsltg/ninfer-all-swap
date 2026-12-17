@@ -294,6 +294,7 @@ struct ContextCacheOptions {
     // memory. For a machine that serves this one process: pinned pages cannot be reclaimed.
     bool host_cache_auto                  = false;
     std::size_t host_cache_reserve_bytes  = std::size_t{3} << 30;
+    bool host_cache_reserve_explicit      = false;
     std::optional<std::size_t> host_cache_max_bytes;
     std::optional<std::uint32_t> host_cache_percent;
     // The families that keep whole state images (every one but the Qwen3.5 core, whose cache

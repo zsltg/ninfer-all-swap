@@ -487,6 +487,43 @@ void test_v3_bindings_routed_expert_and_component_classification() {
         expect(strict.host.elastic_ram_bytes == 0 && !strict.fits,
                "explicit --expert-host-mib and --host-cache-mib stay non-elastic and refuse tight RAM");
     }
+
+    // Astra #5: --suspend-weights host --suspend-snapshot pageable counts weights + state before
+    // first suspend and reports pageable snapshot RAM (not pinned) after suspend.
+    {
+        MemorySummary mem;
+        mem.device                  = 0;
+        mem.weights.capacity_bytes  = 10 * kGiB;
+        mem.sequence.capacity_bytes = 2 * kGiB;
+        ResidencyStatus before_sleep;
+        before_sleep.enabled                 = true;
+        before_sleep.state                   = ModelResidency::Resident;
+        before_sleep.releasable_device_bytes = 12 * kGiB;
+        ModelSuspendOptions pageable_host_weights;
+        pageable_host_weights.enabled         = true;
+        pageable_host_weights.snapshot_memory = SuspendSnapshotMemory::Pageable;
+        pageable_host_weights.weights         = SuspendWeightSource::Host;
+
+        const TransitionMemoryEstimate sleep_t =
+            build_sleep_transition(mem, before_sleep, 0, 0, pageable_host_weights);
+        expect(sleep_t.additional_peak_ram_bytes == 12 * kGiB &&
+                   sleep_t.additional_peak_pinned_bytes == 0,
+               "pageable host-weights suspend estimates state plus weights as pageable RAM");
+
+        ResidencyStatus after_sleep     = before_sleep;
+        after_sleep.state               = ModelResidency::Suspended;
+        after_sleep.host_snapshot_bytes = 11 * kGiB;
+        after_sleep.host_reserved_bytes = 12 * kGiB; // DeviceSnapshot reports pageable capacity here
+        const TransitionMemoryEstimate unload_t =
+            build_unload_transition(mem, after_sleep, 0, 0, pageable_host_weights);
+        const TransitionMemoryEstimate wake_t =
+            build_wake_transition(mem, after_sleep, 0, 0, pageable_host_weights);
+        expect(unload_t.source_pinned_bytes == 0 && unload_t.source_ram_bytes == 12 * kGiB &&
+                   unload_t.released_pinned_bytes == 0,
+               "suspended pageable snapshot is not misclassified as pinned memory");
+        expect(wake_t.released_ram_bytes == 12 * kGiB && wake_t.released_pinned_bytes == 0,
+               "wake of pageable snapshot releases pageable RAM");
+    }
 }
 
 int main() {
