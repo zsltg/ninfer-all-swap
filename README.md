@@ -9,15 +9,9 @@ NInfer-all-swap is a fork of [NInfer-all](https://github.com/iamwavecut/ninfer-a
 
 Upstream [NInfer-all](https://github.com/iamwavecut/ninfer-all#readme) is a C++ and CUDA inference engine for NVIDIA GPUs (`sm_60` through `sm_120a`) that runs Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, Gemma 4, Flint, DeepSeek-V4.1-Flash, Hy4-Flash, and Inkling 2 models over the OpenAI, Anthropic, and llama.cpp APIs. For general documentation, supported models, build steps, and single-model server usage, read the [upstream NInfer-all README](https://github.com/iamwavecut/ninfer-all#readme) and [docs/README.md](docs/README.md).
 
-## Demos
+## Demo
 
-The two recordings below show `ninfer-serve` running in router mode on a 24 GB GPU with 64 GB or more of host RAM (top pane: `ninfer-serve` logs, bottom pane: client requests). See [scripts/demo/README.md](scripts/demo/README.md) to re-record them.
-
-RAM suspend and wake (`qwen3.8-27b` and `bonsai2-27b`): both models use `--model-suspend --suspend-weights host --suspend-snapshot pinned`, so switching models suspends the idle model to host RAM and wakes it back to VRAM at PCIe bus speed without reloading from disk.
-
-<p align="center"><img src="docs/assets/demo-suspend-swap.svg" width="100%" alt="ninfer-serve router swapping qwen3.8-27b and bonsai2-27b between GPU VRAM and host RAM with suspend and wake"></p>
-
-Cross-family swap (`qwen3.8-27b` and `gemma-4-26b-a4b`): `qwen3.8-27b` suspends to host RAM when `gemma-4-26b-a4b` loads, and requesting `qwen3.8-27b` again evicts `gemma-4-26b-a4b` and wakes `qwen3.8-27b` from host RAM.
+The recording below shows `ninfer-serve` running in router mode on a 24 GB GPU with 64 GB or more of host RAM (top pane: `ninfer-serve` logs, bottom pane: client requests). `qwen3.8-27b` suspends to host RAM when `gemma-4-26b-a4b` loads, and requesting `qwen3.8-27b` again evicts `gemma-4-26b-a4b` and wakes `qwen3.8-27b` from host RAM. See [scripts/demo/README.md](scripts/demo/README.md) to re-record it.
 
 <p align="center"><img src="docs/assets/demo-cross-family-swap.svg" width="100%" alt="ninfer-serve router swapping qwen3.8-27b (suspend and wake) and gemma-4-26b-a4b (evict and load) on a 24 GB GPU"></p>
 

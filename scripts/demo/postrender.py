@@ -7,9 +7,9 @@ This script performs four steps on a rendered SVG:
    browser draws glyphs on termsvg's 0.6em grid without cursor drift.
 3. Add a viewBox attribute if termsvg omitted it so width="100%" scales cleanly.
 4. Remove cursor blink animations and add a prefers-reduced-motion rule that
-   freezes the animation on the final router metrics summary frame.
+   freezes the animation on the wake completion frame.
 
-Usage: scripts/demo/postrender.py docs/assets/demo-suspend-swap.svg
+Usage: scripts/demo/postrender.py docs/assets/demo-cross-family-swap.svg
 """
 
 import base64
