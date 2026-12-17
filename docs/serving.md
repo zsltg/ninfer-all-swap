@@ -416,11 +416,14 @@ sent during the switch waited for Qwen's answer and Bonsai's load (8.8 s).
 
 | Method and path | Behavior |
 |---|---|
-| `GET /models` | every catalog model: `status.value` (`unloaded`, `loading`, `loaded`, `sleeping`, `unloading`), `status.args` (its serve arguments), `status.draining` while a loaded model takes no new requests to make way for another, `status.memory` (`estimated_vram_bytes`, `estimated_ram_bytes`, `measured_vram_bytes`, `measured_ram_bytes`), `status.last_load_ms`, `status.last_evict_ms`, `status.last_eviction_reason` (`vram`, `ram`, `pinned_memory`, `count_limit`, `idle`, `manual`, `oom_recovery`), `status.failed` and `status.error` after a failed load, `aliases`, and `path`. A loaded or sleeping model adds the fields of [`GET /v1/models`](#models) |
+| `GET /models` | every catalog model: `status.value` (`unloaded`, `loading`, `loaded`, `sleeping`, `unloading`), `status.args` (its serve arguments), `status.draining` while a loaded model takes no new requests to make way for another, `status.memory` (structured per-GPU, host RAM, and pinned byte views under `minimum`, `preferred`, `load_peak`, `wake_peak`, `effective`, `guaranteed`, `suspended.predicted`, `suspended.observed`, plus `blocked.resource` and `blocked.missing_bytes` when admission was blocked), `status.last_load_ms`, `status.last_evict_ms`, `status.last_eviction_reason` (`vram`, `ram`, `pinned_memory`, `count_limit`, `idle`, `manual`, `oom_recovery`), `status.failed` and `status.error` after a failed load, `aliases`, and `path`. A loaded or sleeping model adds the fields of [`GET /v1/models`](#models) |
 | `POST /models/load` | `{"model": "<id>"}`: load the model, or wake it when it sleeps |
 | `POST /models/unload` | `{"model": "<id>"}`: unload it once its requests have finished |
 | `POST /models/sleep` | `{"model": "<id>"}`: NInfer's addition, put an idle model to sleep; `409 model_busy` while it has requests |
-| `GET /models/sse` | one event per status change: `{"model": "<id>", "event": "model_status", "data": {"status": "<state>"}}`, with `failed` and `error` after a failed load |
+| `POST /models/plan` | `{"model": "<id>"}`: read-only admission preview returning `fits`, `already_loaded`, `requires_eviction`, ordered `actions` (`suspend`, `unload`, or `drain`), per-device `remaining_vram_bytes`, `remaining_ram_bytes`, `remaining_pinned_bytes`, and `blocked` details without reserving memory or mutating model state |
+| `GET /models/sse` | one event per status change (`{"model": "<id>", "event": "model_status", "data": {"status": "<state>"}}`, with `failed` and `error` after a failed load) and one `model_memory` event whenever a memory estimate becomes available, changes, or fails |
+
+If an HTTP client disconnects while waiting for model admission, the router polls the connection status, removes the caller from the shared attempt, transfers ownership when other callers remain, and releases queue entries and drain flags when the last caller leaves before eviction or reservation commitment.
 
 Read-only endpoints (`/props`, `/slots`, `/v1/load`, `/metrics`, `/v1/models/{id}/residency`) report
 a sleeping model as it is and neither load nor wake it. Neither do `/tokenize`, `/detokenize` and
@@ -910,7 +913,7 @@ off.
 | `POST /v1/rerank`, `POST /rerank` (and `/reranking`) | documents ranked by relevance to a query, scored by the model (see [Rerank](#rerank)) |
 | `POST /v1/systemone` | typed questions about a state answered by the model, TypeSafe's System One API (see [Typed decisions](#typed-decisions)) |
 | `POST /v1/decisions` | the same reads in OpenAI's Decisions API shape |
-| `GET /models`, `POST /models/load\|unload\|sleep`, `GET /models/sse` | llama.cpp's router API: the catalog and its lifecycle (see [Several models](#several-models-router)) |
+| `GET /models`, `POST /models/load\|unload\|sleep\|plan`, `GET /models/sse` | llama.cpp's router API plus NInfer's read-only admission preview: the catalog and its lifecycle (see [Several models](#several-models-router)) |
 | `POST /v1/responses` | OpenAI Responses Core generation, state, typed Items, and SSE |
 | `POST /v1/responses/input_tokens` | Responses prompt-token count without generation |
 | `GET /v1/responses/{id}` | retrieve a locally stored terminal Response |
@@ -1147,8 +1150,8 @@ otherwise it exits without saving what only the device held.
 |---|---|
 | `--suspend-snapshot pageable` | default: the retained state goes to ordinary host memory allocated at suspend, sized to what is live (free KV pages are skipped), and freed after the resume |
 | `--suspend-snapshot pinned` | a page-locked block sized for the whole persistent state is reserved at startup and kept: transfers at full bus speed, that much host memory for the life of the server |
-| `--suspend-weights artifact` | default: a resume reads the weights again from the artifact, whose files the server keeps open |
-| `--suspend-weights host` | a suspend copies the weights to host memory (in the snapshot memory): as much host memory as the weights while suspended, resume at bus speed |
+| `--suspend-weights artifact` | default: a resume reads the weights again from the artifact, whose files the server keeps open. On fast NVMe with a warm OS page cache, this avoids copying the weights to host RAM while still preserving conversation prefixes across swaps |
+| `--suspend-weights host` | a suspend copies the weights to host memory (in the snapshot memory): uses as much host memory as the weights while suspended and adds weight-copy time to the swap-out step, in exchange for the fastest bus-speed resume when returning to the model |
 
 `GET /v1/models/{id}/residency` returns `state` (`resident` or `suspended`), `auto_resume`,
 `releasable_device_bytes`, `host_snapshot_bytes` and `host_reserved_bytes`, the suspend and resume

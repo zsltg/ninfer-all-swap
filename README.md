@@ -26,7 +26,7 @@ The recording below shows `ninfer-serve` running in router mode on a 24 GB GPU w
 - Sleeping eviction without GPU resume: when the router evicts a sleeping model, it saves host-resident hybrid prefix caches without resuming the model on the GPU.
 - Elastic host memory admission for MoE models: when `--expert-residency host` runs without an explicit `--expert-host-mib` or `--host-cache-mib` cap, the router still evicts idle models first to free host RAM, then admits on the non-elastic floor when no other model can release host memory. The engine then pins what fits and spills overflow routed experts to disk automatically.
 - Concurrent cold loading and OOM recovery: `--models-load-concurrency` coordinates parallel loads with peak VRAM and host RAM reservations while keeping evictions serialized. If an external process causes an out-of-memory error during a load, the router evicts an eligible idle model and retries once.
-- Router telemetry and Windows build fixes: `GET /models` reports estimated and measured memory per model, `GET /metrics` exports 11 `ninfer:router_*` Prometheus series, logs emit structured `router | <event>` lines, `scripts/build.ps1` preserves a standalone `VCPKG_ROOT`, and Windows builds stage `libz.dll` automatically.
+- Router telemetry, preview, cancellation, and Windows build fixes: `GET /models` reports structured memory plans per GPU and host, `POST /models/plan` previews admission without side effects, `/models/sse` emits `model_memory` events, client disconnects cancel abandoned admission waits, `GET /metrics` exports 21 `ninfer:router_*` Prometheus series, logs emit structured `router | <event>` lines, `scripts/build.ps1` preserves a standalone `VCPKG_ROOT`, and Windows builds stage `libz.dll` automatically.
 
 ## Quick start in router mode
 
@@ -84,7 +84,7 @@ Each model entry in `GET /models` adds these fields under `status`:
 
 | Field | Values and meaning |
 |---|---|
-| `status.memory` | Object with `estimated_vram_bytes`, `estimated_ram_bytes`, `measured_vram_bytes`, and `measured_ram_bytes`. |
+| `status.memory` | Structured memory plan with `minimum`, `preferred`, `load_peak`, `wake_peak`, `effective`, `guaranteed`, `suspended` (`predicted` and `observed`), and optional `blocked` (`resource`, `missing_bytes`). Each view reports per-GPU `devices`, `ram_bytes`, and `pinned_bytes` (`null` when unavailable, `0` when measured zero). |
 | `status.last_load_ms` | Duration in milliseconds of the latest load or wake. |
 | `status.last_evict_ms` | Duration in milliseconds of the latest suspend or unload. |
 | `status.last_eviction_reason` | Reason for the latest eviction: `vram`, `ram`, `pinned_memory`, `count_limit`, `idle`, `manual`, or `oom_recovery`. |
@@ -101,7 +101,7 @@ Inference routes return these machine-readable `error.code` values on HTTP 503:
 
 ### Operational logs
 
-The router writes one structured log line per lifecycle transition in the format `router | <event> | <model> | <detail>`. Events cover `load_admitted`, `load_complete`, `wake_admitted`, `wake_complete`, `suspend`, `evict`, `memory_shortage`, `room_timeout`, `load_failed`, and `oom_recovery`. Each line includes the measured memory footprint, transition duration, or eviction reason so you can trace swaps without enabling debug logging:
+The router writes one structured log line per lifecycle transition in the format `router | <event> | <model> | <detail>`. Events cover `load_admitted`, `load_complete`, `wake_admitted`, `wake_complete`, `suspend`, `evict`, `memory_shortage`, `room_timeout`, `load_failed`, `oom_recovery`, and `admission_cancelled`. Each line includes the measured memory footprint, transition duration, or eviction reason so you can trace swaps without enabling debug logging:
 
 ```text
 router | load_admitted | gemma-4-26b-a4b | est_vram=4629 MiB est_ram=20827 MiB
@@ -111,13 +111,18 @@ router | load_complete | gemma-4-26b-a4b | seconds=9.15 measured_vram=4238 MiB m
 
 ### Prometheus metrics (`GET /metrics`)
 
-When the server runs in router mode, `GET /metrics` appends 11 router series:
+When the server runs in router mode, `GET /metrics` appends 21 router series:
 
 | Metric | Type | Meaning |
 |---|---|---|
 | `ninfer:router_models_loaded` | gauge | Catalog models currently loaded on GPU. |
 | `ninfer:router_models_sleeping` | gauge | Catalog models currently suspended in host memory. |
 | `ninfer:router_models_loading` | gauge | Catalog models currently loading or waking. |
+| `ninfer:router_pending_loads` | gauge | Models currently waiting for admission. |
+| `ninfer:router_waiting_requests` | gauge | Waiting callers, including callers sharing an admission attempt. |
+| `ninfer:router_reserved_vram_bytes` | gauge | Outstanding VRAM reservations per GPU (`device` label). |
+| `ninfer:router_reserved_ram_bytes` | gauge | Total outstanding host RAM reservations, including pinned bytes. |
+| `ninfer:router_reserved_pinned_bytes` | gauge | Pinned subset of outstanding host reservations. |
 | `ninfer:router_loads_total` | counter | Cold model loads completed by the router. |
 | `ninfer:router_wakes_total` | counter | Suspended model wakes completed by the router. |
 | `ninfer:router_load_failures_total` | counter | Model load or wake attempts that ended in an error. |
@@ -126,3 +131,16 @@ When the server runs in router mode, `GET /metrics` appends 11 router series:
 | `ninfer:router_suspensions_total` | counter | Model suspensions completed by the router. |
 | `ninfer:router_evictions_total` | counter | Non-manual model unloads performed by the router. |
 | `ninfer:router_oom_recoveries_total` | counter | Out-of-memory load failures that evicted an idle model and retried. |
+| `ninfer:router_cancelled_admissions_total` | counter | Admission attempts abandoned by all callers before commitment. |
+| `ninfer:router_swap_duration_seconds` | histogram | Time from the first eviction action until the requested model is ready. |
+| `ninfer:router_admission_wait_seconds` | histogram | Admission queue time excluding transition time. |
+| `ninfer:router_estimation_overestimate_bytes` | histogram | Positive excess of predicted peak over observed peak (`resource`, `phase` labels). |
+| `ninfer:router_estimation_underestimate_bytes` | histogram | Positive excess of observed peak over predicted peak (`resource`, `phase` labels). |
+
+### Measured swap tradeoff on RTX 3090
+
+Measured on an NVIDIA GeForce RTX 3090 (24 GB VRAM, 62 GB RAM, warm OS page cache, `--models-max auto`) swapping between `Qwen3.8-27B-GSQ-RCO-IQ3_S` (14 GB) and `Gemma-4-26B-A4B-QAT-Q4_0-MTP` (15 GB):
+
+- Short prompt (`A -> B -> A`): `--suspend-weights artifact` returned to A in `1.89 to 3.58 s` (full round trip `7.08 to 8.47 s`), while `--suspend-weights host` returned in `1.20 to 1.22 s` at the cost of slower swap-out (`6.63 s` steady, `14.87 s` on first host weight copy).
+- Long conversation (~12K-token prefix, `A -> B -> A`): both suspend modes preserved 99.8% of the cached prefix across the swap, cutting return TTFT to `1.65 to 1.71 s` (`artifact`, round trip `7.00 to 9.51 s`) and `1.21 to 1.25 s` (`host`, round trip `8.34 to 8.52 s`) compared with `12.54 to 12.67 s` return TTFT (`16.61 to 17.09 s` round trip) when unloading.
+- Keep the default `--suspend-weights artifact` on fast NVMe storage when host RAM is tight; use `--suspend-weights host` when host RAM is plentiful and minimum return latency matters more than swap-out latency.
