@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 FAMILY = "ninfer-demo-mono"
-FREEZE_TOKEN = "ninfer:router_wakes_total"
+FREEZE_TOKEN = "wake_complete"
 HERE = Path(__file__).resolve().parent
 FONT = HERE / "demo-font.woff2"
 CHARS = HERE / "demo-font.chars"

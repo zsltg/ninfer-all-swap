@@ -11,7 +11,7 @@ Upstream [NInfer-all](https://github.com/iamwavecut/ninfer-all#readme) is a C++ 
 
 ## Demos
 
-The two recordings below show `ninfer-serve` running in router mode on a 24 GB GPU with 64 GB or more of host RAM (top pane: `ninfer-serve` logs, bottom pane: client requests and `GET /metrics`). See [scripts/demo/README.md](scripts/demo/README.md) to re-record them.
+The two recordings below show `ninfer-serve` running in router mode on a 24 GB GPU with 64 GB or more of host RAM (top pane: `ninfer-serve` logs, bottom pane: client requests). See [scripts/demo/README.md](scripts/demo/README.md) to re-record them.
 
 RAM suspend and wake (`qwen3.8-27b` and `bonsai2-27b`): both models use `--model-suspend --suspend-weights host --suspend-snapshot pinned`, so switching models suspends the idle model to host RAM and wakes it back to VRAM at PCIe bus speed without reloading from disk.
 

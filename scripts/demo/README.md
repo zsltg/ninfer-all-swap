@@ -5,7 +5,7 @@ This directory builds two animated terminal SVGs for [README.md](../../README.md
 - `docs/assets/demo-suspend-swap.svg`: bidirectional RAM suspend and wake between `qwen3.8-27b` (`Qwen3.8-27B GSQ-RCO IQ3_S`) and `bonsai2-27b` (`Ternary Bonsai 2 27B`), both using `--model-suspend --suspend-weights host --suspend-snapshot pinned`.
 - `docs/assets/demo-cross-family-swap.svg`: cross-family swapping between `qwen3.8-27b` (suspend and wake in host RAM) and `gemma-4-26b-a4b` (`Gemma 4 26B-A4B QAT Q4_0`, evict and reload).
 
-Each recording uses a vertical `tmux` split. The top pane runs `ninfer-serve` in router mode so you can read the `router | <event>` lines in real time. The bottom pane sends three `POST /v1/chat/completions` requests (Model A, Model B, then Model A again) and finishes with `GET /metrics` for the `ninfer:router_*` series.
+Each recording uses a vertical `tmux` split. The top pane runs `ninfer-serve` in router mode so you can read the `router | <event>` lines in real time. The bottom pane sends three `POST /v1/chat/completions` requests (Model A, Model B, then Model A again).
 
 ## Prerequisites on the GPU host
 

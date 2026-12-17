@@ -178,17 +178,6 @@ if {![wait_for_client_idle $sock $sess "ready" 180]} {
     catch {exec tmux -L $sock kill-server}
     exit 1
 }
-hold 3
-
-# Step 4: Print the router Prometheus counters to summarize the swaps.
-type_line "curl -s localhost:${port}/metrics | grep '^ninfer:router_'"
-hold 1
-
-if {![wait_for_client_idle $sock $sess "ninfer:router_wakes_total" 30]} {
-    send_user "\ndemo: timed out waiting for ninfer:router_wakes_total in metrics output\n"
-    catch {exec tmux -L $sock kill-server}
-    exit 1
-}
 hold 5
 
 # Mark recording complete before shutting down tmux.
