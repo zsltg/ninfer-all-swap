@@ -1,6 +1,16 @@
 # Contributors
 
-NInfer-all is maintained by [iamwavecut](https://github.com/iamwavecut). It grew from
+## NInfer-all-swap
+
+NInfer-all-swap is a fork of [NInfer-all](https://github.com/iamwavecut/ninfer-all).
+[Zsolt Gaspar](https://github.com/zsltg) developed the fork's memory-aware router,
+model swapping and related changes to `ninfer-serve`. The [README](README.md) describes
+the features that this fork adds.
+
+## Upstream contributors
+
+[iamwavecut](https://github.com/iamwavecut) maintains NInfer-all. The sections below
+preserve the credits from NInfer-all and its predecessors. NInfer-all grew from
 [Neroued/ninfer](https://github.com/Neroued/ninfer) through the NInfer-3090 line that
 [Don-Chad](https://github.com/Don-Chad/ninfer-3090) started and
 [ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090) continued (v0.12.0 and the
@@ -8,7 +18,7 @@ multi-GPU pipeline stages, most of both by [Warlax](https://github.com/WarlaxZ))
 work from the forks and pull requests listed below. Ported commits keep their authors and name
 their source commit, so `git log` is the complete record; this page keeps the credit visible.
 
-## Pull requests merged into the NInfer-3090 line
+### Pull requests merged into the NInfer-3090 line
 
 | Contributor | Contribution | Pull request |
 | --- | --- | --- |
@@ -35,7 +45,7 @@ their source commit, so `git log` is the complete record; this page keeps the cr
 | [spk-c](https://github.com/spk-c) | Ada Tensor Core and GGUF MMQ paths and page-selective staging for streamed sparse attention | [#679](https://github.com/iamwavecut/ninfer-all/pull/679), [#728](https://github.com/iamwavecut/ninfer-all/pull/728) |
 | [danielwsky](https://github.com/danielwsky) | Several long-context sequences of the Qwen4 family on one card: snapshots in pinned host memory, one streamed key and value pool a layer and one context store that the sequences share | [#849](https://github.com/iamwavecut/ninfer-all/pull/849), [#850](https://github.com/iamwavecut/ninfer-all/pull/850), [#851](https://github.com/iamwavecut/ninfer-all/pull/851) |
 
-## Work carried from other forks
+### Work carried from other forks
 
 | Source | Contribution |
 | --- | --- |
@@ -60,7 +70,7 @@ their source commit, so `git log` is the complete record; this page keeps the cr
 | [uos1231234](https://github.com/uos1231234) | the Inkling 2 Mini field report on two Tesla T10s without peer access, with its retrieval benchmark runner ([#436](https://github.com/iamwavecut/ninfer-all/issues/436)); the grouped BF16 GEMV's product selection without a stack frame ([#565](https://github.com/iamwavecut/ninfer-all/issues/565)) |
 | [CommanderTurtle/decisive-ninfer](https://github.com/CommanderTurtle/decisive-ninfer) (CommanderTurtle) | the first `/v1/decision` and `/v1/systemone` adapters for NInfer, proposed upstream as [Neroued/ninfer#387](https://github.com/Neroued/ninfer/pull/387), which inspired the typed decisions here |
 
-## Pull requests to Neroued/ninfer ported here
+### Pull requests to Neroued/ninfer ported here
 
 | PR | Contribution | Author |
 | --- | --- | --- |
@@ -83,7 +93,7 @@ their source commit, so `git log` is the complete record; this page keeps the cr
 Upstream `master` changes ported here keep their authors: the unified Linear templates, the
 two-stage GDN prefill, parallel query tiles, MX FP8 MMA and Minnnn's column-band routing.
 
-## Models and references
+### Models and references
 
 - The Ternary Bonsai 2 27B artifact combines PrismML's ternary weights, ProCreations' MTP head and
   DFlash2 adapter, and Qwen's checkpoint, all Apache-2.0.

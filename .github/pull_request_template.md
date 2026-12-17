@@ -1,30 +1,28 @@
 <!--
-One PR should complete one agreed change, including its implementation, verification and report.
-Keep independent changes in separate PRs. Follow the applicable verification guidance:
-https://github.com/iamwavecut/ninfer-all/blob/master/CONTRIBUTING.md#pull-request-description
+Target the integration branch for NInfer-all-swap.
+See CONTRIBUTING.md in this fork for "Pull request description" and "Engineering rules".
 -->
 
 ## Problem and scope
 
-Related Issue:
-
-<!-- What concrete problem does this PR solve, and what changes as a result? -->
+<!-- Describe the use case or failure and the expected behavior.
+Link the fork issue or discussion if one applies. -->
 
 ## Implementation
 
-<!-- Explain the approach, why it was chosen, and relevant limitations or tradeoffs. -->
+<!-- Explain the design, tradeoffs and changes to public behavior or defaults.
+For a port, credit the authors, identify the source repository and commit,
+and describe any changes you made for this fork. -->
 
 ## Coverage
 
-<!--
-Families, build targets, platforms and KV formats this change covers, and each exclusion with its
-reason. Say whether the change is lossless or an opt-in lossy mode, and whether it changes a default:
-https://github.com/iamwavecut/ninfer-all/blob/master/CONTRIBUTING.md#engineering-rules
--->
+<!-- Identify the affected families, platforms, build targets and KV formats.
+Explain exclusions and any optional loss of accuracy.
+For router changes, see "Router verification" in CONTRIBUTING.md. -->
 
 ## Verification
 
-<!--
-Provide reproduction commands and summarized results, or a report containing them.
-State any relevant behavior that remains unverified.
--->
+<!-- Include commands and results. Identify the baseline and candidate commits for
+comparisons. Give the workload, hardware, toolchain and method for performance claims.
+Separate simulation results from real model runs and upstream data from fork measurements.
+List relevant tests you could not run and explain what remains uncertain. -->

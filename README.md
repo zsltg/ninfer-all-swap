@@ -1,11 +1,13 @@
 # NInfer-all-swap
 
-[![Based on NInfer-all](https://img.shields.io/badge/based%20on%20ninfer--all-2026--12--15%20(3e211e999)-blue)](https://github.com/iamwavecut/ninfer-all/commit/3e211e9992cf4f0b89dd4369f68bbdabdd18bf9d)
+[![Based on NInfer-all](https://img.shields.io/badge/based%20on%20ninfer--all-2026--12--15%20(d4a622777)-blue)](https://github.com/iamwavecut/ninfer-all/commit/d4a62277710b8a91d207a4977626d14041346baf)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20(WDDM)-informational)](docs/serving.md#several-models-router)
 [![CUDA](https://img.shields.io/badge/CUDA-12.8%2B%20%7C%2013.x-76B900)](docs/build-linux.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-lightgrey)](LICENSE)
 
 NInfer-all-swap is a fork of [NInfer-all](https://github.com/iamwavecut/ninfer-all) that adds memory-aware multi-model routing and swapping to `ninfer-serve`.
+
+See the [contribution guide](CONTRIBUTING.md) for work on this fork and the [contributors](CONTRIBUTORS.md) for credits across projects.
 
 Upstream [NInfer-all](https://github.com/iamwavecut/ninfer-all#readme) is a C++ and CUDA inference engine for NVIDIA GPUs (`sm_60` through `sm_120a`) that runs Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, Gemma 4, Flint, DeepSeek-V4.1-Flash, Hy4-Flash, and Inkling 2 models over the OpenAI, Anthropic, and llama.cpp APIs. For general documentation, supported models, build steps, and single-model server usage, read the [upstream NInfer-all README](https://github.com/iamwavecut/ninfer-all#readme) and [docs/README.md](docs/README.md).
 

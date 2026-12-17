@@ -2,6 +2,24 @@
 
 These rules apply to the whole repository.
 
+## Fork scope and upstream changes
+
+NInfer-all-swap is a fork of [NInfer-all](https://github.com/iamwavecut/ninfer-all).
+NInfer-all is the direct upstream. [Neroued/ninfer](https://github.com/Neroued/ninfer)
+is the original project. This fork adds memory-aware routing and model swapping to
+`ninfer-serve`. The [README](README.md) summarizes the differences. The
+[serving guide](docs/serving.md#several-models-router) defines router behavior.
+
+Preserve upstream inference behavior and numerical accuracy outside the agreed change.
+Keep router policy in the serving layer. Let the Engine report memory requirements and
+enforce its budgets. Keep unrelated refactoring out of the change to simplify future merges.
+
+When integrating upstream work, follow the [porting rules](CONTRIBUTING.md#upstream-changes).
+Preserve authorship and identify the source commit. Review changes to memory allocation,
+request leases and model lifetimes even when Git merges the files cleanly. Run the affected
+[router tests](CONTRIBUTING.md#router-verification) and distinguish upstream measurements
+from results on this fork.
+
 ## Objective and scope
 
 Complete the user's explicit deliverable within the applicable product and external contracts.
@@ -152,10 +170,10 @@ the native Debian 13 archives as `cuda12.9` (`60;61;70;75;80;86;89`) and `cuda13
 behind Toolkit-independent launchers, selecting one backend per process. It was tuned on the **NVIDIA
 GeForce RTX 3090** (24 GB) first, and each card's kernel routes now come from its measured device
 profile, built in for every card the Profile column of `docs/gpus.md` marks, from Pascal
-to Blackwell. Upstream (`Neroued/ninfer`) targets `sm_120a` on RTX
+to Blackwell. The original project (`Neroued/ninfer`) targets `sm_120a` on RTX
 5090 with native routes that this line's `120a` build does not compile by default; its schedules,
-route tables and published measurements are not authoritative here -- every route table this fork
-inherited and re-measured on sm_86 turned out to be wrong by 12-41%. Treat an upstream tuning
+route tables and published measurements are not authoritative here -- every route table NInfer-all
+inherited and re-measured on sm_86 turned out to be wrong by 12-41%. Treat a Neroued/ninfer tuning
 constant as a hypothesis until measured on the card in question. Windows builds and their
 toolchain constraints are in `docs/build-windows.md`; this repository has no Windows test host and
 the Native release workflow builds native multi-architecture executables but does not run GPU inference.
@@ -218,8 +236,8 @@ Keep stable requirements in their existing active reference. Temporary plans are
 active work; remove them when completed or abandoned. Maintain one current authority rather than
 parallel `final`, `v2`, or `new-design` documents.
 
-Documentation rules, including README's What's New, are in
-[CONTRIBUTING.md](CONTRIBUTING.md#documentation-describes-the-current-state).
+Follow the [documentation rules](CONTRIBUTING.md#documentation-describes-the-current-state)
+when updating the fork's README, product guides and executable help.
 
 ## Verification and completion
 
@@ -243,16 +261,16 @@ applicable evidence and stop collecting once the relevant alternatives can be di
 
 Choose the affected checks, rather than running this table as a checklist:
 
-| Change | Typical evidence |
-|---|---|
-| Documentation | affected links/references and `git diff --check` |
-| C++ runtime/API | affected build targets and behavioral tests |
-| Python tooling | Python 3.11 `py_compile` and affected tests |
-| Artifact framing/binding/conversion | affected contract tests; real artifact when semantics require it |
-| CUDA mathematics | independent oracle at relevant shapes and route boundaries |
-| Memory or lifetime | affected execution; sanitizer for a concrete lifetime question |
-| Performance | measurement at the claimed scope; profiling only for unresolved attribution |
-| Serving | affected schema tests and observable request/stream behavior |
+| Change                              | Typical evidence                                                            |
+| ----------------------------------- | --------------------------------------------------------------------------- |
+| Documentation                       | affected links/references and `git diff --check`                            |
+| C++ runtime/API                     | affected build targets and behavioral tests                                 |
+| Python tooling                      | Python 3.11 `py_compile` and affected tests                                 |
+| Artifact framing/binding/conversion | affected contract tests; real artifact when semantics require it            |
+| CUDA mathematics                    | independent oracle at relevant shapes and route boundaries                  |
+| Memory or lifetime                  | affected execution; sanitizer for a concrete lifetime question              |
+| Performance                         | measurement at the claimed scope; profiling only for unresolved attribution |
+| Serving                             | affected schema tests and observable request/stream behavior                |
 
 Record the target, relevant hardware/toolchain, workload or command, and summarized result needed
 to interpret a material claim. Hashes, clean worktrees, full command transcripts, raw report
@@ -299,16 +317,16 @@ statement is individually true. For every implementation task:
 
 Read the authority relevant to the current decision; this is not a mandatory reading list.
 
-| Decision | Entry point |
-|---|---|
-| Engineering rules for every change: lossless, families, platforms, defaults, measurements, docs, tests | `CONTRIBUTING.md` |
-| Product capabilities and exact commands | `README.md`, executable `--help`; `docs/cli.md`, `docs/serving.md`, `docs/perplexity.md` |
-| Execution, model/runtime ownership, scheduling, transactions, graphs | `docs/maintainer/engine-architecture.md` |
-| Context resources, checkpoints, replicas; physical KV | `docs/maintainer/resource-scheduling-and-context-cache.md`; `docs/maintainer/paged-kv-cache.md` |
-| Artifact, layout, codec, conversion, or model mathematics | model/artifact references and conversion guide linked from `docs/README.md` |
-| Op contracts, implementation ownership, numerical/performance qualification | `docs/maintainer/op-development.md` |
-| Test/benchmark commands and published performance | `tests/README.md`, `bench/README.md`, `docs/performance.md` |
-| In-tree C++ interface | `include/ninfer/engine.h`; types in the headers `include/ninfer/types.h` lists |
+| Decision                                                                                               | Entry point                                                                                     |
+| ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| Engineering rules for every change: lossless, families, platforms, defaults, measurements, docs, tests | `CONTRIBUTING.md`                                                                               |
+| Product capabilities and exact commands                                                                | `README.md`, executable `--help`; `docs/cli.md`, `docs/serving.md`, `docs/perplexity.md`        |
+| Execution, model/runtime ownership, scheduling, transactions, graphs                                   | `docs/maintainer/engine-architecture.md`                                                        |
+| Context resources, checkpoints, replicas; physical KV                                                  | `docs/maintainer/resource-scheduling-and-context-cache.md`; `docs/maintainer/paged-kv-cache.md` |
+| Artifact, layout, codec, conversion, or model mathematics                                              | model/artifact references and conversion guide linked from `docs/README.md`                     |
+| Op contracts, implementation ownership, numerical/performance qualification                            | `docs/maintainer/op-development.md`                                                             |
+| Test/benchmark commands and published performance                                                      | `tests/README.md`, `bench/README.md`, `docs/performance.md`                                     |
+| In-tree C++ interface                                                                                  | `include/ninfer/engine.h`; types in the headers `include/ninfer/types.h` lists                  |
 
 [Documentation map](docs/README.md) routes to narrower authorities when needed.
 
@@ -335,3 +353,23 @@ Create commits only when requested. Commit subjects follow the
 [tests and tooling rules](CONTRIBUTING.md#tests-and-tooling).
 
 For every commit, follow the [orchestrator attribution rule](.agents/commits.md).
+
+## Local task references
+
+Before editing, read the [local workflow](.agents/workflow.md). When selecting
+tests or evaluating a change, read the [validation guide](.agents/validation.md).
+After changing these references, run the [guidance check](.agents/check.sh)
+with `bash .agents/check.sh`.
+
+Read only the guides that apply to the task. The project contracts above take
+precedence over the book summaries.
+
+- For substantial code or test redesign, read [Clean Code](.agents/books/clean-code.mini.md).
+- For interfaces and module boundaries, read [A Philosophy of Software Design](.agents/books/a-philosophy-of-software-design.mini.md).
+- For dependency direction and ownership, read [Clean Architecture](.agents/books/clean-architecture.mini.md).
+- For debugging, automation or shared state, read [The Pragmatic Programmer](.agents/books/the-pragmatic-programmer.mini.md).
+- For cache identity, checkpoint publication or persistence, read [Designing Data-Intensive Applications](.agents/books/designing-data-intensive-applications.mini.md).
+- For service failures, resource limits or recovery, read [Release It!](.agents/books/release-it.mini.md).
+- Before restructuring code without changing behavior, read [Refactoring](.agents/books/refactoring.mini.md).
+
+Keep the [MIT attribution and license](.agents/books/LICENSE).
