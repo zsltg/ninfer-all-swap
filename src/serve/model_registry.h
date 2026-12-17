@@ -215,21 +215,21 @@ public:
         const auto mem = service_->memory_summary();
         return ninfer::runtime::build_sleep_transition(
             mem, service_->residency(), service_->load_summary().pinned_weight_bytes,
-            mem.host_ngram_bytes);
+            mem.host_ngram_bytes, service_->options().suspend);
     }
 
     [[nodiscard]] ninfer::TransitionMemoryEstimate wake_transition() const override {
         const auto mem = service_->memory_summary();
         return ninfer::runtime::build_wake_transition(
             mem, service_->residency(), service_->load_summary().pinned_weight_bytes,
-            mem.host_ngram_bytes);
+            mem.host_ngram_bytes, service_->options().suspend);
     }
 
     [[nodiscard]] ninfer::TransitionMemoryEstimate unload_transition() const override {
         const auto mem = service_->memory_summary();
         return ninfer::runtime::build_unload_transition(
             mem, service_->residency(), service_->load_summary().pinned_weight_bytes,
-            mem.host_ngram_bytes);
+            mem.host_ngram_bytes, service_->options().suspend);
     }
 
     void prepare_sleeping_eviction() override { service_->stop_for_eviction(); }
@@ -459,6 +459,8 @@ private:
     std::optional<std::size_t> eviction_owner_;
     // Active drain reservation owned by at most one blocked waiter at a time.
     std::optional<DrainReservation> drain_reservation_;
+    // Startup group indices protected from eviction/elastic-blocking while load_startup_models runs.
+    std::set<std::size_t> startup_protected_;
     std::uint64_t loads_total_            = 0;
     std::uint64_t wakes_total_            = 0;
     std::uint64_t load_failures_total_    = 0;

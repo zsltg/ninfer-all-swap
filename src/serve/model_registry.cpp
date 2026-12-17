@@ -24,6 +24,13 @@ std::uint64_t sat_add(std::uint64_t a, std::uint64_t b) noexcept {
     return b > max - a ? max : a + b;
 }
 
+template <class Options>
+std::uint64_t explicit_model_ram_headroom(const Options& options) noexcept {
+    return options.context_cache.host_cache_reserve_explicit
+               ? static_cast<std::uint64_t>(options.context_cache.host_cache_reserve_bytes)
+               : 0ULL;
+}
+
 std::string format_mib(std::uint64_t bytes) {
     const std::uint64_t mib = (bytes + kMiB - 1) / kMiB;
     return std::to_string(mib) + " MiB";
@@ -476,7 +483,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                 ninfer::runtime::unbacked_commitment_bytes(slot.guaranteed_pinned_peak,
                                                            backing.pinned_bytes));
             max_ram_headroom = std::max<std::uint64_t>(
-                max_ram_headroom, slot.definition.options.context_cache.host_cache_reserve_bytes);
+                max_ram_headroom, explicit_model_ram_headroom(slot.definition.options));
         }
 
         // Deduct outstanding in-flight load/wake reservations. For waking models with an existing
@@ -798,6 +805,12 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                         : 0ULL;
             }
             std::vector<std::string> held_blockers;
+            std::map<int, std::uint64_t> remaining_dev_hr;
+            std::uint64_t remaining_ram_hr = self->model_ram_headroom;
+            for (const auto& d : self->device_demands) {
+                remaining_dev_hr[d.device] =
+                    std::max(remaining_dev_hr[d.device], self->model_vram_headroom);
+            }
             for (std::size_t i = 0; i < models_.size(); ++i) {
                 if (i == keep) { continue; }
                 const Slot& slot = models_[i];
@@ -807,6 +820,16 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                 }
                 if (slot.state == ModelState::Sleeping && slot.held) {
                     held_blockers.push_back(slot.definition.id);
+                    remaining_ram_hr = std::max(remaining_ram_hr,
+                                                explicit_model_ram_headroom(slot.definition.options));
+                    const std::uint64_t m_hr =
+                        slot.definition.options.kv_capacity.mode == ninfer::KvCapacityMode::Automatic
+                            ? slot.definition.options.kv_capacity.automatic_headroom_bytes
+                            : 0ULL;
+                    for (const auto& peak : slot.guaranteed_device_peaks) {
+                        remaining_dev_hr[peak.device] =
+                            std::max(remaining_dev_hr[peak.device], m_hr);
+                    }
                     continue;
                 }
                 const auto u = slot.service->unload_transition();
@@ -851,6 +874,17 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                         ? max_host.pending_unbacked.pinned_bytes - unb_pin
                         : 0ULL;
             }
+            // Recalculate effective headroom for only the models that would remain after eviction.
+            for (auto& d : max_dev) {
+                const auto it             = remaining_dev_hr.find(d.device);
+                const std::uint64_t m_hr  = it != remaining_dev_hr.end() ? it->second : 0ULL;
+                d.headroom_bytes          = ninfer::runtime::effective_headroom_bytes(
+                    policy_.vram_reserve_bytes, ninfer::runtime::kDefaultRouterDeviceHeadroomBytes,
+                    m_hr);
+            }
+            max_host.headroom_bytes = ninfer::runtime::effective_headroom_bytes(
+                policy_.ram_reserve_bytes, ninfer::runtime::kDefaultRouterHostHeadroomBytes,
+                remaining_ram_hr);
             const auto ceiling_res = ninfer::runtime::assess_memory_admission(
                 max_dev, max_host, self->device_demands, self->min_host_demand);
             if (!ceiling_res.admitted()) {
@@ -934,6 +968,14 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
             if (unloaded) {
                 if (ram_deficit > 0 && trans.released_ram_bytes > 0) { return true; }
                 if (pin_deficit > 0 && trans.released_pinned_bytes > 0) { return true; }
+                // Unloading a model that carries a larger explicit reserve than the router reserve
+                // also reduces the effective headroom on that resource.
+                if (ram_deficit > 0 &&
+                    explicit_model_ram_headroom(slot.definition.options) >=
+                        self_host_budget.headroom_bytes &&
+                    self_host_budget.headroom_bytes > self->model_ram_headroom) {
+                    return true;
+                }
             }
             return false;
         };
@@ -953,7 +995,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
             for (std::size_t i = 0; i < models_.size(); ++i) {
                 const Slot& slot = models_[i];
                 if (i == keep || slot.state != ModelState::Sleeping || slot.held ||
-                    slot.requests != 0) {
+                    slot.requests != 0 || slot.load_attempt != nullptr) {
                     continue;
                 }
                 if (!reduces_deficit(i, true)) { continue; }
@@ -1087,6 +1129,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                     continue;
                 }
                 if (slot.state == ModelState::Sleeping && slot.held) { continue; }
+                if (startup_protected_.contains(i)) { continue; }
                 const auto u = slot.service->unload_transition();
                 if ((ram_deficit > 0 && u.released_ram_bytes > 0) ||
                     (pin_deficit > 0 && u.released_pinned_bytes > 0)) {
@@ -1116,15 +1159,25 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
 
         // 3. No idle victim covers the remaining deficit: after switch_after, reserve existing
         // free headroom + drain the smallest eligible LRU prefix of busy models that covers it.
+        // Re-enter while we own drain_reservation_ so staggered hold_min expirations can mark
+        // additional busy victims after an earlier victim drains and unloads.
         const Clock::time_point now = Clock::now();
         Clock::time_point wake      = deadline;
-        if (policy_.switch_after.count() > 0 && !drain_reservation_) {
+        if (policy_.switch_after.count() > 0 &&
+            (!drain_reservation_ || drain_reservation_->owner == keep)) {
+            if (drain_reservation_ && drain_reservation_->owner == keep) {
+                std::erase_if(drain_reservation_->victims, [&](std::size_t idx) {
+                    return models_[idx].state != ModelState::Loaded;
+                });
+            }
             if (now >= switch_at) {
                 std::vector<std::size_t> candidates;
                 Clock::time_point held_until = deadline;
                 for (std::size_t i = 0; i < models_.size(); ++i) {
                     const Slot& slot = models_[i];
-                    if (i == keep || slot.state != ModelState::Loaded) { continue; }
+                    if (i == keep || slot.state != ModelState::Loaded || slot.draining) {
+                        continue;
+                    }
                     if (!reduces_deficit(i, true)) { continue; }
                     const Clock::time_point free_at = slot.loaded_at + policy_.hold_min;
                     if (free_at > now) {
@@ -1142,15 +1195,42 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                     std::uint64_t rem_pin                = pin_deficit;
                     bool rem_count                       = count_deficit;
 
-                    DrainReservation res;
+                    // Account for any already-draining victims owned by this reservation.
+                    DrainReservation res =
+                        (drain_reservation_ && drain_reservation_->owner == keep)
+                            ? *drain_reservation_
+                            : DrainReservation{};
                     res.owner = keep;
                     for (const auto& d : self->device_demands) {
                         res.reserved_device_bytes[d.device] = d.additional_peak_bytes;
                     }
                     res.reserved_ram_bytes    = self->host_demand.ram_bytes;
                     res.reserved_pinned_bytes = self->host_demand.pinned_bytes;
+                    for (const std::size_t existing : res.victims) {
+                        if (models_[existing].state != ModelState::Loaded ||
+                            !models_[existing].service) {
+                            continue;
+                        }
+                        const auto u = models_[existing].service->unload_transition();
+                        rem_count    = false;
+                        for (auto& [dev, def] : rem_dev) {
+                            const std::uint64_t rel = device_bytes_for(u.released_devices, dev);
+                            def                     = def > rel ? def - rel : 0ULL;
+                        }
+                        rem_ram = rem_ram > u.released_ram_bytes ? rem_ram - u.released_ram_bytes
+                                                                 : 0ULL;
+                        rem_pin = rem_pin > u.released_pinned_bytes
+                                      ? rem_pin - u.released_pinned_bytes
+                                      : 0ULL;
+                    }
 
+                    bool added_victim = false;
                     for (const std::size_t idx : candidates) {
+                        const bool all_covered_before =
+                            !rem_count && rem_ram == 0 && rem_pin == 0 &&
+                            std::all_of(rem_dev.begin(), rem_dev.end(),
+                                        [](const auto& kv) { return kv.second == 0; });
+                        if (all_covered_before) { break; }
                         const auto u = models_[idx].service->unload_transition();
                         bool useful  = rem_count;
                         for (auto& [dev, def] : rem_dev) {
@@ -1173,19 +1253,15 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                                           : 0ULL;
                         }
                         if (useful) {
-                            rem_count                = false;
-                            models_[idx].draining    = true;
+                            added_victim          = true;
+                            rem_count             = false;
+                            models_[idx].draining = true;
                             res.victims.push_back(idx);
                             drained.victims.push_back(idx);
                             publish_locked(idx);
                         }
-                        const bool all_covered =
-                            !rem_count && rem_ram == 0 && rem_pin == 0 &&
-                            std::all_of(rem_dev.begin(), rem_dev.end(),
-                                        [](const auto& kv) { return kv.second == 0; });
-                        if (all_covered) { break; }
                     }
-                    if (!res.victims.empty()) {
+                    if (added_victim) {
                         drain_reservation_ = std::move(res);
                         continue;
                     }
@@ -1330,17 +1406,31 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                 entry.model_vram_headroom =
                     cold_estimate->resolved_options.kv_capacity.automatic_headroom_bytes;
             }
-            entry.model_ram_headroom =
-                cold_estimate->resolved_options.context_cache.host_cache_reserve_bytes;
+            entry.model_ram_headroom = explicit_model_ram_headroom(cold_estimate->resolved_options);
         } else if (wake_transition) {
+            // Reserve the larger of restoration bytes and the full unbacked guaranteed steady
+            // footprint on each device so waking a model with future growth never over-commits.
+            std::map<int, std::uint64_t> wake_dev;
             for (const auto& d : wake_transition->additional_peak_devices) {
-                entry.device_demands.push_back(
-                    {.device = d.device, .additional_peak_bytes = d.budget_bytes});
+                wake_dev[d.device] = std::max(wake_dev[d.device], d.budget_bytes);
+            }
+            if (models_[index].service) {
+                const auto backing = models_[index].service->current_backing();
+                for (const auto& peak : models_[index].guaranteed_device_peaks) {
+                    const std::uint64_t backed = device_bytes_for(backing.devices, peak.device);
+                    const std::uint64_t needed =
+                        ninfer::runtime::unbacked_commitment_bytes(peak.budget_bytes, backed);
+                    wake_dev[peak.device] = std::max(wake_dev[peak.device], needed);
+                }
+            }
+            for (const auto& [dev, bytes] : wake_dev) {
+                entry.device_demands.push_back({.device = dev, .additional_peak_bytes = bytes});
             }
             entry.host_demand = {
                 .ram_bytes    = wake_transition->additional_peak_ram_bytes,
                 .pinned_bytes = wake_transition->additional_peak_pinned_bytes};
-            entry.min_host_demand = entry.host_demand;
+            entry.min_host_demand    = entry.host_demand;
+            entry.model_ram_headroom = explicit_model_ram_headroom(definition.options);
         }
 
         const auto attempt = owned_attempt ? owned_attempt : std::make_shared<LoadAttempt>();
@@ -1403,6 +1493,14 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             throw;
         }
         erase_admission();
+
+        // If a queued wake's sleeping service was unloaded while waiting, discard the wake
+        // reservation and repeat cold estimation + admission under the same LoadAttempt.
+        if (waking_initial &&
+            (models_[index].state != ModelState::Sleeping || !models_[index].service)) {
+            release_active_load_locked(index);
+            continue;
+        }
 
         const bool waking           = models_[index].state == ModelState::Sleeping;
         models_[index].state        = ModelState::Loading;
@@ -1481,7 +1579,8 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                         if (i == index) { continue; }
                         const Slot& other = models_[i];
                         if ((other.state == ModelState::Loaded ||
-                             (other.state == ModelState::Sleeping && !other.held)) &&
+                             (other.state == ModelState::Sleeping && !other.held &&
+                              other.load_attempt == nullptr)) &&
                             other.requests == 0 && oom_victim_releases(i)) {
                             if (!victim || other.last_used < models_[*victim].last_used) {
                                 victim = i;
@@ -1814,14 +1913,27 @@ void ModelRegistry::load_startup_models() {
     }
     // Pre-check that the whole startup group fits together before loading the first model.
     if (memory_routing_active() && !startup.empty()) {
-        const bool parallel_startup = concurrent_loading_enabled() && startup.size() > 1;
+        // Match runtime concurrency rules:
+        // - Sequential (concurrency == 1): at most 1 transient peak at a time on devices and host.
+        // - Auto concurrency: same-GPU loads serialize (at most 1 transient peak per GPU), while
+        //   disjoint-GPU loads can overlap in host RAM.
+        // - Fixed concurrency N: at most min(N, group_size) transient peaks can overlap.
+        const std::size_t host_overlap =
+            !concurrent_loading_enabled() ? 1
+            : policy_.load_concurrency_auto ? startup.size()
+                                            : std::min<std::size_t>(policy_.load_concurrency, startup.size());
+        const std::size_t dev_overlap =
+            (!concurrent_loading_enabled() || policy_.load_concurrency_auto)
+                ? 1
+                : std::min<std::size_t>(policy_.load_concurrency, startup.size());
+
         std::map<int, std::uint64_t> steady_dev;
-        std::map<int, std::uint64_t> peak_dev;
+        std::map<int, std::vector<std::uint64_t>> dev_transients;
         std::map<int, std::uint64_t> max_dev_model_hr;
         std::uint64_t steady_ram       = 0;
-        std::uint64_t peak_ram         = 0;
         std::uint64_t steady_pinned    = 0;
-        std::uint64_t peak_pinned      = 0;
+        std::vector<std::uint64_t> ram_transients;
+        std::vector<std::uint64_t> pin_transients;
         std::uint64_t max_ram_model_hr = 0;
         std::set<int> all_devs;
         for (const auto& [_, def] : startup) {
@@ -1831,20 +1943,15 @@ void ModelRegistry::load_startup_models() {
                 def.options.kv_capacity.mode == ninfer::KvCapacityMode::Automatic
                     ? def.options.kv_capacity.automatic_headroom_bytes
                     : 0ULL;
-            max_ram_model_hr = std::max<std::uint64_t>(
-                max_ram_model_hr, def.options.context_cache.host_cache_reserve_bytes);
+            max_ram_model_hr =
+                std::max<std::uint64_t>(max_ram_model_hr, explicit_model_ram_headroom(def.options));
             for (const auto& d : est.devices) {
                 all_devs.insert(d.device);
-                max_dev_model_hr[d.device] =
-                    std::max(max_dev_model_hr[d.device], model_dev_hr);
-                if (parallel_startup) {
-                    peak_dev[d.device] = sat_add(peak_dev[d.device], d.peak_bytes);
-                } else {
-                    peak_dev[d.device] =
-                        std::max(peak_dev[d.device], sat_add(steady_dev[d.device], d.peak_bytes));
-                }
+                max_dev_model_hr[d.device] = std::max(max_dev_model_hr[d.device], model_dev_hr);
                 const std::uint64_t steady = d.steady_bytes > 0 ? d.steady_bytes : d.peak_bytes;
+                const std::uint64_t trans  = d.peak_bytes > steady ? d.peak_bytes - steady : 0ULL;
                 steady_dev[d.device]       = sat_add(steady_dev[d.device], steady);
+                dev_transients[d.device].push_back(trans);
             }
             const std::uint64_t min_peak_ram =
                 est.host.peak_ram_bytes > est.host.elastic_ram_bytes
@@ -1868,15 +1975,26 @@ void ModelRegistry::load_startup_models() {
                 raw_steady_pin > est.host.elastic_pinned_bytes
                     ? raw_steady_pin - est.host.elastic_pinned_bytes
                     : 0ULL;
-            if (parallel_startup) {
-                peak_ram    = sat_add(peak_ram, min_peak_ram);
-                peak_pinned = sat_add(peak_pinned, min_peak_pin);
-            } else {
-                peak_ram    = std::max(peak_ram, sat_add(steady_ram, min_peak_ram));
-                peak_pinned = std::max(peak_pinned, sat_add(steady_pinned, min_peak_pin));
-            }
             steady_ram    = sat_add(steady_ram, min_steady_ram);
             steady_pinned = sat_add(steady_pinned, min_steady_pin);
+            ram_transients.push_back(
+                min_peak_ram > min_steady_ram ? min_peak_ram - min_steady_ram : 0ULL);
+            pin_transients.push_back(
+                min_peak_pin > min_steady_pin ? min_peak_pin - min_steady_pin : 0ULL);
+        }
+        const auto sum_top_k = [](std::vector<std::uint64_t>& vals, std::size_t k) {
+            std::sort(vals.begin(), vals.end(), std::greater<std::uint64_t>());
+            std::uint64_t total = 0;
+            for (std::size_t i = 0; i < std::min(k, vals.size()); ++i) {
+                total = sat_add(total, vals[i]);
+            }
+            return total;
+        };
+        const std::uint64_t peak_ram    = sat_add(steady_ram, sum_top_k(ram_transients, host_overlap));
+        const std::uint64_t peak_pinned = sat_add(steady_pinned, sum_top_k(pin_transients, host_overlap));
+        std::map<int, std::uint64_t> peak_dev;
+        for (const int dev : all_devs) {
+            peak_dev[dev] = sat_add(steady_dev[dev], sum_top_k(dev_transients[dev], dev_overlap));
         }
         const std::vector<int> dev_list(all_devs.begin(), all_devs.end());
         const SystemMemorySample sample = memory_hooks_.probe(dev_list);
@@ -1909,6 +2027,22 @@ void ModelRegistry::load_startup_models() {
             throw ModelInsufficientMemory(format_refusal("startup group", check, {}));
         }
     }
+
+    // Protect startup group members from blocking each other's elastic host admission while
+    // startup holds their request leases until the whole group finishes loading.
+    struct StartupProtectionGuard {
+        ModelRegistry& reg;
+        explicit StartupProtectionGuard(ModelRegistry& r,
+                                        const std::vector<std::pair<std::size_t, ModelDefinition>>& s)
+            : reg(r) {
+            std::lock_guard lock(reg.mutex_);
+            for (const auto& [idx, _] : s) { reg.startup_protected_.insert(idx); }
+        }
+        ~StartupProtectionGuard() {
+            std::lock_guard lock(reg.mutex_);
+            reg.startup_protected_.clear();
+        }
+    } startup_guard(*this, startup);
 
     // Keep earlier models out of idle expiry until the last warmup finishes.
     std::vector<Lease> group;
@@ -1977,6 +2111,15 @@ void ModelRegistry::idle_loop() {
                     (void)unload_locked(lock, index, "engine_failed");
                     eviction_owner_.reset();
                     changed_.notify_all();
+                } else if ((slot.state == ModelState::Loaded ||
+                            (slot.state == ModelState::Sleeping && !slot.held)) &&
+                           policy_.unload_idle.count() > 0 && idle >= policy_.unload_idle) {
+                    // An expired unload timer takes priority over sleep_idle so a denied sleep
+                    // under tight RAM never blocks idle unloading (while preserving manual holds).
+                    eviction_owner_ = index;
+                    (void)unload_locked(lock, index, "idle");
+                    eviction_owner_.reset();
+                    changed_.notify_all();
                 } else if (slot.state == ModelState::Loaded && policy_.sleep_idle.count() > 0 &&
                            idle >= policy_.sleep_idle && slot.service->suspendable()) {
                     bool host_allows_sleep = true;
@@ -1986,10 +2129,10 @@ void ModelRegistry::idle_loop() {
                             sleep_t.additional_peak_pinned_bytes > 0) {
                             // Sample resident host backing before probing live free RAM, and apply
                             // the same pending commitments and maximum model headroom as admission.
-                            std::uint64_t pending_ram      = 0;
-                            std::uint64_t pending_pinned   = 0;
+                            std::uint64_t pending_ram    = 0;
+                            std::uint64_t pending_pinned = 0;
                             std::uint64_t max_ram_headroom =
-                                slot.definition.options.context_cache.host_cache_reserve_bytes;
+                                explicit_model_ram_headroom(slot.definition.options);
                             for (const Slot& other : models_) {
                                 if (!other.service ||
                                     (other.state != ModelState::Loaded &&
@@ -2007,7 +2150,7 @@ void ModelRegistry::idle_loop() {
                                         other.guaranteed_pinned_peak, backing.pinned_bytes));
                                 max_ram_headroom = std::max<std::uint64_t>(
                                     max_ram_headroom,
-                                    other.definition.options.context_cache.host_cache_reserve_bytes);
+                                    explicit_model_ram_headroom(other.definition.options));
                             }
                             const SystemMemorySample sample =
                                 memory_hooks_.probe(all_tracked_devices_locked());
@@ -2039,13 +2182,6 @@ void ModelRegistry::idle_loop() {
                         eviction_owner_.reset();
                         changed_.notify_all();
                     }
-                } else if ((slot.state == ModelState::Loaded ||
-                            (slot.state == ModelState::Sleeping && !slot.held)) &&
-                           policy_.unload_idle.count() > 0 && idle >= policy_.unload_idle) {
-                    eviction_owner_ = index;
-                    (void)unload_locked(lock, index, "idle");
-                    eviction_owner_.reset();
-                    changed_.notify_all();
                 }
             } catch (...) {
                 eviction_owner_.reset();

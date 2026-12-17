@@ -2266,7 +2266,8 @@ void review_followup_regressions() {
         };
         ModelDefinition sleeper_def = model("sleeper");
         ModelDefinition high_hr_def = model("high_hr");
-        high_hr_def.options.context_cache.host_cache_reserve_bytes = 6 * kGiB;
+        high_hr_def.options.context_cache.host_cache_reserve_bytes    = 6 * kGiB;
+        high_hr_def.options.context_cache.host_cache_reserve_explicit = true;
         RegistryPolicy policy;
         policy.models_max   = 0;
         policy.memory_aware = true;
@@ -2384,6 +2385,199 @@ void review_followup_regressions() {
         t2.join();
         expect(failures_seen == 2 && oom_attempts == 2 && reg.metrics().oom_recoveries_total == 1,
                "concurrent waiters share one OOM retry without spawning extra OOM evictions");
+    }
+
+    // 8. Astra #2: Wake reserves max(restoration, guaranteed_steady - current_backing) so a waking
+    // model with unbacked future growth cannot over-commit VRAM beside a busy model.
+    {
+        SimMemory mem;
+        mem.free_vram[0] = 11 * kGiB; // 10 GiB usable after 1 GiB reserve
+        mem.free_ram     = 64 * kGiB;
+        Journal journal;
+        const std::map<std::string, SimModelSpec> specs{
+            {"a",
+             {.device             = 0,
+              .vram_bytes         = 9 * kGiB,
+              .initial_vram_bytes = 1 * kGiB, // 8 GiB unbacked future growth
+              .ram_bytes          = 1 * kGiB,
+              .suspendable        = true,
+              .snapshot_bytes     = 1 * kGiB}},
+            {"b", {.device = 0, .vram_bytes = 5 * kGiB, .ram_bytes = 1 * kGiB}},
+        };
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        policy.room_timeout = std::chrono::seconds(1);
+        ModelRegistry reg(
+            {model("a"), model("b")}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        { auto la = reg.acquire("a"); }
+        reg.sleep("a", false, false);
+        auto keep_b = reg.acquire("b"); // 5 GiB busy; 5 GiB usable remains, A guarantees 9 GiB
+        bool timed_out = false;
+        try {
+            (void)reg.acquire("a");
+        } catch (const ModelRoomTimeout&) { timed_out = true; }
+        expect(timed_out, "waking A with 9 GiB guarantee waits while B holds 5 GiB on 10 GiB GPU");
+    }
+
+    // 9. Astra #7: Startup group with elastic host memory B loads cleanly alongside startup model A.
+    {
+        SimMemory mem;
+        mem.free_vram[0] = 24 * kGiB;
+        mem.free_ram     = 10 * kGiB; // 7 GiB usable after 3 GiB reserve
+        Journal journal;
+        const std::map<std::string, SimModelSpec> specs{
+            {"sa", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 1 * kGiB}},
+            {"sb", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 1 * kGiB}},
+        };
+        const auto elastic_est = [&](const ModelDefinition& def,
+                                     const std::optional<ninfer::EngineMemoryBudget>&) {
+            ninfer::LoadMemoryEstimate est = sim_estimator(specs)(def, std::nullopt);
+            if (def.id == "sb") {
+                est.host.steady_ram_bytes     = 7 * kGiB;
+                est.host.peak_ram_bytes       = 7 * kGiB;
+                est.host.elastic_ram_bytes    = 6 * kGiB;
+                est.load_transition           = ninfer::runtime::build_load_transition(est.devices, est.host);
+            }
+            return est;
+        };
+        ModelDefinition sa = model("sa");
+        ModelDefinition sb = model("sb");
+        sa.load_on_startup = true;
+        sb.load_on_startup = true;
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        policy.room_timeout = std::chrono::seconds(2);
+        ModelRegistry reg(
+            {std::move(sa), std::move(sb)}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = elastic_est});
+
+        reg.load_startup_models();
+        expect(reg.metrics().models_loaded == 2,
+               "elastic startup model B does not deadlock waiting for startup model A");
+    }
+
+    // 10. Astra #8: --models-load-concurrency auto startup pre-check serializes same-GPU peaks.
+    {
+        SimMemory mem;
+        mem.free_vram[0] = 11 * kGiB; // 10 GiB usable after 1 GiB reserve
+        mem.free_ram     = 64 * kGiB;
+        Journal journal;
+        const std::map<std::string, SimModelSpec> specs{
+            {"c1", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 1 * kGiB}},
+            {"c2", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 1 * kGiB}},
+        };
+        const auto est_fn = [&](const ModelDefinition& def,
+                                const std::optional<ninfer::EngineMemoryBudget>&) {
+            ninfer::LoadMemoryEstimate est = sim_estimator(specs)(def, std::nullopt);
+            est.devices[0].steady_bytes    = 4 * kGiB;
+            est.devices[0].peak_bytes      = 5 * kGiB + 512 * kMiB; // 9.5 GiB sequential, 11 GiB parallel
+            est.load_transition = ninfer::runtime::build_load_transition(est.devices, est.host);
+            return est;
+        };
+        ModelDefinition c1 = model("c1");
+        ModelDefinition c2 = model("c2");
+        c1.load_on_startup = true;
+        c2.load_on_startup = true;
+        RegistryPolicy policy;
+        policy.models_max            = 0;
+        policy.memory_aware          = true;
+        policy.load_concurrency_auto = true;
+        ModelRegistry reg(
+            {std::move(c1), std::move(c2)}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe = [&](const auto& devs) { return mem.probe(devs); }, .estimator = est_fn});
+
+        reg.load_startup_models();
+        expect(reg.metrics().models_loaded == 2,
+               "auto concurrency startup pre-check serializes same-GPU transient peaks");
+    }
+
+    // 11. Astra #9 & #10: Impossible-fit recalculates headroom when an evicted model carried a
+    // larger explicit reserve, and --models-ram-reserve-mib 512 is not overridden by default 3 GiB.
+    {
+        SimMemory mem;
+        mem.free_vram[0] = 24 * kGiB;
+        mem.free_ram     = 10 * kGiB;
+        Journal journal;
+        const std::map<std::string, SimModelSpec> specs{
+            {"big_hr", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 1 * kGiB}},
+            {"normal", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 4 * kGiB}},
+        };
+        ModelDefinition big_hr = model("big_hr");
+        big_hr.options.context_cache.host_cache_reserve_bytes    = 8 * kGiB;
+        big_hr.options.context_cache.host_cache_reserve_explicit = true;
+        ModelDefinition normal = model("normal");
+        RegistryPolicy policy;
+        policy.models_max        = 0;
+        policy.memory_aware      = true;
+        policy.ram_reserve_bytes = 512 * kMiB; // smaller than default 3 GiB
+        ModelRegistry reg(
+            {std::move(big_hr), std::move(normal)}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        { auto l1 = reg.acquire("big_hr"); }
+        // Evicting big_hr removes its 8 GiB explicit headroom; normal (4 GiB) fits under 512 MiB
+        // router reserve on 10 GiB RAM.
+        { auto l2 = reg.acquire("normal"); }
+        expect(reg.metrics().models_loaded == 1 && reg.metrics().evictions_total == 1,
+               "impossible-fit drops evicted model headroom and respects 512 MiB router RAM reserve");
+    }
+
+    // 12. Astra #12: Denied idle suspension still allows expired unload_idle to unload the model.
+    {
+        SimMemory mem;
+        mem.free_vram[0] = 24 * kGiB;
+        mem.free_ram     = 9 * kGiB; // 6 GiB usable after 3 GiB reserve; snapshot needs 8 GiB
+        Journal journal;
+        const std::map<std::string, SimModelSpec> specs{
+            {"big_snap",
+             {.device         = 0,
+              .vram_bytes     = 4 * kGiB,
+              .ram_bytes      = 1 * kGiB,
+              .suspendable    = true,
+              .snapshot_bytes = 8 * kGiB}},
+        };
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        policy.sleep_idle   = std::chrono::seconds(1);
+        policy.unload_idle  = std::chrono::seconds(2);
+        ModelRegistry reg(
+            {model("big_snap")}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        { auto l = reg.acquire("big_snap"); }
+        std::this_thread::sleep_for(std::chrono::milliseconds(3200));
+        expect(reg.metrics().models_loaded == 0 && reg.metrics().models_sleeping == 0 &&
+                   reg.metrics().evictions_total == 1,
+               "denied idle suspension still lets expired unload_idle unload the model");
     }
 }
 
