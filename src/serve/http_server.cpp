@@ -717,7 +717,7 @@ void HttpServer::register_routes() {
     server_.Get("/models/sse", [this](const httplib::Request& req, httplib::Response& res) {
         handle_models_sse(req, res);
     });
-    for (const char* action : {"load", "unload", "sleep"}) {
+    for (const char* action : {"load", "unload", "sleep", "plan"}) {
         register_post(std::string("/models/") + action,
                       [this, action](const httplib::Request& req, httplib::Response& res) {
                           handle_models_action(req, res, action);
@@ -1631,6 +1631,39 @@ void HttpServer::handle_models_action(const httplib::Request& req, httplib::Resp
         return;
     }
     try {
+        if (action == "plan") {
+            const AdmissionPlanPreview preview = registry_->plan(*resolved);
+            nlohmann::json actions             = nlohmann::json::array();
+            for (const AdmissionPlanAction& step : preview.actions) {
+                actions.push_back({{"model", step.model}, {"action", step.action}});
+            }
+            nlohmann::json rem_vram = nlohmann::json::object();
+            for (const auto& [dev, bytes] : preview.remaining_vram_bytes) {
+                rem_vram[std::to_string(dev)] = bytes;
+            }
+            nlohmann::json out = {
+                {"model", preview.model},
+                {"fits", preview.fits},
+                {"already_loaded", preview.already_loaded},
+                {"requires_eviction", preview.requires_eviction},
+                {"actions", std::move(actions)},
+                {"remaining_vram_bytes", std::move(rem_vram)},
+                {"remaining_ram_bytes", preview.remaining_ram_bytes
+                                            ? nlohmann::json(*preview.remaining_ram_bytes)
+                                            : nlohmann::json(nullptr)},
+                {"remaining_pinned_bytes", preview.remaining_pinned_bytes
+                                               ? nlohmann::json(*preview.remaining_pinned_bytes)
+                                               : nlohmann::json(nullptr)},
+                {"note", preview.note},
+            };
+            if (!preview.blocked_resource.empty()) {
+                out["blocked"] = {{"resource", preview.blocked_resource},
+                                  {"missing_bytes", preview.blocked_missing_bytes}};
+            }
+            res.status = 200;
+            res.set_content(out.dump(), "application/json");
+            return;
+        }
         if (action == "load") {
             registry_->load(*resolved);
         } else if (action == "unload") {

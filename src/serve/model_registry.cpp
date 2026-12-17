@@ -2339,6 +2339,402 @@ RouterMetricsSnapshot ModelRegistry::metrics() const {
     return out;
 }
 
+AdmissionPlanPreview ModelRegistry::plan(std::string_view model) const {
+    struct PureVictimSnapshot {
+        std::size_t index = 0;
+        std::string id;
+        ModelState state  = ModelState::Unloaded;
+        bool held         = false;
+        bool busy         = false;
+        bool suspendable  = false;
+        Clock::time_point last_used{};
+        ninfer::TransitionMemoryEstimate sleep_trans;
+        ninfer::TransitionMemoryEstimate unload_trans;
+        std::vector<ninfer::DeviceMemoryCeiling> guaranteed_device_peaks;
+        std::uint64_t guaranteed_ram_peak    = 0;
+        std::uint64_t guaranteed_pinned_peak = 0;
+        ninfer::CurrentBackingSnapshot backing;
+        std::uint64_t model_dev_hr = 0;
+        std::uint64_t model_ram_hr = 0;
+    };
+
+    std::size_t target_index = 0;
+    ModelDefinition target_def;
+    ModelState target_state = ModelState::Unloaded;
+    bool target_waking      = false;
+    std::optional<ninfer::TransitionMemoryEstimate> wake_trans;
+    std::optional<ninfer::LoadMemoryEstimate> cached_est;
+    std::string cached_key;
+    std::vector<ninfer::DeviceMemoryCeiling> target_guaranteed_devs;
+    ninfer::CurrentBackingSnapshot target_backing;
+    {
+        std::lock_guard lock(mutex_);
+        target_index = require_locked(model);
+        const Slot& s = models_[target_index];
+        target_def    = s.definition;
+        target_state  = s.state;
+        target_waking = (s.state == ModelState::Sleeping && s.service != nullptr);
+        if (target_waking) {
+            wake_trans             = s.service->wake_transition();
+            target_guaranteed_devs = s.guaranteed_device_peaks;
+            target_backing         = s.service->current_backing();
+        } else {
+            cached_est = s.last_estimate;
+            cached_key = s.estimate_cache_key;
+        }
+    }
+
+    AdmissionPlanPreview preview;
+    preview.model = target_def.id;
+
+    if (target_state == ModelState::Loaded) {
+        preview.fits           = true;
+        preview.already_loaded = true;
+        return preview;
+    }
+
+    // Estimate outside the registry lock when no cached estimate matches.
+    std::optional<ninfer::LoadMemoryEstimate> cold_est;
+    if (!target_waking && memory_routing_active()) {
+        const std::string key = compute_estimate_cache_key(target_def);
+        if (cached_est && cached_key == key) {
+            cold_est = *cached_est;
+        } else {
+            cold_est = memory_hooks_.estimator(target_def, std::nullopt);
+        }
+    }
+
+    // Capture an immutable snapshot of all slots, budgets, and candidate demands under mutex_.
+    std::vector<ninfer::runtime::DeviceMemoryDemand> dev_demands;
+    ninfer::runtime::HostMemoryFootprint host_demand;
+    std::uint64_t self_dev_hr = 0;
+    std::uint64_t self_ram_hr = 0;
+    std::vector<int> devices;
+    std::vector<PureVictimSnapshot> victims;
+    std::size_t loaded_count = 0;
+    SystemMemorySample sample;
+
+    {
+        std::lock_guard lock(mutex_);
+        if (cold_est) {
+            peak_observations_.apply(*cold_est);
+            for (const auto& d : cold_est->devices) {
+                dev_demands.push_back({.device = d.device, .additional_peak_bytes = d.peak_bytes});
+            }
+            host_demand = {.ram_bytes    = cold_est->host.peak_ram_bytes,
+                           .pinned_bytes = cold_est->host.peak_pinned_bytes};
+            if (cold_est->resolved_options.kv_capacity.mode == ninfer::KvCapacityMode::Automatic) {
+                self_dev_hr = cold_est->resolved_options.kv_capacity.automatic_headroom_bytes;
+            }
+            self_ram_hr = explicit_model_ram_headroom(cold_est->resolved_options);
+        } else if (wake_trans) {
+            std::map<int, std::uint64_t> wake_dev;
+            for (const auto& d : wake_trans->additional_peak_devices) {
+                wake_dev[d.device] = std::max(wake_dev[d.device], d.budget_bytes);
+            }
+            for (const auto& peak : target_guaranteed_devs) {
+                const std::uint64_t backed = device_bytes_for(target_backing.devices, peak.device);
+                wake_dev[peak.device]      = std::max(
+                    wake_dev[peak.device],
+                    ninfer::runtime::unbacked_commitment_bytes(peak.budget_bytes, backed));
+            }
+            for (const auto& [dev, bytes] : wake_dev) {
+                dev_demands.push_back({.device = dev, .additional_peak_bytes = bytes});
+            }
+            host_demand = {.ram_bytes    = wake_trans->additional_peak_ram_bytes,
+                           .pinned_bytes = wake_trans->additional_peak_pinned_bytes};
+            self_ram_hr = explicit_model_ram_headroom(target_def.options);
+        }
+
+        std::set<int> dev_set;
+        for (const int d : all_tracked_devices_locked()) { dev_set.insert(d); }
+        for (const auto& d : dev_demands) { dev_set.insert(d.device); }
+        devices.assign(dev_set.begin(), dev_set.end());
+
+        loaded_count = loaded_count_locked();
+        for (std::size_t i = 0; i < models_.size(); ++i) {
+            const Slot& slot = models_[i];
+            if (!slot.service ||
+                (slot.state != ModelState::Loaded && slot.state != ModelState::Sleeping)) {
+                continue;
+            }
+            PureVictimSnapshot v;
+            v.index                   = i;
+            v.id                      = slot.definition.id;
+            v.state                   = slot.state;
+            v.held                    = slot.held;
+            v.busy                    = slot.requests != 0;
+            v.suspendable             = slot.service->suspendable();
+            v.last_used               = slot.last_used;
+            v.sleep_trans             = slot.service->sleep_transition();
+            v.unload_trans            = slot.service->unload_transition();
+            v.guaranteed_device_peaks = slot.guaranteed_device_peaks;
+            v.guaranteed_ram_peak     = slot.guaranteed_ram_peak;
+            v.guaranteed_pinned_peak  = slot.guaranteed_pinned_peak;
+            v.backing                 = slot.service->current_backing();
+            v.model_dev_hr =
+                slot.definition.options.kv_capacity.mode == ninfer::KvCapacityMode::Automatic
+                    ? slot.definition.options.kv_capacity.automatic_headroom_bytes
+                    : 0ULL;
+            v.model_ram_hr = explicit_model_ram_headroom(slot.definition.options);
+            victims.push_back(std::move(v));
+        }
+
+        if (memory_routing_active()) { sample = memory_hooks_.probe(devices); }
+    }
+
+    // Legacy count-only mode preview.
+    if (!memory_routing_active()) {
+        if (policy_.models_max == 0 || loaded_count < policy_.models_max) {
+            preview.fits = true;
+            return preview;
+        }
+        // Pick LRU loaded victim.
+        const PureVictimSnapshot* lru = nullptr;
+        for (const auto& v : victims) {
+            if (v.index == target_index || v.state != ModelState::Loaded) { continue; }
+            if (!lru || v.last_used < lru->last_used) { lru = &v; }
+        }
+        if (lru != nullptr) {
+            preview.fits              = true;
+            preview.requires_eviction = true;
+            preview.actions.push_back(
+                {.model  = lru->id,
+                 .action = lru->busy ? "drain" : (lru->suspendable ? "suspend" : "unload")});
+        }
+        return preview;
+    }
+
+    // Pure read-only simulation of admission and victim selection.
+    std::set<std::size_t> removed;
+    std::set<std::size_t> suspended_sim;
+    std::map<int, std::optional<std::uint64_t>> sim_free_dev = sample.device_free_bytes;
+    std::optional<std::uint64_t> sim_free_ram                = sample.host_ram_free_bytes;
+    std::optional<std::uint64_t> sim_free_pin                = sample.host_pinned_free_bytes;
+    std::size_t sim_loaded                                   = loaded_count;
+
+    const auto evaluate = [&](std::vector<ninfer::runtime::DeviceAdmissionBudget>& dev_b,
+                              ninfer::runtime::HostAdmissionBudget& host_b)
+        -> ninfer::runtime::MemoryAdmissionResult {
+        std::map<int, std::uint64_t> pending_dev;
+        std::map<int, std::uint64_t> max_dev_hr;
+        std::uint64_t pending_ram = 0;
+        std::uint64_t pending_pin = 0;
+        std::uint64_t max_ram_hr  = self_ram_hr;
+        for (const auto& d : dev_demands) {
+            max_dev_hr[d.device] = std::max(max_dev_hr[d.device], self_dev_hr);
+        }
+        for (const auto& v : victims) {
+            if (removed.count(v.index)) { continue; }
+            const bool is_loaded =
+                v.state == ModelState::Loaded && !suspended_sim.count(v.index);
+            for (const auto& peak : v.guaranteed_device_peaks) {
+                if (is_loaded) {
+                    const std::uint64_t backed = device_bytes_for(v.backing.devices, peak.device);
+                    pending_dev[peak.device]   = sat_add(
+                        pending_dev[peak.device],
+                        ninfer::runtime::unbacked_commitment_bytes(peak.budget_bytes, backed));
+                }
+                max_dev_hr[peak.device] = std::max(max_dev_hr[peak.device], v.model_dev_hr);
+            }
+            if (!suspended_sim.count(v.index)) {
+                pending_ram = sat_add(
+                    pending_ram,
+                    ninfer::runtime::unbacked_commitment_bytes(v.guaranteed_ram_peak,
+                                                               v.backing.ram_bytes));
+                pending_pin = sat_add(
+                    pending_pin,
+                    ninfer::runtime::unbacked_commitment_bytes(v.guaranteed_pinned_peak,
+                                                               v.backing.pinned_bytes));
+            }
+            max_ram_hr = std::max(max_ram_hr, v.model_ram_hr);
+        }
+        dev_b.clear();
+        for (const int dev : devices) {
+            std::optional<std::uint64_t> free_b;
+            if (const auto it = sim_free_dev.find(dev); it != sim_free_dev.end()) {
+                free_b = it->second;
+            }
+            dev_b.push_back(
+                {.device                 = dev,
+                 .live_free_bytes        = free_b,
+                 .pending_unbacked_bytes = pending_dev[dev],
+                 .headroom_bytes         = ninfer::runtime::effective_headroom_bytes(
+                     policy_.vram_reserve_bytes,
+                     ninfer::runtime::kDefaultRouterDeviceHeadroomBytes, max_dev_hr[dev])});
+        }
+        host_b = {.live_free_ram_bytes = sim_free_ram,
+                  .pending_unbacked    = {.ram_bytes    = pending_ram,
+                                          .pinned_bytes = std::min(pending_pin, pending_ram)},
+                  .headroom_bytes      = ninfer::runtime::effective_headroom_bytes(
+                      policy_.ram_reserve_bytes,
+                      ninfer::runtime::kDefaultRouterHostHeadroomBytes, max_ram_hr),
+                  .pin_limit_bytes     = sim_free_pin,
+                  .allow_unknown_ram   = false};
+        return ninfer::runtime::assess_memory_admission(dev_b, host_b, dev_demands, host_demand);
+    };
+
+    std::vector<ninfer::runtime::DeviceAdmissionBudget> dev_b;
+    ninfer::runtime::HostAdmissionBudget host_b;
+    ninfer::runtime::MemoryAdmissionResult res = evaluate(dev_b, host_b);
+
+    while (!res.admitted() || (policy_.models_max != 0 && sim_loaded >= policy_.models_max)) {
+        // Compute deficits.
+        std::map<int, std::uint64_t> dev_deficits;
+        for (const auto& d : dev_demands) {
+            const auto it = std::find_if(dev_b.begin(), dev_b.end(),
+                                         [&](const auto& b) { return b.device == d.device; });
+            const std::uint64_t usable =
+                it != dev_b.end() ? ninfer::runtime::usable_device_bytes(*it).value_or(0ULL) : 0ULL;
+            if (d.additional_peak_bytes > usable) {
+                dev_deficits[d.device] = d.additional_peak_bytes - usable;
+            }
+        }
+        const std::uint64_t usable_ram =
+            ninfer::runtime::usable_host_ram_bytes(host_b).value_or(0ULL);
+        const std::uint64_t ram_def =
+            host_demand.ram_bytes > usable_ram ? host_demand.ram_bytes - usable_ram : 0ULL;
+        const auto usable_pin = ninfer::runtime::usable_host_pinned_bytes(host_b);
+        const std::uint64_t pin_def =
+            (usable_pin && host_demand.pinned_bytes > *usable_pin)
+                ? host_demand.pinned_bytes - *usable_pin
+                : 0ULL;
+        const bool count_def = policy_.models_max != 0 && sim_loaded >= policy_.models_max;
+
+        const auto v_reduces = [&](const PureVictimSnapshot& v) -> bool {
+            if (v.state == ModelState::Loaded && !suspended_sim.count(v.index) && count_def) {
+                return true;
+            }
+            for (const auto& [dev, def] : dev_deficits) {
+                if (def > 0 && device_bytes_for(v.unload_trans.released_devices, dev) > 0) {
+                    return true;
+                }
+            }
+            if (ram_def > 0 && v.unload_trans.released_ram_bytes > 0) { return true; }
+            if (pin_def > 0 && v.unload_trans.released_pinned_bytes > 0) { return true; }
+            if (ram_def > 0 && v.model_ram_hr >= host_b.headroom_bytes &&
+                host_b.headroom_bytes >
+                    ninfer::runtime::effective_headroom_bytes(
+                        policy_.ram_reserve_bytes,
+                        ninfer::runtime::kDefaultRouterHostHeadroomBytes, self_ram_hr)) {
+                return true;
+            }
+            const std::uint64_t self_dev_floor = ninfer::runtime::effective_headroom_bytes(
+                policy_.vram_reserve_bytes, ninfer::runtime::kDefaultRouterDeviceHeadroomBytes,
+                self_dev_hr);
+            if (v.model_dev_hr > 0) {
+                for (const auto& [dev, def] : dev_deficits) {
+                    if (def == 0) { continue; }
+                    const auto b_it = std::find_if(dev_b.begin(), dev_b.end(),
+                                                   [dev](const auto& b) { return b.device == dev; });
+                    if (b_it != dev_b.end() && v.model_dev_hr >= b_it->headroom_bytes &&
+                        b_it->headroom_bytes > self_dev_floor) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        // Pick LRU eligible sleeping victim first, then LRU idle loaded, then LRU busy loaded.
+        const PureVictimSnapshot* chosen = nullptr;
+        for (int pass = 0; pass < 3 && chosen == nullptr; ++pass) {
+            for (const auto& v : victims) {
+                if (v.index == target_index || removed.count(v.index)) { continue; }
+                const bool is_sleeping =
+                    v.state == ModelState::Sleeping || suspended_sim.count(v.index) > 0;
+                if (pass == 0 && (!is_sleeping || v.held || v.busy)) { continue; }
+                if (pass == 1 && (is_sleeping || v.busy)) { continue; }
+                if (pass == 2 && (is_sleeping || !v.busy)) { continue; }
+                if (!v_reduces(v)) { continue; }
+                if (!chosen || v.last_used < chosen->last_used) { chosen = &v; }
+            }
+        }
+        if (chosen == nullptr) { break; }
+
+        const bool is_sleeping =
+            chosen->state == ModelState::Sleeping || suspended_sim.count(chosen->index) > 0;
+        bool do_suspend = false;
+        if (!is_sleeping && chosen->suspendable && ram_def == 0 && pin_def == 0) {
+            const ninfer::runtime::HostMemoryFootprint combined_host{
+                .ram_bytes = sat_add(host_demand.ram_bytes,
+                                     chosen->sleep_trans.additional_peak_ram_bytes),
+                .pinned_bytes = sat_add(host_demand.pinned_bytes,
+                                        chosen->sleep_trans.additional_peak_pinned_bytes)};
+            if (ninfer::runtime::assess_host_admission(host_b, combined_host).admitted()) {
+                do_suspend = true;
+            }
+        }
+
+        preview.requires_eviction = true;
+        if (do_suspend) {
+            preview.actions.push_back(
+                {.model = chosen->id, .action = chosen->busy ? "drain" : "suspend"});
+            suspended_sim.insert(chosen->index);
+            if (sim_loaded > 0) { --sim_loaded; }
+            for (const auto& r : chosen->sleep_trans.released_devices) {
+                if (sim_free_dev[r.device].has_value()) {
+                    *sim_free_dev[r.device] = sat_add(*sim_free_dev[r.device], r.budget_bytes);
+                }
+            }
+            if (sim_free_ram.has_value()) {
+                *sim_free_ram = *sim_free_ram > chosen->sleep_trans.additional_peak_ram_bytes
+                                    ? *sim_free_ram - chosen->sleep_trans.additional_peak_ram_bytes
+                                    : 0ULL;
+            }
+            if (sim_free_pin.has_value()) {
+                *sim_free_pin =
+                    *sim_free_pin > chosen->sleep_trans.additional_peak_pinned_bytes
+                        ? *sim_free_pin - chosen->sleep_trans.additional_peak_pinned_bytes
+                        : 0ULL;
+            }
+        } else {
+            preview.actions.push_back(
+                {.model = chosen->id, .action = chosen->busy ? "drain" : "unload"});
+            removed.insert(chosen->index);
+            if (!is_sleeping && sim_loaded > 0) { --sim_loaded; }
+            for (const auto& r : chosen->unload_trans.released_devices) {
+                if (sim_free_dev[r.device].has_value()) {
+                    *sim_free_dev[r.device] = sat_add(*sim_free_dev[r.device], r.budget_bytes);
+                }
+            }
+            if (sim_free_ram.has_value()) {
+                *sim_free_ram = sat_add(*sim_free_ram, chosen->unload_trans.released_ram_bytes);
+            }
+            if (sim_free_pin.has_value()) {
+                *sim_free_pin = sat_add(*sim_free_pin, chosen->unload_trans.released_pinned_bytes);
+            }
+        }
+        res = evaluate(dev_b, host_b);
+    }
+
+    preview.fits = res.admitted() && (policy_.models_max == 0 || sim_loaded < policy_.models_max);
+    for (const auto& b : dev_b) {
+        const std::uint64_t usable = ninfer::runtime::usable_device_bytes(b).value_or(0ULL);
+        const auto d_it = std::find_if(dev_demands.begin(), dev_demands.end(),
+                                       [&](const auto& d) { return d.device == b.device; });
+        const std::uint64_t need = d_it != dev_demands.end() ? d_it->additional_peak_bytes : 0ULL;
+        preview.remaining_vram_bytes[b.device] = usable > need ? usable - need : 0ULL;
+    }
+    if (const auto u_ram = ninfer::runtime::usable_host_ram_bytes(host_b)) {
+        preview.remaining_ram_bytes =
+            *u_ram > host_demand.ram_bytes ? *u_ram - host_demand.ram_bytes : 0ULL;
+    }
+    if (const auto u_pin = ninfer::runtime::usable_host_pinned_bytes(host_b)) {
+        preview.remaining_pinned_bytes =
+            *u_pin > host_demand.pinned_bytes ? *u_pin - host_demand.pinned_bytes : 0ULL;
+    }
+    if (!preview.fits) {
+        preview.blocked_resource =
+            res.failure == ninfer::runtime::MemoryAdmissionFailure::Vram          ? "vram"
+            : res.failure == ninfer::runtime::MemoryAdmissionFailure::PinnedMemory ? "pinned_memory"
+                                                                                   : "ram";
+        preview.blocked_missing_bytes =
+            res.required_bytes > res.available_bytes ? res.required_bytes - res.available_bytes : 0ULL;
+    }
+    return preview;
+}
+
 std::uint64_t ModelRegistry::events(std::uint64_t cursor, std::chrono::milliseconds wait,
                                     std::vector<ModelEvent>& out) {
     std::unique_lock lock(mutex_);

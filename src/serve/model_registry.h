@@ -150,6 +150,26 @@ struct RouterMetricsSnapshot {
     std::map<EstimationErrorKey, RouterHistogramSnapshot> estimation_underestimate_bytes;
 };
 
+struct AdmissionPlanAction {
+    std::string model;
+    std::string action; // "suspend", "unload", or "drain"
+};
+
+struct AdmissionPlanPreview {
+    std::string model;
+    bool fits              = false;
+    bool already_loaded    = false;
+    bool requires_eviction = false;
+    std::vector<AdmissionPlanAction> actions;
+    std::map<int, std::uint64_t> remaining_vram_bytes;
+    std::optional<std::uint64_t> remaining_ram_bytes;
+    std::optional<std::uint64_t> remaining_pinned_bytes;
+    std::string blocked_resource;
+    std::uint64_t blocked_missing_bytes = 0;
+    std::string note =
+        "Preview only; concurrent requests may change memory availability before an actual load.";
+};
+
 using CancelCheck = std::function<bool()>;
 
 using MemoryProbe = std::function<SystemMemorySample(const std::vector<int>& devices)>;
@@ -330,6 +350,9 @@ public:
     [[nodiscard]] std::vector<ModelStatusSnapshot> status() const;
     [[nodiscard]] std::optional<ModelStatusSnapshot> status(std::string_view model) const;
     [[nodiscard]] RouterMetricsSnapshot metrics() const;
+    // Read-only admission preview for `model` (POST /models/plan). Never reserves memory,
+    // drains requests, evicts a model, or loads weights.
+    [[nodiscard]] AdmissionPlanPreview plan(std::string_view model) const;
     // The id `model` resolves to, or nullopt.
     [[nodiscard]] std::optional<std::string> resolve(std::string_view model) const;
 

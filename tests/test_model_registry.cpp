@@ -2926,6 +2926,46 @@ void review_followup_regressions() {
         expect(got_memory && reg.metrics().models_loaded == 0,
                "background catalog estimator populates structured memory report without loading");
     }
+
+    // 19. P2.1: Read-only plan() previews suspend/unload actions without mutating state,
+    // and matches actual live admission victim selection.
+    {
+        SimMemory mem;
+        mem.free_vram[0] = 20 * kGiB; // 19 GiB usable
+        mem.free_ram     = 32 * kGiB;
+        Journal journal;
+        const std::map<std::string, SimModelSpec> specs{
+            {"qwen", {.device = 0, .vram_bytes = 12 * kGiB, .ram_bytes = 2 * kGiB, .suspendable = true, .snapshot_bytes = 2 * kGiB}},
+            {"gemma", {.device = 0, .vram_bytes = 14 * kGiB, .ram_bytes = 2 * kGiB, .suspendable = false}},
+        };
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        ModelRegistry reg(
+            {model("qwen"), model("gemma")}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        { auto l = reg.acquire("qwen"); }
+        const AdmissionPlanPreview p = reg.plan("gemma");
+        expect(p.fits && p.requires_eviction && p.actions.size() == 1 &&
+                   p.actions[0].model == "qwen" && p.actions[0].action == "suspend" &&
+                   p.remaining_vram_bytes.at(0) == 5 * kGiB,
+               "plan() predicts suspending qwen to admit gemma with 5 GiB VRAM remaining");
+        expect(reg.status("qwen")->state == ModelState::Loaded &&
+                   reg.metrics().evictions_total == 0 && reg.metrics().suspensions_total == 0,
+               "plan() is strictly read-only and never mutates model state");
+
+        // Now perform the actual load and confirm equivalence.
+        { auto lg = reg.acquire("gemma"); }
+        expect(reg.status("qwen")->state == ModelState::Sleeping &&
+                   reg.status("gemma")->state == ModelState::Loaded,
+               "live admission executes the same suspend action predicted by plan()");
+    }
 }
 
 } // namespace

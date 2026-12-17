@@ -346,6 +346,32 @@ int main() {
             }
             registry.unload("busy");
 
+            // 8. POST /models/plan returns read-only preview without mutating model state.
+            {
+                const auto plan_huge =
+                    client.Post("/models/plan", R"({"model":"huge"})", "application/json");
+                bool plan_huge_ok = false;
+                if (plan_huge && plan_huge->status == 200) {
+                    const Json pj = Json::parse(plan_huge->body);
+                    plan_huge_ok  = pj.at("model") == "huge" && !pj.at("fits").get<bool>() &&
+                                   pj.at("blocked").at("resource") == "vram";
+                }
+                failures += check(plan_huge_ok,
+                                  "POST /models/plan reports blocked resource for oversized model");
+
+                const auto plan_waiter =
+                    client.Post("/models/plan", R"({"model":"waiter"})", "application/json");
+                bool plan_waiter_ok = false;
+                if (plan_waiter && plan_waiter->status == 200) {
+                    const Json pj  = Json::parse(plan_waiter->body);
+                    plan_waiter_ok = pj.at("model") == "waiter" && pj.at("fits").get<bool>() &&
+                                     !pj.at("requires_eviction").get<bool>() &&
+                                     registry.metrics().models_loaded == 0;
+                }
+                failures += check(plan_waiter_ok,
+                                  "POST /models/plan fits without loading or mutating state");
+            }
+
             http_server->stop();
             serve_thread.join();
         }
