@@ -972,6 +972,12 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
         }
     }
 
+    if (budget && out.resolved_options.memory_budget) {
+        out.resolved_options.memory_budget->prefer_host_snapshots     = out.host_snapshots;
+        out.resolved_options.memory_budget->prefer_shared_streamed_kv = out.shared_streamed_kv;
+        out.resolved_options.memory_budget->prefer_shared_sparse_kv   = out.shared_sparse_kv;
+    }
+
     // Finalize host steady, peak and suspension RAM/pinned footprints.
     if (out.suspend_supported) {
         if (options.suspend.snapshot_memory == SuspendSnapshotMemory::Pinned) {

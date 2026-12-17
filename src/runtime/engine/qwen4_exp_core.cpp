@@ -547,6 +547,15 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         (executor.max_context + kPagedKVPageSize - 1) / kPagedKVPageSize * kPagedKVPageSize;
     std::uint32_t pooled = executor.sequences;
     std::string pooled_why;
+    if (options.memory_budget) {
+        if (options.memory_budget->prefer_shared_streamed_kv && may_share) {
+            executor.kv_resident_shared = true;
+        }
+        if (options.memory_budget->prefer_shared_sparse_kv && may_pool && pooled > 1) {
+            pooled                    = 1;
+            executor.context_capacity = context_positions;
+        }
+    }
     const auto pool_fewer = [&](const char* why) {
         if (!may_pool || pooled <= 1) { return false; }
         if (pooled_why.empty()) { pooled_why = why; }
@@ -615,6 +624,13 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         // still do not fit stops here by name. On an RTX 5090, A3B's UD-IQ4_XS at 64 sequences of
         // 2,048 positions had run out of memory in them (124 MiB a sequence) without saying why.
         std::uint64_t all_ranks = 0;
+        if (options.memory_budget && options.memory_budget->prefer_host_snapshots) {
+            const std::vector<std::uint64_t> snapshot = instance->executor->snapshot_bytes();
+            for (std::size_t r = 0; r < snapshot.size(); ++r) {
+                all_ranks += kept * executor.sequences * snapshot[r];
+            }
+            instance->executor->keep_snapshots_in_host();
+        } else {
         for (;;) {
             const std::vector<std::uint64_t> snapshot = instance->executor->snapshot_bytes();
             const std::vector<std::uint64_t> room     = rank_free_bytes(device);
@@ -667,6 +683,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                           static_cast<unsigned long long>(all_ranks >> 20U),
                           static_cast<unsigned long long>(fit));
             throw std::runtime_error(what);
+        }
         }
         (instance->executor->options().host_snapshots ? host_snapshot_bytes : snapshot_bytes) =
             all_ranks;

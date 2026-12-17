@@ -578,6 +578,11 @@ struct EngineMemoryBudget {
     // caches size to functional minimums for the resolved context and concurrency instead
     // of expanding to fill all remaining free memory.
     bool multi_model_sizing = false;
+    // Resolved Qwen4 lossless placement fallbacks selected by Engine::estimate_load
+    // against this budget and honored directly by Engine construction.
+    bool prefer_host_snapshots     = false;
+    bool prefer_shared_streamed_kv = false;
+    bool prefer_shared_sparse_kv   = false;
 };
 
 struct EngineOptions {
@@ -948,6 +953,12 @@ struct CurrentBackingSnapshot {
     std::vector<DeviceMemoryCeiling> devices;
     std::uint64_t ram_bytes    = 0;
     std::uint64_t pinned_bytes = 0;
+};
+
+// Monotonic epoch and active-mutation count for consistent backing sampling.
+struct BackingEpoch {
+    std::uint64_t epoch     = 0;
+    std::uint64_t in_flight = 0;
 };
 
 // Resolved plan and minimum memory requirements returned by Engine::estimate_load.

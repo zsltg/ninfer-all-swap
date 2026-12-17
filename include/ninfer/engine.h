@@ -215,6 +215,7 @@ public:
     // Currently backed device and host bytes for this Engine, sampled before probing live
     // free VRAM and RAM so router admission never under-counts concurrent growth.
     [[nodiscard]] CurrentBackingSnapshot current_backing() const;
+    [[nodiscard]] BackingEpoch backing_epoch() const noexcept;
     [[nodiscard]] RuntimeStats runtime_stats() const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
     [[nodiscard]] bool is_available() const;
