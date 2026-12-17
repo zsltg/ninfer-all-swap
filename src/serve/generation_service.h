@@ -206,6 +206,10 @@ public:
         return engine_->current_backing();
     }
 
+    [[nodiscard]] ninfer::BackingEpoch backing_epoch() const noexcept {
+        return engine_->backing_epoch();
+    }
+
     [[nodiscard]] ninfer::RuntimeStats runtime_stats() const { return engine_->runtime_stats(); }
 
     [[nodiscard]] bool is_available() const { return engine_->is_available(); }

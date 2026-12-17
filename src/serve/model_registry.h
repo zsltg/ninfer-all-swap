@@ -177,6 +177,7 @@ public:
 
     // Memory-aware routing hooks (overridden by EngineModelService and simulated test services).
     [[nodiscard]] virtual ninfer::CurrentBackingSnapshot current_backing() const { return {}; }
+    [[nodiscard]] virtual ninfer::BackingEpoch backing_epoch() const noexcept { return {}; }
     [[nodiscard]] virtual ninfer::TransitionMemoryEstimate sleep_transition() const { return {}; }
     [[nodiscard]] virtual ninfer::TransitionMemoryEstimate wake_transition() const { return {}; }
     [[nodiscard]] virtual ninfer::TransitionMemoryEstimate unload_transition() const { return {}; }
@@ -209,6 +210,10 @@ public:
 
     [[nodiscard]] ninfer::CurrentBackingSnapshot current_backing() const override {
         return service_->current_backing();
+    }
+
+    [[nodiscard]] ninfer::BackingEpoch backing_epoch() const noexcept override {
+        return service_->backing_epoch();
     }
 
     [[nodiscard]] ninfer::TransitionMemoryEstimate sleep_transition() const override {
@@ -347,8 +352,12 @@ private:
     };
 
     struct AdmissionEntry {
-        std::size_t index = 0;
-        bool waking       = false;
+        std::size_t index              = 0;
+        std::uint64_t seq              = 0;
+        bool waking                    = false;
+        bool prefer_host_snapshots     = false;
+        bool prefer_shared_streamed_kv = false;
+        bool prefer_shared_sparse_kv   = false;
         std::vector<ninfer::runtime::DeviceMemoryDemand> device_demands;
         ninfer::runtime::HostMemoryFootprint host_demand;
         ninfer::runtime::HostMemoryFootprint min_host_demand;
@@ -461,6 +470,7 @@ private:
     std::optional<DrainReservation> drain_reservation_;
     // Startup group indices protected from eviction/elastic-blocking while load_startup_models runs.
     std::set<std::size_t> startup_protected_;
+    std::uint64_t next_admission_seq_     = 1;
     std::uint64_t loads_total_            = 0;
     std::uint64_t wakes_total_            = 0;
     std::uint64_t load_failures_total_    = 0;

@@ -428,19 +428,69 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
         return nullptr;
     };
 
+    struct ConsistentMemorySnapshot {
+        SystemMemorySample system;
+        std::map<std::size_t, ninfer::CurrentBackingSnapshot> backings;
+        std::set<std::size_t> unstable_slots;
+    };
+
+    // Sample resident and waking Engine backing consistently with live free memory.
+    // Retries up to 3 times if any Engine reports an in-flight allocation/release or
+    // epoch change across the probe. On continued churn, zeroes that Engine's backing
+    // (charging its full guaranteed peak) and marks it unstable so admission treats
+    // the resulting uncertainty as temporary.
+    const auto sample_consistent = [&](const std::vector<int>& devices) -> ConsistentMemorySnapshot {
+        constexpr int kMaxSampleAttempts = 3;
+        ConsistentMemorySnapshot snap;
+        std::vector<std::size_t> tracked;
+        tracked.reserve(models_.size());
+        for (std::size_t i = 0; i < models_.size(); ++i) {
+            const Slot& slot = models_[i];
+            if (!slot.service) { continue; }
+            const bool resident =
+                slot.state == ModelState::Loaded || slot.state == ModelState::Sleeping;
+            const bool waking_active = std::any_of(
+                active_loads_.begin(), active_loads_.end(),
+                [i](const ActiveLoadReservation& r) { return r.index == i && r.waking; });
+            if (resident || waking_active) { tracked.push_back(i); }
+        }
+
+        for (int attempt = 0; attempt < kMaxSampleAttempts; ++attempt) {
+            snap.backings.clear();
+            snap.unstable_slots.clear();
+            std::map<std::size_t, ninfer::BackingEpoch> before_epochs;
+            for (const std::size_t idx : tracked) {
+                before_epochs[idx] = models_[idx].service->backing_epoch();
+                snap.backings[idx] = models_[idx].service->current_backing();
+            }
+            snap.system = memory_hooks_.probe(devices);
+            for (const std::size_t idx : tracked) {
+                const ninfer::BackingEpoch before = before_epochs[idx];
+                const ninfer::BackingEpoch after  = models_[idx].service->backing_epoch();
+                if (before.in_flight != 0 || after.in_flight != 0 || after.epoch != before.epoch) {
+                    snap.unstable_slots.insert(idx);
+                }
+            }
+            if (snap.unstable_slots.empty()) { return snap; }
+        }
+        // Continued churn after 3 attempts: charge full guarantee (backing = 0) for unstable slots.
+        for (const std::size_t idx : snap.unstable_slots) { snap.backings[idx] = {}; }
+        return snap;
+    };
+
     // Build live per-device and host budgets (subtracting global headroom once, unbacked
     // commitments of resident models, and another waiter's drain reservation if active).
-    // When `cached_sample` is non-null, reuses one probe across all waiters in the same pass.
+    // When `cached_sample` is non-null, reuses one consistent snapshot across all waiters in the pass.
     const auto sample_budgets = [&](std::size_t candidate_index,
                                     const AdmissionEntry& entry,
                                     std::vector<ninfer::runtime::DeviceAdmissionBudget>& dev_out,
                                     ninfer::runtime::HostAdmissionBudget& host_out,
-                                    std::optional<SystemMemorySample>& cached_sample) {
+                                    std::optional<ConsistentMemorySnapshot>& cached_sample) {
         const std::vector<int> devices = all_tracked_devices_locked();
+        if (!cached_sample) { cached_sample = sample_consistent(devices); }
+        const ConsistentMemorySnapshot& snap = *cached_sample;
+        const SystemMemorySample& sample     = snap.system;
 
-        // Sample resident and waking Engine backing BEFORE probing live free memory so
-        // concurrent growth between the two reads reduces live free memory instead of
-        // under-counting unbacked commitments.
         std::map<int, std::uint64_t> pending_dev;
         std::map<int, std::uint64_t> max_dev_headroom;
         std::uint64_t pending_ram      = 0;
@@ -452,13 +502,20 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                 std::max(max_dev_headroom[d.device], entry.model_vram_headroom);
         }
 
+        const auto sampled_backing = [&](std::size_t idx) -> ninfer::CurrentBackingSnapshot {
+            if (const auto it = snap.backings.find(idx); it != snap.backings.end()) {
+                return it->second;
+            }
+            return {};
+        };
+
         for (std::size_t i = 0; i < models_.size(); ++i) {
             const Slot& slot = models_[i];
             if (!slot.service ||
                 (slot.state != ModelState::Loaded && slot.state != ModelState::Sleeping)) {
                 continue;
             }
-            const auto backing = slot.service->current_backing();
+            const auto backing = sampled_backing(i);
             for (const auto& peak : slot.guaranteed_device_peaks) {
                 const std::uint64_t backed = device_bytes_for(backing.devices, peak.device);
                 if (slot.state == ModelState::Loaded) {
@@ -492,7 +549,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
             if (res.index == candidate_index) { continue; }
             const Slot& active_slot = models_[res.index];
             if (res.waking && active_slot.service != nullptr) {
-                const auto backing = active_slot.service->current_backing();
+                const auto backing = sampled_backing(res.index);
                 for (const auto& [dev, peak] : res.peak_device_bytes) {
                     const std::uint64_t backed = device_bytes_for(backing.devices, dev);
                     pending_dev[dev] = sat_add(
@@ -520,9 +577,6 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
             }
             max_ram_headroom = std::max(max_ram_headroom, res.model_ram_headroom);
         }
-
-        if (!cached_sample) { cached_sample = memory_hooks_.probe(devices); }
-        const SystemMemorySample& sample = *cached_sample;
 
         // Subtract an active blocked waiter's reservation when evaluating a DIFFERENT waiter.
         if (drain_reservation_ && drain_reservation_->owner != candidate_index) {
@@ -626,7 +680,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
             std::vector<ninfer::runtime::DeviceAdmissionBudget>& dev_budgets,
             ninfer::runtime::HostAdmissionBudget& host_budget,
             ninfer::runtime::MemoryAdmissionResult& out_res,
-            std::optional<SystemMemorySample>& cached_sample) -> bool {
+            std::optional<ConsistentMemorySnapshot>& cached_sample) -> bool {
         sample_budgets(entry.index, entry, dev_budgets, host_budget, cached_sample);
         out_res = ninfer::runtime::assess_memory_admission(dev_budgets, host_budget,
                                                            entry.device_demands, entry.host_demand);
@@ -753,17 +807,22 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
             continue;
         }
 
-        const AdmissionEntry* const self = find_admission(keep);
+        AdmissionEntry* const self = [&]() -> AdmissionEntry* {
+            for (AdmissionEntry& e : admissions_) {
+                if (e.index == keep) { return &e; }
+            }
+            return nullptr;
+        }();
         if (self == nullptr) { throw ModelLoadFailed("admission entry disappeared"); }
 
         // Evaluate self against live budgets (including outstanding active_loads_ reservations).
-        // Reuse one hardware memory probe across self and all earlier waiters in this pass.
-        std::optional<SystemMemorySample> pass_sample;
+        // Reuse one consistent snapshot across self and all earlier waiters in this pass.
+        std::optional<ConsistentMemorySnapshot> pass_sample;
         std::vector<ninfer::runtime::DeviceAdmissionBudget> self_dev_budgets;
         ninfer::runtime::HostAdmissionBudget self_host_budget;
         ninfer::runtime::MemoryAdmissionResult self_result;
         const bool self_can_overlap = concurrency_allows(*self);
-        const bool self_fits =
+        bool self_fits =
             (self_can_overlap || active_loads_.empty()) &&
             entry_fits_now(*self, self_dev_budgets, self_host_budget, self_result, pass_sample);
 
@@ -773,6 +832,65 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
             self_result.failure == ninfer::runtime::MemoryAdmissionFailure::InvalidFootprint) {
             throw ModelInsufficientMemory(
                 format_refusal(models_[keep].definition.id, self_result, {}));
+        }
+
+        // Before evicting any resident model, evaluate lossless placement fallbacks (for example
+        // Qwen4 host snapshots, shared streamed KV, or shared sparse KV) against the currently
+        // available budget.
+        if (!self_fits && !self->waking &&
+            self_result.failure == ninfer::runtime::MemoryAdmissionFailure::Vram &&
+            (self_can_overlap || active_loads_.empty()) &&
+            (!pass_sample || pass_sample->unstable_slots.empty())) {
+            const auto candidate_budget = ninfer::runtime::build_engine_memory_budget(
+                self_dev_budgets, self_host_budget, policy_.models_max != 1);
+            auto alt_est = memory_hooks_.estimator(models_[keep].definition, candidate_budget);
+            peak_observations_.apply(alt_est);
+            if (alt_est.fits && (alt_est.host_snapshots || alt_est.shared_streamed_kv ||
+                                 alt_est.shared_sparse_kv)) {
+                std::vector<ninfer::runtime::DeviceMemoryDemand> alt_devs;
+                alt_devs.reserve(alt_est.devices.size());
+                for (const auto& d : alt_est.devices) {
+                    alt_devs.push_back({.device = d.device, .additional_peak_bytes = d.peak_bytes});
+                }
+                const ninfer::runtime::HostMemoryFootprint alt_host{
+                    .ram_bytes    = alt_est.host.peak_ram_bytes,
+                    .pinned_bytes = alt_est.host.peak_pinned_bytes,
+                };
+                const ninfer::runtime::HostMemoryFootprint alt_min_host{
+                    .ram_bytes = alt_est.host.peak_ram_bytes > alt_est.host.elastic_ram_bytes
+                                     ? alt_est.host.peak_ram_bytes - alt_est.host.elastic_ram_bytes
+                                     : 0ULL,
+                    .pinned_bytes =
+                        alt_est.host.peak_pinned_bytes > alt_est.host.elastic_pinned_bytes
+                            ? alt_est.host.peak_pinned_bytes - alt_est.host.elastic_pinned_bytes
+                            : 0ULL,
+                };
+                const auto alt_res = ninfer::runtime::assess_memory_admission(
+                    self_dev_budgets, self_host_budget, alt_devs, alt_host);
+                if (alt_res.admitted()) {
+                    self->device_demands            = std::move(alt_devs);
+                    self->host_demand               = alt_host;
+                    self->min_host_demand           = alt_min_host;
+                    self->prefer_host_snapshots     = alt_est.host_snapshots;
+                    self->prefer_shared_streamed_kv = alt_est.shared_streamed_kv;
+                    self->prefer_shared_sparse_kv   = alt_est.shared_sparse_kv;
+                    self_result                     = alt_res;
+                    self_fits                       = count_allows();
+                }
+            }
+        }
+
+        // If any resident Engine's backing churned across all 3 sample attempts and prevented a
+        // fit, treat that uncertainty as temporary: resample briefly before declaring a permanent
+        // shortage or evicting a model solely because of the conservative charge.
+        if (!self_fits && pass_sample && !pass_sample->unstable_slots.empty()) {
+            const auto retry_at = std::min(deadline, Clock::now() + std::chrono::milliseconds(10));
+            if (changed_.wait_until(lock, retry_at) == std::cv_status::timeout &&
+                Clock::now() >= deadline) {
+                throw ModelRoomTimeout("timed out waiting for stable memory sample to load model '" +
+                                       models_[keep].definition.id + "'");
+            }
+            continue;
         }
 
         // Impossible-fit check BEFORE evicting any model: only evaluate when no other loads are in
@@ -914,8 +1032,12 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
         if (oldest_feasible == keep) {
             active_loads_.push_back(build_reservation(*self));
             const bool multi_model = policy_.models_max != 1;
-            return ninfer::runtime::build_engine_memory_budget(self_dev_budgets, self_host_budget,
-                                                               multi_model);
+            auto resolved = ninfer::runtime::build_engine_memory_budget(
+                self_dev_budgets, self_host_budget, multi_model);
+            resolved.prefer_host_snapshots     = self->prefer_host_snapshots;
+            resolved.prefer_shared_streamed_kv = self->prefer_shared_streamed_kv;
+            resolved.prefer_shared_sparse_kv   = self->prefer_shared_sparse_kv;
+            return resolved;
         }
 
         // Wait if an earlier waiter is feasible, if in-flight loads must settle before evictions,
@@ -973,8 +1095,39 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                 if (ram_deficit > 0 &&
                     explicit_model_ram_headroom(slot.definition.options) >=
                         self_host_budget.headroom_bytes &&
-                    self_host_budget.headroom_bytes > self->model_ram_headroom) {
+                    self_host_budget.headroom_bytes >
+                        ninfer::runtime::effective_headroom_bytes(
+                            policy_.ram_reserve_bytes,
+                            ninfer::runtime::kDefaultRouterHostHeadroomBytes,
+                            self->model_ram_headroom)) {
                     return true;
+                }
+                const std::uint64_t slot_dev_hr =
+                    slot.definition.options.kv_capacity.mode == ninfer::KvCapacityMode::Automatic
+                        ? slot.definition.options.kv_capacity.automatic_headroom_bytes
+                        : 0ULL;
+                if (slot_dev_hr > 0) {
+                    const std::uint64_t self_dev_floor =
+                        ninfer::runtime::effective_headroom_bytes(
+                            policy_.vram_reserve_bytes,
+                            ninfer::runtime::kDefaultRouterDeviceHeadroomBytes,
+                            self->model_vram_headroom);
+                    for (const auto& [dev, def] : dev_deficits) {
+                        if (def == 0) { continue; }
+                        const bool on_dev = std::any_of(
+                            slot.guaranteed_device_peaks.begin(),
+                            slot.guaranteed_device_peaks.end(),
+                            [dev](const auto& p) { return p.device == dev; });
+                        if (!on_dev) { continue; }
+                        const auto b_it = std::find_if(
+                            self_dev_budgets.begin(), self_dev_budgets.end(),
+                            [dev](const auto& b) { return b.device == dev; });
+                        if (b_it != self_dev_budgets.end() &&
+                            slot_dev_hr >= b_it->headroom_bytes &&
+                            b_it->headroom_bytes > self_dev_floor) {
+                            return true;
+                        }
+                    }
                 }
             }
             return false;
@@ -988,15 +1141,25 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
         };
 
         // 1. Unload eligible sleeping models first in LRU order whenever they reduce a current
-        // deficit (RAM, pinned RAM, or retained GPU bytes such as workspace and CUDA Graphs).
+        // deficit (RAM, pinned RAM, or retained GPU bytes / device reserve). An older waiter may
+        // reclaim a sleeping model with a newer queued wake that does not yet hold an active_loads_
+        // reservation; the reclaimed sleeper will repeat cold estimation when its turn arrives.
         std::optional<std::size_t> victim;
         bool force_unload_sleeper = false;
         if (ram_deficit > 0 || pin_deficit > 0 || !dev_deficits.empty()) {
             for (std::size_t i = 0; i < models_.size(); ++i) {
                 const Slot& slot = models_[i];
                 if (i == keep || slot.state != ModelState::Sleeping || slot.held ||
-                    slot.requests != 0 || slot.load_attempt != nullptr) {
+                    slot.requests != 0) {
                     continue;
+                }
+                const bool has_active_res = std::any_of(
+                    active_loads_.begin(), active_loads_.end(),
+                    [i](const ActiveLoadReservation& r) { return r.index == i; });
+                if (has_active_res) { continue; }
+                if (slot.load_attempt != nullptr) {
+                    const AdmissionEntry* queued = find_admission(i);
+                    if (queued != nullptr && queued->seq <= self->seq) { continue; }
                 }
                 if (!reduces_deficit(i, true)) { continue; }
                 if (!victim || slot.last_used < models_[*victim].last_used) {
@@ -1283,6 +1446,7 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                                        bool respect_hold) {
     const Clock::time_point deadline = Clock::now() + policy_.room_timeout;
     int oom_retries                  = 0;
+    std::uint64_t attempt_seq        = 0;
     std::shared_ptr<LoadAttempt> owned_attempt;
     for (;;) {
         Slot& slot = models_[index];
@@ -1435,6 +1599,8 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
 
         const auto attempt = owned_attempt ? owned_attempt : std::make_shared<LoadAttempt>();
         owned_attempt      = attempt;
+        if (attempt_seq == 0) { attempt_seq = next_admission_seq_++; }
+        entry.seq = attempt_seq;
         if (router_) { admissions_.push_back(entry); }
         models_[index].load_attempt = attempt;
 
@@ -1578,9 +1744,17 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                     for (std::size_t i = 0; i < models_.size(); ++i) {
                         if (i == index) { continue; }
                         const Slot& other = models_[i];
-                        if ((other.state == ModelState::Loaded ||
-                             (other.state == ModelState::Sleeping && !other.held &&
-                              other.load_attempt == nullptr)) &&
+                        bool sleeping_reclaimable =
+                            other.state == ModelState::Sleeping && !other.held;
+                        if (sleeping_reclaimable && other.load_attempt != nullptr) {
+                            const auto q_it = std::find_if(
+                                admissions_.begin(), admissions_.end(),
+                                [i](const AdmissionEntry& e) { return e.index == i; });
+                            if (q_it != admissions_.end() && q_it->seq <= attempt_seq) {
+                                sleeping_reclaimable = false;
+                            }
+                        }
+                        if ((other.state == ModelState::Loaded || sleeping_reclaimable) &&
                             other.requests == 0 && oom_victim_releases(i)) {
                             if (!victim || other.last_used < models_[*victim].last_used) {
                                 victim = i;
@@ -1913,29 +2087,21 @@ void ModelRegistry::load_startup_models() {
     }
     // Pre-check that the whole startup group fits together before loading the first model.
     if (memory_routing_active() && !startup.empty()) {
-        // Match runtime concurrency rules:
-        // - Sequential (concurrency == 1): at most 1 transient peak at a time on devices and host.
-        // - Auto concurrency: same-GPU loads serialize (at most 1 transient peak per GPU), while
-        //   disjoint-GPU loads can overlap in host RAM.
-        // - Fixed concurrency N: at most min(N, group_size) transient peaks can overlap.
-        const std::size_t host_overlap =
-            !concurrent_loading_enabled() ? 1
-            : policy_.load_concurrency_auto ? startup.size()
-                                            : std::min<std::size_t>(policy_.load_concurrency, startup.size());
-        const std::size_t dev_overlap =
-            (!concurrent_loading_enabled() || policy_.load_concurrency_auto)
-                ? 1
-                : std::min<std::size_t>(policy_.load_concurrency, startup.size());
-
-        std::map<int, std::uint64_t> steady_dev;
-        std::map<int, std::vector<std::uint64_t>> dev_transients;
+        struct StartupItem {
+            std::map<int, std::uint64_t> steady_dev;
+            std::map<int, std::uint64_t> peak_dev;
+            std::set<int> gpu_set;
+            std::uint64_t steady_ram = 0;
+            std::uint64_t peak_ram   = 0;
+            std::uint64_t steady_pin = 0;
+            std::uint64_t peak_pin   = 0;
+        };
+        std::vector<StartupItem> items;
+        items.reserve(startup.size());
         std::map<int, std::uint64_t> max_dev_model_hr;
-        std::uint64_t steady_ram       = 0;
-        std::uint64_t steady_pinned    = 0;
-        std::vector<std::uint64_t> ram_transients;
-        std::vector<std::uint64_t> pin_transients;
         std::uint64_t max_ram_model_hr = 0;
         std::set<int> all_devs;
+
         for (const auto& [_, def] : startup) {
             auto est = memory_hooks_.estimator(def, std::nullopt);
             peak_observations_.apply(est);
@@ -1945,13 +2111,14 @@ void ModelRegistry::load_startup_models() {
                     : 0ULL;
             max_ram_model_hr =
                 std::max<std::uint64_t>(max_ram_model_hr, explicit_model_ram_headroom(def.options));
+            StartupItem item;
             for (const auto& d : est.devices) {
                 all_devs.insert(d.device);
                 max_dev_model_hr[d.device] = std::max(max_dev_model_hr[d.device], model_dev_hr);
                 const std::uint64_t steady = d.steady_bytes > 0 ? d.steady_bytes : d.peak_bytes;
-                const std::uint64_t trans  = d.peak_bytes > steady ? d.peak_bytes - steady : 0ULL;
-                steady_dev[d.device]       = sat_add(steady_dev[d.device], steady);
-                dev_transients[d.device].push_back(trans);
+                item.steady_dev[d.device]  = steady;
+                item.peak_dev[d.device]    = std::max(steady, d.peak_bytes);
+                if (item.peak_dev[d.device] > 0) { item.gpu_set.insert(d.device); }
             }
             const std::uint64_t min_peak_ram =
                 est.host.peak_ram_bytes > est.host.elastic_ram_bytes
@@ -1975,26 +2142,108 @@ void ModelRegistry::load_startup_models() {
                 raw_steady_pin > est.host.elastic_pinned_bytes
                     ? raw_steady_pin - est.host.elastic_pinned_bytes
                     : 0ULL;
-            steady_ram    = sat_add(steady_ram, min_steady_ram);
-            steady_pinned = sat_add(steady_pinned, min_steady_pin);
-            ram_transients.push_back(
-                min_peak_ram > min_steady_ram ? min_peak_ram - min_steady_ram : 0ULL);
-            pin_transients.push_back(
-                min_peak_pin > min_steady_pin ? min_peak_pin - min_steady_pin : 0ULL);
+            item.steady_ram = min_steady_ram;
+            item.peak_ram   = std::max(min_steady_ram, min_peak_ram);
+            item.steady_pin = min_steady_pin;
+            item.peak_pin   = std::max(min_steady_pin, min_peak_pin);
+            items.push_back(std::move(item));
         }
-        const auto sum_top_k = [](std::vector<std::uint64_t>& vals, std::size_t k) {
-            std::sort(vals.begin(), vals.end(), std::greater<std::uint64_t>());
-            std::uint64_t total = 0;
-            for (std::size_t i = 0; i < std::min(k, vals.size()); ++i) {
-                total = sat_add(total, vals[i]);
-            }
-            return total;
-        };
-        const std::uint64_t peak_ram    = sat_add(steady_ram, sum_top_k(ram_transients, host_overlap));
-        const std::uint64_t peak_pinned = sat_add(steady_pinned, sum_top_k(pin_transients, host_overlap));
+
+        std::uint64_t peak_ram    = 0;
+        std::uint64_t peak_pinned = 0;
         std::map<int, std::uint64_t> peak_dev;
-        for (const int dev : all_devs) {
-            peak_dev[dev] = sat_add(steady_dev[dev], sum_top_k(dev_transients[dev], dev_overlap));
+
+        if (!concurrent_loading_enabled()) {
+            // Sequential startup in preset order: peak at step i is earlier models' steady bytes
+            // plus model i's load peak.
+            std::map<int, std::uint64_t> accum_dev;
+            std::uint64_t accum_ram = 0;
+            std::uint64_t accum_pin = 0;
+            for (const StartupItem& item : items) {
+                for (const int dev : all_devs) {
+                    const auto p_it = item.peak_dev.find(dev);
+                    const auto s_it = item.steady_dev.find(dev);
+                    const std::uint64_t p = p_it != item.peak_dev.end() ? p_it->second : 0ULL;
+                    const std::uint64_t s = s_it != item.steady_dev.end() ? s_it->second : 0ULL;
+                    peak_dev[dev] = std::max(peak_dev[dev], sat_add(accum_dev[dev], p));
+                    accum_dev[dev] = sat_add(accum_dev[dev], s);
+                }
+                peak_ram    = std::max(peak_ram, sat_add(accum_ram, item.peak_ram));
+                peak_pinned = std::max(peak_pinned, sat_add(accum_pin, item.peak_pin));
+                accum_ram   = sat_add(accum_ram, item.steady_ram);
+                accum_pin   = sat_add(accum_pin, item.steady_pin);
+            }
+        } else {
+            std::map<int, std::uint64_t> steady_dev;
+            std::map<int, std::vector<std::uint64_t>> dev_transients;
+            std::uint64_t steady_ram    = 0;
+            std::uint64_t steady_pinned = 0;
+            std::vector<std::uint64_t> ram_transients;
+            std::vector<std::uint64_t> pin_transients;
+            for (const StartupItem& item : items) {
+                for (const auto& [dev, s] : item.steady_dev) {
+                    steady_dev[dev] = sat_add(steady_dev[dev], s);
+                    const std::uint64_t p = item.peak_dev.at(dev);
+                    dev_transients[dev].push_back(p > s ? p - s : 0ULL);
+                }
+                steady_ram    = sat_add(steady_ram, item.steady_ram);
+                steady_pinned = sat_add(steady_pinned, item.steady_pin);
+                ram_transients.push_back(
+                    item.peak_ram > item.steady_ram ? item.peak_ram - item.steady_ram : 0ULL);
+                pin_transients.push_back(
+                    item.peak_pin > item.steady_pin ? item.peak_pin - item.steady_pin : 0ULL);
+            }
+            const auto sum_top_k = [](std::vector<std::uint64_t> vals, std::size_t k) {
+                std::sort(vals.begin(), vals.end(), std::greater<std::uint64_t>());
+                std::uint64_t total = 0;
+                for (std::size_t i = 0; i < std::min(k, vals.size()); ++i) {
+                    total = sat_add(total, vals[i]);
+                }
+                return total;
+            };
+            if (policy_.load_concurrency_auto) {
+                // Auto mode only overlaps models with pairwise disjoint GPU sets. Find the maximum
+                // simultaneous host transient sum over any pairwise-disjoint subset.
+                const auto max_disjoint_transient =
+                    [&](const std::vector<std::uint64_t>& trans) -> std::uint64_t {
+                    std::uint64_t best = 0;
+                    const std::size_t n = items.size();
+                    std::set<int> used_gpus;
+                    const auto dfs = [&](auto& self_dfs, std::size_t idx, std::uint64_t cur) -> void {
+                        if (cur > best) { best = cur; }
+                        if (idx == n) { return; }
+                        // Branch 1: skip idx.
+                        self_dfs(self_dfs, idx + 1, cur);
+                        // Branch 2: include idx if its GPUs are disjoint from used_gpus.
+                        if (trans[idx] == 0) { return; }
+                        for (const int g : items[idx].gpu_set) {
+                            if (used_gpus.count(g)) { return; }
+                        }
+                        for (const int g : items[idx].gpu_set) { used_gpus.insert(g); }
+                        self_dfs(self_dfs, idx + 1, sat_add(cur, trans[idx]));
+                        for (const int g : items[idx].gpu_set) { used_gpus.erase(g); }
+                    };
+                    if (n <= 20) {
+                        dfs(dfs, 0, 0);
+                    } else {
+                        // Conservative fallback for very large startup groups.
+                        best = sum_top_k(trans, std::max<std::size_t>(1, all_devs.size()));
+                    }
+                    return best;
+                };
+                peak_ram    = sat_add(steady_ram, max_disjoint_transient(ram_transients));
+                peak_pinned = sat_add(steady_pinned, max_disjoint_transient(pin_transients));
+                for (const int dev : all_devs) {
+                    peak_dev[dev] = sat_add(steady_dev[dev], sum_top_k(dev_transients[dev], 1));
+                }
+            } else {
+                const std::size_t k = std::min<std::size_t>(policy_.load_concurrency, items.size());
+                peak_ram            = sat_add(steady_ram, sum_top_k(ram_transients, k));
+                peak_pinned         = sat_add(steady_pinned, sum_top_k(pin_transients, k));
+                for (const int dev : all_devs) {
+                    peak_dev[dev] = sat_add(steady_dev[dev], sum_top_k(dev_transients[dev], k));
+                }
+            }
         }
         const std::vector<int> dev_list(all_devs.begin(), all_devs.end());
         const SystemMemorySample sample = memory_hooks_.probe(dev_list);

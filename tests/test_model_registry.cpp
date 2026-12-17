@@ -950,6 +950,8 @@ struct SimModelSpec {
     bool fail_suspend                 = false;
     std::uint64_t snapshot_bytes            = 0; // pageable snapshot bytes allocated on suspend
     std::uint64_t sleep_retained_vram_bytes = 0; // workspace/graph VRAM retained while sleeping
+    std::uint64_t transient_vram_bytes      = 0;
+    std::uint64_t transient_ram_bytes       = 0;
     std::chrono::milliseconds unload_delay{0};
 };
 
@@ -1116,12 +1118,14 @@ LoadEstimator sim_estimator(const std::map<std::string, SimModelSpec>& specs) {
         est.suspend_supported = s.suspendable;
         est.devices.push_back({.device                = s.device,
                                .steady_bytes          = s.vram_bytes,
-                               .peak_bytes            = s.vram_bytes,
+                               .transient_peak_bytes  = s.transient_vram_bytes,
+                               .peak_bytes            = s.vram_bytes + s.transient_vram_bytes,
                                .suspend_release_bytes = s.suspendable ? s.vram_bytes : 0ULL,
                                .unload_release_bytes  = s.vram_bytes});
         est.host.steady_ram_bytes             = s.ram_bytes;
         est.host.steady_pinned_bytes          = s.pinned_bytes;
-        est.host.peak_ram_bytes               = s.ram_bytes;
+        est.host.transient_ram_bytes          = s.transient_ram_bytes;
+        est.host.peak_ram_bytes               = s.ram_bytes + s.transient_ram_bytes;
         est.host.peak_pinned_bytes            = s.pinned_bytes;
         est.host.suspend_additional_ram_bytes = s.snapshot_bytes;
         est.load_transition = ninfer::runtime::build_load_transition(est.devices, est.host);
@@ -2578,6 +2582,236 @@ void review_followup_regressions() {
         expect(reg.metrics().models_loaded == 0 && reg.metrics().models_sleeping == 0 &&
                    reg.metrics().evictions_total == 1,
                "denied idle suspension still lets expired unload_idle unload the model");
+    }
+
+    // 13. P0.2: Budgeted Qwen4 lossless fallback (host snapshots) is selected before evicting
+    // an idle resident model, and prefer_host_snapshots is propagated into EngineMemoryBudget.
+    {
+        SimMemory mem;
+        mem.free_vram[0] = 20 * kGiB; // 19 GiB usable after 1 GiB reserve
+        mem.free_ram     = 32 * kGiB;
+        Journal journal;
+        const std::map<std::string, SimModelSpec> specs{
+            {"resident", {.device = 0, .vram_bytes = 10 * kGiB, .ram_bytes = 2 * kGiB}},
+            {"qwen4", {.device = 0, .vram_bytes = 10 * kGiB, .ram_bytes = 2 * kGiB}},
+        };
+        bool saw_prefer_host_snapshots = false;
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        ModelRegistry reg(
+            {model("resident"), model("qwen4")}, policy,
+            [&](const ModelDefinition& def) {
+                if (def.id == "qwen4" && def.options.memory_budget &&
+                    def.options.memory_budget->prefer_host_snapshots) {
+                    saw_prefer_host_snapshots = true;
+                    SimModelSpec adjusted     = specs.at("qwen4");
+                    adjusted.vram_bytes       = 8 * kGiB;
+                    adjusted.ram_bytes        = 4 * kGiB;
+                    return std::make_unique<SimService>(def.id, adjusted, mem, journal);
+                }
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = [&](const ModelDefinition& def,
+                              const std::optional<ninfer::EngineMemoryBudget>& budget) {
+                 auto est = sim_estimator(specs)(def, budget);
+                 if (def.id == "qwen4" && budget && !budget->devices.empty() &&
+                     budget->devices[0].budget_bytes < 10 * kGiB &&
+                     budget->devices[0].budget_bytes >= 8 * kGiB) {
+                     est.host_snapshots           = true;
+                     est.devices[0].steady_bytes  = 8 * kGiB;
+                     est.devices[0].peak_bytes    = 8 * kGiB;
+                     est.host.steady_ram_bytes    = 4 * kGiB;
+                     est.host.peak_ram_bytes      = 4 * kGiB;
+                     est.host.steady_pinned_bytes = 4 * kGiB;
+                     est.host.peak_pinned_bytes   = 4 * kGiB;
+                     est.fits                     = true;
+                 }
+                 return est;
+             }});
+
+        { auto l = reg.acquire("resident"); }
+        { auto l = reg.acquire("qwen4"); }
+        expect(saw_prefer_host_snapshots,
+               "budgeted Qwen4 host_snapshots fallback propagated to Engine construction");
+        expect(reg.metrics().models_loaded == 2 && reg.metrics().evictions_total == 0,
+               "budgeted Qwen4 fallback avoided evicting idle resident model");
+    }
+
+    // 14. P0.5 Row 6: Order-aware sequential startup peaks. A and B each retain 4 GiB with
+    // peaks 7 GiB and 5 GiB. [A, B] fits in 9 GiB usable; [B, A] requires 11 GiB.
+    {
+        const std::map<std::string, SimModelSpec> specs{
+            {"a", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 1 * kGiB, .transient_vram_bytes = 3 * kGiB}},
+            {"b", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 1 * kGiB, .transient_vram_bytes = 1 * kGiB}},
+        };
+        auto make_startup = [](const std::string& id) {
+            ModelDefinition d = model(id);
+            d.load_on_startup = true;
+            return d;
+        };
+        // [A, B] in 10 GiB free (9 GiB usable after 1 GiB reserve) -> fits!
+        {
+            SimMemory mem;
+            mem.free_vram[0] = 10 * kGiB;
+            mem.free_ram     = 32 * kGiB;
+            Journal journal;
+            RegistryPolicy policy;
+            policy.models_max   = 0;
+            policy.memory_aware = true;
+            ModelRegistry reg(
+                {make_startup("a"), make_startup("b")}, policy,
+                [&](const ModelDefinition& def) {
+                    return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+                },
+                true,
+                {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+                 .estimator = sim_estimator(specs)});
+            reg.load_startup_models();
+            expect(reg.metrics().models_loaded == 2,
+                   "sequential startup [A, B] fits in 9 GiB usable VRAM");
+        }
+        // [B, A] in 10 GiB free (9 GiB usable) -> requires 11 GiB -> refused before loading!
+        {
+            SimMemory mem;
+            mem.free_vram[0] = 10 * kGiB;
+            mem.free_ram     = 32 * kGiB;
+            Journal journal;
+            RegistryPolicy policy;
+            policy.models_max   = 0;
+            policy.memory_aware = true;
+            ModelRegistry reg(
+                {make_startup("b"), make_startup("a")}, policy,
+                [&](const ModelDefinition& def) {
+                    return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+                },
+                true,
+                {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+                 .estimator = sim_estimator(specs)});
+            bool threw = false;
+            try {
+                reg.load_startup_models();
+            } catch (const ModelInsufficientMemory&) { threw = true; }
+            expect(threw && reg.metrics().models_loaded == 0,
+                   "sequential startup [B, A] refused at 9 GiB usable VRAM without loading");
+        }
+    }
+
+    // 15. P0.5 Row 7: Auto-concurrency startup on one GPU serializes host transients (6 GiB),
+    // while separate GPUs can overlap host transients (requires 8 GiB).
+    {
+        auto make_startup = [](const std::string& id) {
+            ModelDefinition d = model(id);
+            d.load_on_startup = true;
+            return d;
+        };
+        // Both on GPU 0: steady 2+2=4 GiB, single transient +2 GiB = 6 GiB usable (9 GiB free).
+        {
+            SimMemory mem;
+            mem.free_vram[0] = 24 * kGiB;
+            mem.free_ram     = 9 * kGiB; // 6 GiB usable after 3 GiB reserve
+            Journal journal;
+            const std::map<std::string, SimModelSpec> specs{
+                {"m1", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 2 * kGiB, .transient_ram_bytes = 2 * kGiB}},
+                {"m2", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 2 * kGiB, .transient_ram_bytes = 2 * kGiB}},
+            };
+            RegistryPolicy policy;
+            policy.models_max            = 0;
+            policy.memory_aware          = true;
+            policy.load_concurrency_auto = true;
+            ModelRegistry reg(
+                {make_startup("m1"), make_startup("m2")}, policy,
+                [&](const ModelDefinition& def) {
+                    return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+                },
+                true,
+                {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+                 .estimator = sim_estimator(specs)});
+            reg.load_startup_models();
+            expect(reg.metrics().models_loaded == 2,
+                   "auto-concurrency startup on one GPU fits in 6 GiB usable RAM");
+        }
+        // Separate GPUs (0 and 1): both transients can overlap -> needs 8 GiB usable -> refused at 6 GiB!
+        {
+            SimMemory mem;
+            mem.free_vram[0] = 24 * kGiB;
+            mem.free_vram[1] = 24 * kGiB;
+            mem.free_ram     = 9 * kGiB; // 6 GiB usable
+            Journal journal;
+            const std::map<std::string, SimModelSpec> specs{
+                {"m1", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 2 * kGiB, .transient_ram_bytes = 2 * kGiB}},
+                {"m2", {.device = 1, .vram_bytes = 4 * kGiB, .ram_bytes = 2 * kGiB, .transient_ram_bytes = 2 * kGiB}},
+            };
+            RegistryPolicy policy;
+            policy.models_max            = 0;
+            policy.memory_aware          = true;
+            policy.load_concurrency_auto = true;
+            ModelRegistry reg(
+                {make_startup("m1"), make_startup("m2")}, policy,
+                [&](const ModelDefinition& def) {
+                    return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+                },
+                true,
+                {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+                 .estimator = sim_estimator(specs)});
+            bool threw = false;
+            try {
+                reg.load_startup_models();
+            } catch (const ModelInsufficientMemory&) { threw = true; }
+            expect(threw && reg.metrics().models_loaded == 0,
+                   "auto-concurrency startup on separate GPUs reserves overlapping host transients");
+        }
+    }
+
+    // 16. P0.4 Row 8: Sleeping model retains 0 VRAM bytes but keeps an 8 GiB automatic GPU
+    // reserve. With 11 GiB free, unloading eligible A lets B use 4 GiB under the 1 GiB default
+    // reserve; with a manual hold on A, B is refused without disturbing A.
+    {
+        auto run_case = [](bool hold_a) {
+            SimMemory mem;
+            mem.free_vram[0] = 11 * kGiB;
+            mem.free_ram     = 32 * kGiB;
+            Journal journal;
+            const std::map<std::string, SimModelSpec> specs{
+                {"a", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = true, .snapshot_bytes = 1 * kGiB}},
+                {"b", {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 1 * kGiB}},
+            };
+            ModelDefinition def_a = model("a");
+            def_a.options.kv_capacity.mode                     = ninfer::KvCapacityMode::Automatic;
+            def_a.options.kv_capacity.automatic_headroom_bytes = 8 * kGiB;
+            ModelDefinition def_b = model("b");
+            RegistryPolicy policy;
+            policy.models_max   = 0;
+            policy.memory_aware = true;
+            ModelRegistry reg(
+                {def_a, def_b}, policy,
+                [&](const ModelDefinition& def) {
+                    return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+                },
+                true,
+                {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+                 .estimator = sim_estimator(specs)});
+
+            { auto l = reg.acquire("a"); }
+            reg.sleep("a", hold_a);
+            if (!hold_a) {
+                auto lb = reg.acquire("b");
+                expect(reg.metrics().models_loaded == 1 && reg.metrics().models_sleeping == 0,
+                       "unloading sleeper that holds only an 8 GiB GPU reserve admits B");
+            } else {
+                bool threw = false;
+                try {
+                    auto lb = reg.acquire("b");
+                } catch (const ModelInsufficientMemory&) { threw = true; }
+                expect(threw && reg.metrics().models_sleeping == 1 &&
+                           reg.metrics().models_loaded == 0,
+                       "held sleeper with 8 GiB GPU reserve refuses B without disturbing A");
+            }
+        };
+        run_case(false);
+        run_case(true);
     }
 }
 
