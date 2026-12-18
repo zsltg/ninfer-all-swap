@@ -1253,9 +1253,11 @@ ModelDescription HttpServer::model_description(const ModelRegistry::Lease& lease
                          .vision        = facts.vision,
                          .metadata      = facts.metadata};
     if (const auto status = registry_->status(lease.model())) {
-        out.status   = model_state_name(status->state);
-        out.aliases  = status->aliases;
-        out.draining = status->draining;
+        out.status           = model_state_name(status->state);
+        out.aliases          = status->aliases;
+        out.draining         = status->draining;
+        out.held             = status->held;
+        out.loading_progress = status->loading_progress;
     }
     out.path = lease.service().options().artifact_path;
     return out;
@@ -1267,30 +1269,34 @@ void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) 
         // Requests name the model, not its copies (--copies).
         if (!status.copy_of.empty()) { continue; }
         if (auto lease = registry_->observe(status.id)) {
-            ModelDescription description        = model_description(*lease);
-            description.args                    = status.arguments;
-            description.failed                  = status.failed;
-            description.last_error              = status.last_error;
-            description.draining                = status.draining;
-            description.memory                  = status.memory;
-            description.last_load_seconds       = status.last_load_seconds;
-            description.last_evict_seconds      = status.last_evict_seconds;
-            description.last_eviction_reason    = status.last_eviction_reason;
+            ModelDescription description     = model_description(*lease);
+            description.args                 = status.arguments;
+            description.failed               = status.failed;
+            description.last_error           = status.last_error;
+            description.draining             = status.draining;
+            description.held                 = status.held;
+            description.memory               = status.memory;
+            description.loading_progress     = status.loading_progress;
+            description.last_load_seconds    = status.last_load_seconds;
+            description.last_evict_seconds   = status.last_evict_seconds;
+            description.last_eviction_reason = status.last_eviction_reason;
             models.push_back(std::move(description));
             continue;
         }
-        models.push_back(ModelDescription{.id                     = status.id,
-                                          .status                 = model_state_name(status.state),
-                                          .loaded_facts           = false,
-                                          .args                   = status.arguments,
-                                          .aliases                = status.aliases,
-                                          .failed                 = status.failed,
-                                          .last_error             = status.last_error,
-                                          .draining               = status.draining,
-                                          .memory                 = status.memory,
-                                          .last_load_seconds      = status.last_load_seconds,
-                                          .last_evict_seconds     = status.last_evict_seconds,
-                                          .last_eviction_reason   = status.last_eviction_reason});
+        models.push_back(ModelDescription{.id                   = status.id,
+                                          .status               = model_state_name(status.state),
+                                          .loaded_facts         = false,
+                                          .args                 = status.arguments,
+                                          .aliases              = status.aliases,
+                                          .failed               = status.failed,
+                                          .last_error           = status.last_error,
+                                          .draining             = status.draining,
+                                          .held                 = status.held,
+                                          .memory               = status.memory,
+                                          .loading_progress     = status.loading_progress,
+                                          .last_load_seconds    = status.last_load_seconds,
+                                          .last_evict_seconds   = status.last_evict_seconds,
+                                          .last_eviction_reason = status.last_eviction_reason});
     }
     res.set_content(make_models_list(models, unix_time_now()), "application/json");
 }
@@ -1342,18 +1348,21 @@ void HttpServer::handle_model_residency(const httplib::Request& req,
         write_openai_error(res, error);
         return;
     }
+    const auto status = registry_->status(*resolved);
     if (auto lease = registry_->observe(*resolved)) {
         nlohmann::json out = residency_json(*resolved, lease->service().residency());
-        out["status"]      = model_state_name(registry_->status(*resolved)->state);
+        out["status"]      = status ? model_state_name(status->state) : "loaded";
+        if (status && status->held) { out["held"] = true; }
         res.set_content(out.dump(), "application/json");
         return;
     }
-    res.set_content(nlohmann::json{{"object", "model.residency"},
-                                   {"model", *resolved},
-                                   {"status", "unloaded"},
-                                   {"state", "unloaded"}}
-                        .dump(),
-                    "application/json");
+    const std::string state_name = status ? model_state_name(status->state) : "unloaded";
+    nlohmann::json out{{"object", "model.residency"},
+                       {"model", *resolved},
+                       {"status", state_name},
+                       {"state", state_name}};
+    if (status && status->held) { out["held"] = true; }
+    res.set_content(out.dump(), "application/json");
 }
 
 namespace {
@@ -1467,31 +1476,35 @@ void HttpServer::handle_model(const httplib::Request& req, httplib::Response& re
     if (auto lease = registry_->observe(*resolved)) {
         ModelDescription description = model_description(*lease);
         if (status) {
-            description.args                   = status->arguments;
-            description.failed                 = status->failed;
-            description.last_error             = status->last_error;
-            description.draining               = status->draining;
-            description.memory                 = status->memory;
-            description.last_load_seconds      = status->last_load_seconds;
-            description.last_evict_seconds     = status->last_evict_seconds;
-            description.last_eviction_reason   = status->last_eviction_reason;
+            description.args                 = status->arguments;
+            description.failed               = status->failed;
+            description.last_error           = status->last_error;
+            description.draining             = status->draining;
+            description.held                 = status->held;
+            description.memory               = status->memory;
+            description.loading_progress     = status->loading_progress;
+            description.last_load_seconds    = status->last_load_seconds;
+            description.last_evict_seconds   = status->last_evict_seconds;
+            description.last_eviction_reason = status->last_eviction_reason;
         }
         res.set_content(make_model_object(description, unix_time_now()), "application/json");
         return;
     }
     res.set_content(
-        make_model_object(ModelDescription{.id                     = *resolved,
-                                           .status                 = model_state_name(status->state),
-                                           .loaded_facts           = false,
-                                           .args                   = status->arguments,
-                                           .aliases                = status->aliases,
-                                           .failed                 = status->failed,
-                                           .last_error             = status->last_error,
-                                           .draining               = status->draining,
-                                           .memory                 = status->memory,
-                                           .last_load_seconds      = status->last_load_seconds,
-                                           .last_evict_seconds     = status->last_evict_seconds,
-                                           .last_eviction_reason   = status->last_eviction_reason},
+        make_model_object(ModelDescription{.id                   = *resolved,
+                                           .status               = model_state_name(status->state),
+                                           .loaded_facts         = false,
+                                           .args                 = status->arguments,
+                                           .aliases              = status->aliases,
+                                           .failed               = status->failed,
+                                           .last_error           = status->last_error,
+                                           .draining             = status->draining,
+                                           .held                 = status->held,
+                                           .memory               = status->memory,
+                                           .loading_progress     = status->loading_progress,
+                                           .last_load_seconds    = status->last_load_seconds,
+                                           .last_evict_seconds   = status->last_evict_seconds,
+                                           .last_eviction_reason = status->last_eviction_reason},
                           unix_time_now()),
         "application/json");
 }
@@ -1613,21 +1626,77 @@ void HttpServer::handle_router_models(const httplib::Request& req, httplib::Resp
 
 void HttpServer::handle_models_action(const httplib::Request& req, httplib::Response& res,
                                       std::string_view action) {
-    std::string model;
+    std::optional<std::string> model;
+    std::optional<bool> all;
+    std::optional<bool> wait;
+    std::optional<bool> auto_resume;
+    const bool allows_release_opts = action == "unload" || action == "sleep";
     try {
         const nlohmann::json body = nlohmann::json::parse(req.body.empty() ? "{}" : req.body);
-        if (!body.is_object() || !body.contains("model") || !body.at("model").is_string()) {
-            throw std::invalid_argument("model");
+        if (!body.is_object()) { throw std::invalid_argument("body must be a JSON object"); }
+        for (const auto& [key, value] : body.items()) {
+            if (key == "model") {
+                if (!value.is_string()) { throw std::invalid_argument("model must be a string"); }
+                model = value.get<std::string>();
+            } else if (key == "all" && allows_release_opts) {
+                if (!value.is_boolean()) { throw std::invalid_argument("all must be a boolean"); }
+                all = value.get<bool>();
+            } else if (key == "wait" && allows_release_opts) {
+                if (!value.is_boolean()) { throw std::invalid_argument("wait must be a boolean"); }
+                wait = value.get<bool>();
+            } else if (key == "auto_resume" && action == "sleep") {
+                if (!value.is_boolean()) {
+                    throw std::invalid_argument("auto_resume must be a boolean");
+                }
+                auto_resume = value.get<bool>();
+            } else {
+                throw std::invalid_argument("unexpected request field: " + key);
+            }
         }
-        model = body.at("model").get<std::string>();
-    } catch (const std::exception&) {
-        fail_residency(res, 400, "invalid_request",
-                       "request body must be a JSON object with a string model");
+        if (all.value_or(false)) {
+            if (!registry_->router()) {
+                throw std::invalid_argument("all: true is supported only in router mode");
+            }
+            if (model.has_value()) {
+                throw std::invalid_argument("all and model exclude each other");
+            }
+            if (wait.value_or(false)) {
+                throw std::invalid_argument("wait: true cannot be combined with all: true");
+            }
+        } else if (!model.has_value()) {
+            throw std::invalid_argument("request body must name model or set all: true");
+        }
+    } catch (const std::exception& error) {
+        fail_residency(res, 400, "invalid_request", error.what());
         return;
     }
-    const auto resolved = registry_->resolve(model);
+
+    if (all.value_or(false)) {
+        const BulkReleaseReport report =
+            action == "unload" ? registry_->unload_all()
+                               : registry_->sleep_all(/*hold=*/!auto_resume.value_or(true));
+        nlohmann::json results = nlohmann::json::array();
+        for (const ModelReleaseResult& entry : report.results) {
+            nlohmann::json item = {{"model", entry.model},
+                                   {"outcome", model_release_outcome_name(entry.outcome)}};
+            if (!entry.error.empty()) { item["error"] = entry.error; }
+            results.push_back(std::move(item));
+        }
+        const nlohmann::json response = {
+            {"success", report.complete},
+            {"results", std::move(results)},
+            {"note",
+             "Unloading every model releases model allocations, while the process primary CUDA "
+             "context stays resident on each touched GPU (a few hundred MiB per GPU) until "
+             "ninfer-serve exits."}};
+        res.status = report.any_failed ? 500 : (report.any_pending ? 409 : 200);
+        res.set_content(response.dump(), "application/json");
+        return;
+    }
+
+    const auto resolved = registry_->resolve(*model);
     if (!resolved) {
-        fail_residency(res, 404, "model_not_found", "model '" + model + "' not found");
+        fail_residency(res, 404, "model_not_found", "model '" + *model + "' not found");
         return;
     }
     try {
@@ -1667,9 +1736,26 @@ void HttpServer::handle_models_action(const httplib::Request& req, httplib::Resp
         if (action == "load") {
             registry_->load(*resolved);
         } else if (action == "unload") {
+            if (wait.has_value() && !*wait) {
+                const ModelReleaseResult result = registry_->try_unload(*resolved);
+                const bool ok = result.outcome == ModelReleaseOutcome::Unloaded ||
+                                result.outcome == ModelReleaseOutcome::NotLoaded;
+                nlohmann::json out = {
+                    {"success", ok},
+                    {"outcome", model_release_outcome_name(result.outcome)}};
+                if (!result.error.empty()) { out["error"] = result.error; }
+                const bool pending = result.outcome == ModelReleaseOutcome::Busy ||
+                                     result.outcome == ModelReleaseOutcome::Loading ||
+                                     result.outcome == ModelReleaseOutcome::Unloading;
+                res.status = result.outcome == ModelReleaseOutcome::Failed ? 500
+                                                                           : (pending ? 409 : 200);
+                res.set_content(out.dump(), "application/json");
+                return;
+            }
             registry_->unload(*resolved);
         } else {
-            registry_->sleep(*resolved, false, /*wait=*/false);
+            registry_->sleep(*resolved, /*hold=*/!auto_resume.value_or(true),
+                             /*wait=*/wait.value_or(false));
         }
         res.set_content(R"({"success":true})", "application/json");
     } catch (const ModelBusy& error) {
@@ -1689,11 +1775,11 @@ void HttpServer::handle_models_action(const httplib::Request& req, httplib::Resp
 
 void HttpServer::handle_models_sse(const httplib::Request&, httplib::Response& res) {
     prepare_sse_response(res);
-    auto cursor = std::make_shared<std::uint64_t>(0);
+    auto cursor = std::make_shared<ModelRegistry::EventCursor>();
     res.set_chunked_content_provider(
         "text/event-stream", [this, cursor](std::size_t, httplib::DataSink& sink) -> bool {
             std::vector<ModelEvent> events;
-            *cursor = registry_->events(*cursor, std::chrono::seconds(5), events);
+            registry_->events(*cursor, std::chrono::seconds(5), events);
             std::string out;
             for (const ModelEvent& event : events) {
                 if (event.event == "model_memory") {
@@ -1707,6 +1793,22 @@ void HttpServer::handle_models_sse(const httplib::Request&, httplib::Response& r
                     out += "data: " +
                            nlohmann::json{{"model", event.model},
                                           {"event", "model_memory"},
+                                          {"data", std::move(data)}}
+                               .dump() +
+                           "\n\n";
+                    continue;
+                }
+                if (event.event == "model_progress") {
+                    nlohmann::json data{
+                        {"phase", event.progress ? event.progress->phase : std::string()}};
+                    if (event.progress && event.progress->has_counter) {
+                        data["progress"] = {{"current", event.progress->current},
+                                            {"total", event.progress->total},
+                                            {"unit", event.progress->unit}};
+                    }
+                    out += "data: " +
+                           nlohmann::json{{"model", event.model},
+                                          {"event", "model_progress"},
                                           {"data", std::move(data)}}
                                .dump() +
                            "\n\n";

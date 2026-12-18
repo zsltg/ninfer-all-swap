@@ -25,6 +25,12 @@ inline constexpr std::size_t kDefaultMaxRequestBytes      = 384ULL << 20;
 inline constexpr std::size_t kDefaultResponseStoreRecords = 1024;
 inline constexpr std::size_t kDefaultResponseStoreBytes   = 256ULL << 20;
 
+enum class ModelSuspendMode : std::uint8_t {
+    Disabled,
+    Enabled,
+    Auto,
+};
+
 struct ServeOptions {
     bool help_requested = false;
     bool version_requested = false;
@@ -152,6 +158,9 @@ struct ServeOptions {
     // --model-suspend and its options: the residency API (suspend, resume) over fixed-address
     // device memory.
     ModelSuspendOptions suspend;
+    // How --model-suspend was given: auto leaves `suspend.enabled` false until the router resolves it
+    // from the model's family and devices (Engine::supports_suspend).
+    ModelSuspendMode suspend_mode = ModelSuspendMode::Disabled;
     // Router mode: no artifact argument; --models-dir and/or --models-preset name the models, which
     // load on demand. Every other option on the command line applies to each model.
     std::optional<std::filesystem::path> models_dir;

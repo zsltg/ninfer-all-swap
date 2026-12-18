@@ -2643,5 +2643,78 @@ int main() {
         }
     }
 
+    // Tri-state --model-suspend [auto|on|off|true|false] and --no-model-suspend grammar, layered
+    // overrides, INI config, and unchanged single-model --sleep-idle-seconds validation.
+    {
+        const auto bare = parse({"ninfer-serve", "model.ninfer", "--model-suspend"});
+        failures += check(bare.suspend.enabled && bare.suspend_mode == ModelSuspendMode::Enabled,
+                          "bare --model-suspend must enable suspend");
+
+        const auto auto_cli =
+            parse({"ninfer-serve", "--models-dir", "/models", "--model-suspend", "auto"});
+        failures += check(!auto_cli.suspend.enabled &&
+                              auto_cli.suspend_mode == ModelSuspendMode::Auto,
+                          "--model-suspend auto must set ModelSuspendMode::Auto");
+
+        const auto on_cli = parse({"ninfer-serve", "model.ninfer", "--model-suspend", "on"});
+        failures += check(on_cli.suspend.enabled && on_cli.suspend_mode == ModelSuspendMode::Enabled,
+                          "--model-suspend on must enable suspend");
+
+        const auto off_cli = parse({"ninfer-serve", "model.ninfer", "--model-suspend", "off"});
+        failures += check(!off_cli.suspend.enabled &&
+                              off_cli.suspend_mode == ModelSuspendMode::Disabled,
+                          "--model-suspend off must disable suspend");
+
+        const auto no_cli = parse({"ninfer-serve", "model.ninfer", "--no-model-suspend"});
+        failures += check(!no_cli.suspend.enabled &&
+                              no_cli.suspend_mode == ModelSuspendMode::Disabled,
+                          "--no-model-suspend must disable suspend");
+
+        // Later layer overrides earlier layer across auto/on/off/--no-model-suspend.
+        const auto layered = parse_serve_options(ninfer::product::CommandLine{
+            .program  = "ninfer-serve",
+            .artifact = std::nullopt,
+            .layers   = {
+                {.source = "layer0", .arguments = {"--models-dir", "/models", "--model-suspend"}},
+                {.source = "layer1", .arguments = {"--model-suspend", "auto"}},
+            }});
+        failures += check(!layered.suspend.enabled &&
+                              layered.suspend_mode == ModelSuspendMode::Auto,
+                          "later --model-suspend auto layer must override earlier --model-suspend");
+
+        bool invalid_value_rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--model-suspend", "maybe"});
+        } catch (const std::invalid_argument&) { invalid_value_rejected = true; }
+        failures += check(invalid_value_rejected, "--model-suspend maybe must be rejected");
+
+        // INI config file with model-suspend = auto.
+        const std::filesystem::path cfg_path =
+            std::filesystem::temp_directory_path() / "ninfer-test-suspend-auto.ini";
+        {
+            std::ofstream out(cfg_path);
+            out << "model = /models/m.ninfer\nmodel-suspend = auto\n";
+        }
+        const auto from_ini = parse({"ninfer-serve", "--config", cfg_path.string()});
+        std::filesystem::remove(cfg_path);
+        failures += check(!from_ini.suspend.enabled &&
+                              from_ini.suspend_mode == ModelSuspendMode::Auto,
+                          "INI model-suspend = auto must parse as ModelSuspendMode::Auto");
+
+        // Single-model --sleep-idle-seconds requires explicit --model-suspend, not auto or off.
+        for (const auto& bad : std::vector<std::vector<std::string>>{
+                 {"ninfer-serve", "model.ninfer", "--sleep-idle-seconds", "10"},
+                 {"ninfer-serve", "model.ninfer", "--model-suspend", "auto",
+                  "--sleep-idle-seconds", "10"}}) {
+            bool sleep_rejected = false;
+            try {
+                (void)parse(bad);
+            } catch (const std::invalid_argument&) { sleep_rejected = true; }
+            failures += check(sleep_rejected,
+                              "single-model --sleep-idle-seconds without explicit suspend must fail");
+        }
+    }
+
+
     return failures == 0 ? 0 : 1;
 }

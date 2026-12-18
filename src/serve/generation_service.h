@@ -6,6 +6,7 @@
 #include "ninfer/engine.h"
 #include "product/media_acquire/acquire.h"
 #include "serve/branch_memo.h"
+#include "serve/model_catalog.h"
 #include "serve/request.h"
 #include "serve/serve_options.h"
 
@@ -174,6 +175,15 @@ struct BranchRead {
 // The Engine configuration a serve invocation selects. Separate from the service so the mapping
 // from parsed options to what the Engine is actually started with can be checked without a model.
 [[nodiscard]] ninfer::EngineOptions make_engine_options(const ServeOptions& options);
+
+// The catalog's view of an artifact file, from Engine::inspect_artifact: tells models from
+// standalone n-gram and Engram tables, and a model's table digest. A file the Engine cannot read
+// as an artifact gives nothing.
+[[nodiscard]] ArtifactInspector make_catalog_artifact_inspector();
+
+// Sends every StartupEvent to both observers when both are set.
+[[nodiscard]] ninfer::StartupObserver compose_startup_observers(ninfer::StartupObserver first,
+                                                                 ninfer::StartupObserver second);
 
 // The acquisition policy of one request media source within the request's remaining media bytes.
 // A URL is fetched only when `url_max_bytes` (--media-urls) is not 0, and up to that many bytes;

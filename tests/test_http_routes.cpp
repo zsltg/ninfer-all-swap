@@ -1,17 +1,23 @@
+#include "product/logging/logging.h"
+#include "product/logging/startup_log.h"
 #include "runtime/engine/load_estimate.h"
+#include "serve/generation_service.h"
 #include "serve/http_server.h"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/logger.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -375,6 +381,364 @@ int main() {
             http_server->stop();
             serve_thread.join();
         }
+    }
+
+    // G1 HTTP routes: status.held, status.loading_phase/loading_progress, status.args, bulk
+    // POST /models/unload & /models/sleep contracts (400/200/409/500), GET /models/sse
+    // model_progress, single-model rejection, and StartupLogRenderer observer composition.
+    {
+        using ninfer::serve::ModelDefinition;
+        using ninfer::serve::ModelRegistry;
+        using ninfer::serve::ModelService;
+        using ninfer::serve::RegistryPolicy;
+
+        struct RouteService final : public ModelService {
+            bool can_suspend = false;
+            bool throw_on_suspend = false;
+            explicit RouteService(bool susp, bool fail_susp = false)
+                : can_suspend(susp), throw_on_suspend(fail_susp) {}
+            ninfer::serve::GenerationService& service() override {
+                throw std::logic_error("unused in route test");
+            }
+            bool suspendable() const override { return can_suspend; }
+            void suspend() override {
+                if (throw_on_suspend) { throw std::runtime_error("suspend error"); }
+            }
+            void resume() override {}
+        };
+
+        std::promise<void> phase1_entered;
+        std::promise<void> phase1_release;
+        std::shared_future<void> phase1_future = phase1_release.get_future().share();
+        bool phase1_released                   = false;
+        std::promise<void> load_entered;
+        std::promise<void> load_release;
+        std::shared_future<void> load_future = load_release.get_future().share();
+        bool load_released                   = false;
+        std::atomic<int> m1_loads{0};
+
+        ModelDefinition m1;
+        m1.id                    = "m1";
+        m1.options.artifact_path = "/models/m1.ninfer";
+        m1.arguments             = {"--ngram-table", "/models/m1-table.ninfer"};
+
+        ModelDefinition m2;
+        m2.id                    = "m2";
+        m2.options.artifact_path = "/models/m2.ninfer";
+
+        ModelRegistry router_reg(
+            {m1, m2}, RegistryPolicy{.models_max = 0},
+            [&](const ModelDefinition& def, ninfer::StartupObserver observer)
+                -> std::unique_ptr<ModelService> {
+                if (def.id == "m1") {
+                    const int load_num = ++m1_loads;
+                    if (load_num == 1) {
+                        observer.callback({.phase  = ninfer::StartupPhase::TargetPlan,
+                                           .status = ninfer::StartupStatus::Begin});
+                        phase1_entered.set_value();
+                        phase1_future.wait();
+                    }
+                    observer.callback({.phase         = ninfer::StartupPhase::WeightsMaterialize,
+                                       .status        = ninfer::StartupStatus::Begin,
+                                       .progress_unit = ninfer::StartupProgressUnit::Bytes,
+                                       .current       = 128,
+                                       .total         = 512});
+                    if (load_num == 1) {
+                        load_entered.set_value();
+                        load_future.wait();
+                    }
+                    return std::make_unique<RouteService>(true);
+                }
+                return std::make_unique<RouteService>(false);
+            },
+            true);
+
+        auto logger = std::make_shared<spdlog::logger>("http_routes_g1_test");
+        ninfer::serve::ServeOptions srv_opts;
+        srv_opts.host                  = "127.0.0.1";
+        srv_opts.models_dir            = "/models";
+        srv_opts.log_stats_interval_ms = 0;
+        std::unique_ptr<ninfer::serve::HttpServer> srv;
+        int port = 0;
+        for (int candidate = 39310; candidate < 39360; ++candidate) {
+            srv_opts.port = candidate;
+            auto trial    = std::make_unique<ninfer::serve::HttpServer>(srv_opts, logger);
+            if (trial->bind()) {
+                port = candidate;
+                srv  = std::move(trial);
+                break;
+            }
+        }
+        if (port <= 0 || !srv) {
+            failures += check(false, "failed to bind G1 HTTP route test server");
+        } else {
+            srv->attach(router_reg);
+            std::thread serve_t([&] { (void)srv->listen(); });
+            struct ServerCleanup {
+                ninfer::serve::HttpServer& s;
+                ModelRegistry& r;
+                std::thread& t;
+                std::promise<void>& p1_rel;
+                bool& p1_done;
+                std::promise<void>& l_rel;
+                bool& l_done;
+                ~ServerCleanup() {
+                    if (!p1_done) {
+                        p1_done = true;
+                        p1_rel.set_value();
+                    }
+                    if (!l_done) {
+                        l_done = true;
+                        l_rel.set_value();
+                    }
+                    try {
+                        r.unload("m1");
+                    } catch (...) {}
+                    try {
+                        r.unload("m2");
+                    } catch (...) {}
+                    s.stop();
+                    if (t.joinable()) { t.join(); }
+                }
+            } server_guard{*srv,           router_reg,   serve_t,
+                           phase1_release, phase1_released, load_release,
+                           load_released};
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            httplib::Client client("127.0.0.1", port);
+            client.set_read_timeout(5, 0);
+
+            // 1. Live loading_phase without counter omits loading_progress, then
+            //    loading_phase / loading_progress and status.args while m1 loads.
+            std::thread m1_loader([&] {
+                try {
+                    router_reg.load("m1");
+                } catch (const ninfer::serve::ModelNotLoaded&) {}
+            });
+            struct JoinGuard {
+                std::thread& t;
+                ~JoinGuard() {
+                    if (t.joinable()) { t.join(); }
+                }
+            } m1_loader_guard{m1_loader};
+
+            phase1_entered.get_future().wait();
+            const auto models_phase1 = client.Get("/models");
+            bool phase1_json_ok      = false;
+            if (models_phase1 && models_phase1->status == 200) {
+                const Json body = Json::parse(models_phase1->body);
+                for (const auto& entry : body.at("data")) {
+                    if (entry.at("id") == "m1") {
+                        const auto& st = entry.at("status");
+                        phase1_json_ok =
+                            st.at("value") == "loading" &&
+                            st.at("loading_phase") == "target_plan" &&
+                            !st.contains("loading_progress");
+                    }
+                }
+            }
+            failures += check(phase1_json_ok,
+                              "GET /models must report loading_phase and omit loading_progress "
+                              "when no counter is reported");
+            phase1_released = true;
+            phase1_release.set_value();
+
+            load_entered.get_future().wait();
+            const auto models_while_loading = client.Get("/models");
+            bool loading_json_ok            = false;
+            if (models_while_loading && models_while_loading->status == 200) {
+                const Json body = Json::parse(models_while_loading->body);
+                for (const auto& entry : body.at("data")) {
+                    if (entry.at("id") == "m1") {
+                        const auto& st = entry.at("status");
+                        loading_json_ok =
+                            st.at("value") == "loading" &&
+                            st.at("loading_phase") == "weights_materialize" &&
+                            st.at("loading_progress").at("current") == 128 &&
+                            st.at("loading_progress").at("total") == 512 &&
+                            st.at("loading_progress").at("unit") == "bytes" &&
+                            st.at("args") == Json::array({"--ngram-table", "/models/m1-table.ninfer"});
+                    }
+                }
+            }
+            failures += check(loading_json_ok,
+                              "GET /models must report loading_phase, loading_progress, and args");
+
+            // 2. While m1 loads, bulk unload returns 409 with m1 outcome == "loading" and note.
+            const auto bulk_during_load =
+                client.Post("/models/unload", R"({"all": true})", "application/json");
+            bool bulk_409_ok = false;
+            if (bulk_during_load && bulk_during_load->status == 409) {
+                const Json j = Json::parse(bulk_during_load->body);
+                bulk_409_ok  = !j.at("success").get<bool>() && j.contains("note") &&
+                              j.at("results").size() == 2;
+            }
+            failures += check(bulk_409_ok,
+                              "POST /models/unload all:true during load must return 409");
+
+            load_released = true;
+            load_release.set_value();
+            m1_loader.join();
+
+            // 3. Invalid request combinations -> 400 on /models/unload and /models/sleep.
+            for (const char* path : {"/models/unload", "/models/sleep"}) {
+                for (const char* bad_body :
+                     {R"({})", R"({"all": true, "model": "m1"})", R"({"all": true, "wait": true})"}) {
+                    const auto r = client.Post(path, bad_body, "application/json");
+                    failures += check(r && r->status == 400,
+                                      "invalid bulk release request body must return 400");
+                }
+            }
+            {
+                const auto r = client.Post(
+                    "/models/unload", R"({"model": "m1", "auto_resume": false})", "application/json");
+                failures += check(r && r->status == 400,
+                                  "auto_resume on POST /models/unload must return 400");
+            }
+
+            // 4. Bulk sleep with auto_resume: false holds models, status.held appears in GET /models.
+            router_reg.load("m1");
+            router_reg.load("m2");
+            const auto sleep_hold = client.Post(
+                "/models/sleep", R"({"all": true, "auto_resume": false})", "application/json");
+            bool sleep_hold_ok = false;
+            if (sleep_hold && sleep_hold->status == 200) {
+                const Json j = Json::parse(sleep_hold->body);
+                sleep_hold_ok = j.at("success").get<bool>() && j.at("results").size() == 2 &&
+                                j.at("results")[0].at("outcome") == "held" &&
+                                j.at("results")[1].at("outcome") == "held";
+            }
+            failures += check(sleep_hold_ok,
+                              "POST /models/sleep all:true auto_resume:false must return 200 held");
+
+            const auto get_m2 = client.Get("/v1/models/m2");
+            bool m2_held_ok   = false;
+            if (get_m2 && get_m2->status == 200) {
+                const Json j = Json::parse(get_m2->body);
+                m2_held_ok   = j.at("status").at("value") == "unloaded" &&
+                             j.at("status").at("held").get<bool>();
+            }
+            failures += check(m2_held_ok, "GET /v1/models/{id} must report status.held on held-unloaded");
+
+            // 5. Bulk unload all -> 200 with unloaded / not_loaded outcomes, and non-waiting
+            //    single-model unload returns 200 not_loaded when already unloaded.
+            const auto bulk_200 =
+                client.Post("/models/unload", R"({"all": true})", "application/json");
+            failures += check(bulk_200 && bulk_200->status == 200 &&
+                                  Json::parse(bulk_200->body).at("success").get<bool>(),
+                              "POST /models/unload all:true when idle/unloaded must return 200");
+            const auto single_nowait = client.Post(
+                "/models/unload", R"({"model": "m1", "wait": false})", "application/json");
+            failures += check(single_nowait && single_nowait->status == 200 &&
+                                  Json::parse(single_nowait->body).at("outcome") == "not_loaded",
+                              "POST /models/unload wait:false on unloaded must return 200 not_loaded");
+
+            // 6. GET /models/sse delivers model_progress and model_status events.
+            {
+                std::string sse_body;
+                std::thread sse_reader([&] {
+                    httplib::Client sse_client("127.0.0.1", port);
+                    sse_client.set_read_timeout(2, 0);
+                    (void)sse_client.Get(
+                        "/models/sse",
+                        [&](const char* data, std::size_t len) {
+                            sse_body.append(data, len);
+                            return sse_body.find("model_progress") == std::string::npos ||
+                                   sse_body.find("\"loaded\"") == std::string::npos;
+                        });
+                });
+                JoinGuard sse_guard{sse_reader};
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                router_reg.load("m1");
+                sse_reader.join();
+                failures += check(sse_body.find("model_progress") != std::string::npos &&
+                                      sse_body.find("weights_materialize") != std::string::npos &&
+                                      sse_body.find("model_status") != std::string::npos,
+                                  "GET /models/sse must stream model_progress alongside model_status");
+            }
+
+            // Unload m1 before stopping HttpServer so for_each_service does not call RouteService::service().
+            router_reg.unload("m1");
+
+            // 6b. Bulk release after registry stop returns HTTP 500 with failed outcomes and error text.
+            router_reg.stop();
+            const auto bulk_500 =
+                client.Post("/models/unload", R"({"all": true})", "application/json");
+            bool bulk_500_ok = false;
+            if (bulk_500 && bulk_500->status == 500) {
+                const Json j = Json::parse(bulk_500->body);
+                bulk_500_ok  = !j.at("success").get<bool>() && j.at("results").size() == 2 &&
+                              j.at("results")[0].at("outcome") == "failed" &&
+                              !j.at("results")[0].value("error", std::string()).empty() &&
+                              j.at("results")[1].at("outcome") == "failed" &&
+                              !j.at("results")[1].value("error", std::string()).empty();
+            }
+            failures += check(bulk_500_ok,
+                              "POST /models/unload all:true after stop must return 500 with failed outcomes");
+        }
+
+        // 7. Single-model mode rejects all:true with 400 on both unload and sleep.
+        ModelDefinition single_def;
+        single_def.id                    = "only";
+        single_def.options.artifact_path = "/models/only.ninfer";
+        ModelRegistry single_reg(
+            {single_def}, RegistryPolicy{},
+            [](const ModelDefinition&) { return std::make_unique<RouteService>(false); }, false);
+        ninfer::serve::ServeOptions single_opts;
+        single_opts.host                  = "127.0.0.1";
+        single_opts.artifact_path         = "/models/only.ninfer";
+        single_opts.log_stats_interval_ms = 0;
+        std::unique_ptr<ninfer::serve::HttpServer> single_srv;
+        int single_port = 0;
+        for (int candidate = 39360; candidate < 39410; ++candidate) {
+            single_opts.port = candidate;
+            auto trial       = std::make_unique<ninfer::serve::HttpServer>(single_opts, logger);
+            if (trial->bind()) {
+                single_port = candidate;
+                single_srv  = std::move(trial);
+                break;
+            }
+        }
+        if (single_srv && single_port > 0) {
+            single_srv->attach(single_reg);
+            std::thread st([&] { (void)single_srv->listen(); });
+            struct SingleCleanup {
+                ninfer::serve::HttpServer& s;
+                std::thread& t;
+                ~SingleCleanup() {
+                    s.stop();
+                    if (t.joinable()) { t.join(); }
+                }
+            } single_guard{*single_srv, st};
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            httplib::Client sc("127.0.0.1", single_port);
+            for (const char* path : {"/models/unload", "/models/sleep"}) {
+                const auto r = sc.Post(path, R"({"all": true})", "application/json");
+                failures += check(r && r->status == 400,
+                                  "single-model mode must reject bulk all:true with 400");
+            }
+        } else {
+            failures += check(false, "failed to bind single-model G1 HTTP route test server");
+        }
+
+        // 8. compose_startup_observers invokes both StartupLogRenderer and the second observer.
+        ninfer::product::LoggingOptions log_opts;
+        log_opts.logger_name = "test_startup_compose";
+        log_opts.level       = ninfer::product::LogLevel::Error;
+        ninfer::product::LoggingRuntime log_rt(log_opts);
+        ninfer::product::StartupLogRenderer renderer(log_rt);
+        int second_calls = 0;
+        auto composed    = ninfer::serve::compose_startup_observers(
+            renderer.observer(),
+            ninfer::StartupObserver{.callback = [&](const ninfer::StartupEvent& ev) {
+                if (ev.phase == ninfer::StartupPhase::EngineStartup) { ++second_calls; }
+            }});
+        composed.callback({.phase  = ninfer::StartupPhase::EngineStartup,
+                           .status = ninfer::StartupStatus::Begin});
+        composed.callback({.phase  = ninfer::StartupPhase::EngineStartup,
+                           .status = ninfer::StartupStatus::Complete});
+        failures += check(second_calls == 2,
+                          "compose_startup_observers must forward every event to both observers");
     }
 
     if (failures == 0) { std::cout << "http routes tests passed\n"; }

@@ -305,6 +305,15 @@ Json footprint_view_json(const MemoryFootprintView& view) {
 Json model_status_json(const ModelDescription& model) {
     Json status = {{"value", model.status}};
     if (!model.args.empty()) { status["args"] = model.args; }
+    if (model.held) { status["held"] = true; }
+    if (model.loading_progress && !model.loading_progress->phase.empty()) {
+        status["loading_phase"] = model.loading_progress->phase;
+        if (model.loading_progress->has_counter) {
+            status["loading_progress"] = {{"current", model.loading_progress->current},
+                                          {"total", model.loading_progress->total},
+                                          {"unit", model.loading_progress->unit}};
+        }
+    }
     if (model.draining) { status["draining"] = true; }
     if (model.memory.populated) { status["memory"] = serialize_model_memory_report(model.memory); }
     if (model.last_load_seconds > 0.0) { status["last_load_ms"] = model.last_load_seconds * 1000.0; }

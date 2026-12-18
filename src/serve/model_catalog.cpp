@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 
 namespace ninfer::serve {
 namespace {
@@ -57,22 +59,106 @@ bool parse_bool(const std::string& section, const std::string& key, const std::s
     throw std::invalid_argument("preset [" + section + "]: " + key + " must be a boolean");
 }
 
+std::optional<CatalogArtifactInfo> inspect(const ArtifactInspector& inspector,
+                                           const std::filesystem::path& path) {
+    if (!inspector) { return std::nullopt; }
+    try {
+        return inspector(path);
+    } catch (const std::exception&) { return std::nullopt; }
+}
+
+bool is_standalone_table(const ArtifactInspector& inspector, const std::filesystem::path& path) {
+    const auto info = inspect(inspector, path);
+    return info && info->is_table;
+}
+
+// The state of --model-suspend in a list of layers: the last option that names it wins.
+enum class SuspendSetting : std::uint8_t { Unset, Auto, Explicit };
+
+bool is_suspend_option(const std::string& argument) {
+    return argument == "--model-suspend" || argument == "--no-model-suspend";
+}
+
+// True when the argument after `index` is the value of --model-suspend rather than another option.
+bool has_suspend_value(const std::vector<std::string>& arguments, std::size_t index) {
+    return arguments[index] == "--model-suspend" && index + 1 < arguments.size() &&
+           !arguments[index + 1].starts_with('-');
+}
+
+SuspendSetting suspend_setting(const std::vector<product::ArgumentLayer>& layers) {
+    SuspendSetting setting = SuspendSetting::Unset;
+    for (const product::ArgumentLayer& layer : layers) {
+        for (std::size_t i = 0; i < layer.arguments.size(); ++i) {
+            if (!is_suspend_option(layer.arguments[i])) { continue; }
+            if (has_suspend_value(layer.arguments, i)) {
+                setting = layer.arguments[i + 1] == "auto" ? SuspendSetting::Auto
+                                                          : SuspendSetting::Explicit;
+                ++i;
+            } else {
+                setting = SuspendSetting::Explicit;
+            }
+        }
+    }
+    return setting;
+}
+
+std::vector<product::ArgumentLayer>
+without_suspend_options(std::vector<product::ArgumentLayer> layers) {
+    for (product::ArgumentLayer& layer : layers) {
+        std::vector<std::string> kept;
+        for (std::size_t i = 0; i < layer.arguments.size(); ++i) {
+            if (is_suspend_option(layer.arguments[i])) {
+                if (has_suspend_value(layer.arguments, i)) { ++i; }
+                continue;
+            }
+            kept.push_back(std::move(layer.arguments[i]));
+        }
+        layer.arguments = std::move(kept);
+    }
+    return layers;
+}
+
+bool layers_name_ngram_table(const std::vector<product::ArgumentLayer>& layers) {
+    for (const product::ArgumentLayer& layer : layers) {
+        for (const std::string& argument : layer.arguments) {
+            if (argument == "--ngram-table" || argument == "--no-ngram-table") { return true; }
+        }
+    }
+    return false;
+}
+
+// The .ninfer files directly in `directory`, in path order.
+std::vector<std::filesystem::path> artifacts_in(const std::filesystem::path& directory) {
+    std::vector<std::filesystem::path> out;
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end;
+         it.increment(error)) {
+        if (is_artifact(it->path())) { out.push_back(it->path()); }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 } // namespace
 
-std::vector<CatalogModel> discover_models(const std::filesystem::path& directory) {
+std::vector<CatalogModel> discover_models(const std::filesystem::path& directory,
+                                          const ArtifactInspector& inspector) {
     if (!std::filesystem::is_directory(directory)) {
         throw std::invalid_argument("--models-dir is not a directory: " + directory.string());
     }
     std::vector<CatalogModel> out;
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
         if (is_artifact(entry.path())) {
+            if (is_standalone_table(inspector, entry.path())) { continue; }
             out.push_back({.id = entry.path().stem().string(), .artifact = entry.path()});
             continue;
         }
         if (!entry.is_directory()) { continue; }
         std::vector<std::filesystem::path> artifacts;
         for (const auto& inner : std::filesystem::directory_iterator(entry.path())) {
-            if (is_artifact(inner.path())) { artifacts.push_back(inner.path()); }
+            if (is_artifact(inner.path()) && !is_standalone_table(inspector, inner.path())) {
+                artifacts.push_back(inner.path());
+            }
         }
         if (artifacts.size() == 1) {
             out.push_back({.id = entry.path().filename().string(), .artifact = artifacts.front()});
@@ -85,9 +171,10 @@ std::vector<CatalogModel> discover_models(const std::filesystem::path& directory
 
 std::vector<CatalogModel> build_catalog(const std::optional<std::filesystem::path>& models_dir,
                                         const std::optional<product::ConfigFile>& preset,
-                                        const std::vector<product::ArgumentLayer>& shared) {
+                                        const std::vector<product::ArgumentLayer>& shared,
+                                        const ArtifactInspector& inspector) {
     std::vector<CatalogModel> models;
-    if (models_dir) { models = discover_models(*models_dir); }
+    if (models_dir) { models = discover_models(*models_dir, inspector); }
     product::ArgumentLayer global{.source = "preset [*]", .arguments = {}};
     if (preset) {
         for (const auto& section : preset->sections) {
@@ -138,6 +225,59 @@ std::vector<CatalogModel> build_catalog(const std::optional<std::filesystem::pat
         }
     }
     std::set<std::string> seen;
+    // Inspections of one build: a table file is read once for every model that could use it.
+    std::map<std::string, std::optional<CatalogArtifactInfo>> inspected;
+    const auto inspect_cached = [&](const std::filesystem::path& path) {
+        const std::string key = path.lexically_normal().string();
+        const auto found      = inspected.find(key);
+        if (found != inspected.end()) { return found->second; }
+        return inspected.emplace(key, inspect(inspector, path)).first->second;
+    };
+    // A model that names a table it does not store takes the table artifact of the same family and
+    // digest, from its own directory first and then from the models directory. Geometry alone
+    // never matches: the table values are not compared, so another table of the same shape would
+    // change the model's output without a sign.
+    const auto bind_ngram_table = [&](CatalogModel& model) {
+        if (!inspector || layers_name_ngram_table(model.layers) ||
+            !std::filesystem::is_regular_file(model.artifact)) {
+            return;
+        }
+        const auto info = inspect_cached(model.artifact);
+        if (!info || info->is_table || !info->requires_external_table || info->embeds_table ||
+            info->table_digest.empty()) {
+            return;
+        }
+        std::vector<std::filesystem::path> directories;
+        directories.push_back(model.artifact.has_parent_path() ? model.artifact.parent_path()
+                                                               : std::filesystem::path("."));
+        std::error_code same_error;
+        if (models_dir &&
+            !(std::filesystem::equivalent(*models_dir, directories.front(), same_error) &&
+              !same_error)) {
+            directories.push_back(*models_dir);
+        }
+        for (const std::filesystem::path& directory : directories) {
+            for (const std::filesystem::path& candidate : artifacts_in(directory)) {
+                std::error_code candidate_error;
+                if (std::filesystem::equivalent(candidate, model.artifact, candidate_error) &&
+                    !candidate_error) {
+                    continue;
+                }
+                const auto other = inspect_cached(candidate);
+                if (!other || !other->is_table || other->table_family != info->table_family ||
+                    other->table_digest != info->table_digest ||
+                    (!info->table_format.empty() && !other->table_format.empty() &&
+                     other->table_format != info->table_format)) {
+                    continue;
+                }
+                model.layers.insert(model.layers.begin(),
+                                    product::ArgumentLayer{.source    = "auto ngram-table",
+                                                           .arguments = {"--ngram-table",
+                                                                         candidate.string()}});
+                return;
+            }
+        }
+    };
     for (CatalogModel& model : models) {
         for (const std::string& name : [&] {
                  std::vector<std::string> names{model.id};
@@ -149,11 +289,20 @@ std::vector<CatalogModel> build_catalog(const std::optional<std::filesystem::pat
             }
         }
         // Precedence, lowest first: the preset's global section, the model's own section, then the
-        // router's configuration files and command line.
+        // router's configuration files and command line. The router's `--model-suspend auto` is a
+        // default: it yields to the model's own explicit setting.
+        const bool yield_suspend = suspend_setting(model.layers) == SuspendSetting::Explicit &&
+                                   suspend_setting(shared) == SuspendSetting::Auto;
         std::vector<product::ArgumentLayer> layers{global};
         layers.insert(layers.end(), model.layers.begin(), model.layers.end());
-        layers.insert(layers.end(), shared.begin(), shared.end());
+        if (yield_suspend) {
+            const auto rest = without_suspend_options(shared);
+            layers.insert(layers.end(), rest.begin(), rest.end());
+        } else {
+            layers.insert(layers.end(), shared.begin(), shared.end());
+        }
         model.layers = std::move(layers);
+        bind_ngram_table(model);
     }
     if (models.empty()) {
         throw std::invalid_argument(

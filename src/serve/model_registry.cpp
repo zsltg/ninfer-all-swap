@@ -186,6 +186,62 @@ const char* model_state_name(ModelState state) noexcept {
     return "unloaded";
 }
 
+const char* model_release_outcome_name(ModelReleaseOutcome outcome) noexcept {
+    switch (outcome) {
+    case ModelReleaseOutcome::Unloaded:
+        return "unloaded";
+    case ModelReleaseOutcome::Unloading:
+        return "unloading";
+    case ModelReleaseOutcome::Sleeping:
+        return "sleeping";
+    case ModelReleaseOutcome::Held:
+        return "held";
+    case ModelReleaseOutcome::Busy:
+        return "busy";
+    case ModelReleaseOutcome::Loading:
+        return "loading";
+    case ModelReleaseOutcome::NotLoaded:
+        return "not_loaded";
+    case ModelReleaseOutcome::Failed:
+        return "failed";
+    }
+    return "not_loaded";
+}
+
+const char* startup_phase_name(ninfer::StartupPhase phase) noexcept {
+    switch (phase) {
+    case ninfer::StartupPhase::EngineStartup:
+        return "engine_startup";
+    case ninfer::StartupPhase::CudaInitialize:
+        return "cuda_initialize";
+    case ninfer::StartupPhase::ArtifactInspect:
+        return "artifact_inspect";
+    case ninfer::StartupPhase::TargetPlan:
+        return "target_plan";
+    case ninfer::StartupPhase::WeightsMaterialize:
+        return "weights_materialize";
+    case ninfer::StartupPhase::WeightsStagingPin:
+        return "weights_staging_pin";
+    case ninfer::StartupPhase::TargetFinalize:
+        return "target_finalize";
+    case ninfer::StartupPhase::FrontendInitialize:
+        return "frontend_initialize";
+    case ninfer::StartupPhase::ProgramInitialize:
+        return "program_initialize";
+    case ninfer::StartupPhase::HostStatePin:
+        return "host_state_pin";
+    case ninfer::StartupPhase::HostKvPin:
+        return "host_kv_pin";
+    case ninfer::StartupPhase::CudaGraphPrepare:
+        return "cuda_graph_prepare";
+    case ninfer::StartupPhase::PrefixCacheLoad:
+        return "prefix_cache_load";
+    case ninfer::StartupPhase::EngineFinalize:
+        return "engine_finalize";
+    }
+    return "engine_startup";
+}
+
 ModelRegistry::ModelRegistry(std::vector<ModelDefinition> models, RegistryPolicy policy,
                              ModelServiceFactory factory, bool router,
                              MemoryControllerHooks memory_hooks)
@@ -197,7 +253,21 @@ ModelRegistry::ModelRegistry(std::vector<ModelDefinition> models, RegistryPolicy
         if (!router && models_.size() != 0 && definition.copy_of != model) {
             throw std::invalid_argument("single-model mode serves one model and its copies");
         }
-        models_.push_back(Slot{.definition = std::move(definition)});
+        models_.push_back(Slot{.definition = std::move(definition),
+                               .progress   = std::make_shared<Slot::ProgressState>()});
+    }
+    // `--model-suspend auto` becomes a plain on or off by what each model can do on this host.
+    for (Slot& slot : models_) {
+        ServeOptions& options = slot.definition.options;
+        if (options.suspend_mode != ModelSuspendMode::Auto) { continue; }
+        bool can_suspend = false;
+        if (memory_hooks_.can_suspend) {
+            try {
+                can_suspend = memory_hooks_.can_suspend(slot.definition);
+            } catch (const std::exception&) { can_suspend = false; }
+        }
+        options.suspend.enabled = can_suspend;
+        options.suspend_mode    = can_suspend ? ModelSuspendMode::Enabled : ModelSuspendMode::Disabled;
     }
     for (std::size_t index = 0; index < models_.size(); ++index) {
         const std::string& copied = models_[index].definition.copy_of;
@@ -241,8 +311,13 @@ void ModelRegistry::stop() noexcept {
     {
         std::lock_guard lock(mutex_);
         stopping_ = true;
+        {
+            std::lock_guard p_lock(progress_channel_.mutex);
+            progress_channel_.stopping = true;
+        }
     }
     changed_.notify_all();
+    progress_channel_.cv.notify_all();
 }
 
 bool ModelRegistry::memory_routing_active() const noexcept {
@@ -356,7 +431,12 @@ void ModelRegistry::publish_memory_locked(std::size_t index, std::string error) 
         events_.pop_front();
         ++first_event_;
     }
+    {
+        std::lock_guard p_lock(progress_channel_.mutex);
+        ++progress_channel_.state_generation;
+    }
     changed_.notify_all();
+    progress_channel_.cv.notify_all();
 }
 
 void ModelRegistry::emit_router_log(std::string_view event, std::string_view model,
@@ -460,7 +540,12 @@ void ModelRegistry::publish_locked(std::size_t index) {
         events_.pop_front();
         ++first_event_;
     }
+    {
+        std::lock_guard p_lock(progress_channel_.mutex);
+        ++progress_channel_.state_generation;
+    }
     changed_.notify_all();
+    progress_channel_.cv.notify_all();
 }
 
 bool ModelRegistry::begin_unload_locked(std::unique_lock<std::mutex>& lock, std::size_t index) {
@@ -509,7 +594,7 @@ bool ModelRegistry::put_to_sleep_locked(std::unique_lock<std::mutex>& lock, std:
 }
 
 bool ModelRegistry::unload_locked(std::unique_lock<std::mutex>& lock, std::size_t index,
-                                  std::string reason) {
+                                  std::string reason, bool hold_after) {
     const auto started      = Clock::now();
     const bool was_sleeping = models_[index].state == ModelState::Sleeping;
     if (!begin_unload_locked(lock, index)) { return false; }
@@ -523,7 +608,9 @@ bool ModelRegistry::unload_locked(std::unique_lock<std::mutex>& lock, std::size_
     slot.homes.clear();
     slot.state              = ModelState::Unloaded;
     slot.draining           = false;
-    slot.held               = false;
+    slot.held               = hold_after;
+    slot.pending_unload     = false;
+    slot.pending_hold       = false;
     slot.guaranteed_device_peaks.clear();
     slot.guaranteed_ram_peak    = 0;
     slot.guaranteed_pinned_peak = 0;
@@ -539,14 +626,331 @@ bool ModelRegistry::unload_locked(std::unique_lock<std::mutex>& lock, std::size_
     return true;
 }
 
+bool ModelRegistry::host_allows_sleep_locked(std::size_t index) const {
+    if (!memory_routing_active()) { return true; }
+    const Slot& slot = models_[index];
+    if (!slot.service) { return false; }
+    const auto sleep_t = slot.service->sleep_transition();
+    if (sleep_t.additional_peak_ram_bytes == 0 && sleep_t.additional_peak_pinned_bytes == 0) {
+        return true;
+    }
+    // Sample resident host backing before probing live free RAM, and apply the same pending
+    // commitments and maximum model headroom as admission.
+    std::uint64_t pending_ram    = 0;
+    std::uint64_t pending_pinned = 0;
+    std::uint64_t max_ram_headroom =
+        explicit_model_ram_headroom(slot.definition.options);
+    for (const Slot& other : models_) {
+        if (!other.service ||
+            (other.state != ModelState::Loaded && other.state != ModelState::Sleeping)) {
+            continue;
+        }
+        const auto backing = other.service->current_backing();
+        pending_ram        = sat_add(
+            pending_ram,
+            ninfer::runtime::unbacked_commitment_bytes(other.guaranteed_ram_peak, backing.ram_bytes));
+        pending_pinned = sat_add(
+            pending_pinned, ninfer::runtime::unbacked_commitment_bytes(other.guaranteed_pinned_peak,
+                                                                       backing.pinned_bytes));
+        max_ram_headroom =
+            std::max<std::uint64_t>(max_ram_headroom, explicit_model_ram_headroom(other.definition.options));
+    }
+    const SystemMemorySample sample = memory_hooks_.probe(all_tracked_devices_locked());
+    const std::uint64_t ram_hr      = ninfer::runtime::effective_headroom_bytes(
+        policy_.ram_reserve_bytes, ninfer::runtime::kDefaultRouterHostHeadroomBytes,
+        max_ram_headroom);
+    const ninfer::runtime::HostAdmissionBudget host_budget{
+        .live_free_ram_bytes = sample.host_ram_free_bytes,
+        .pending_unbacked    = {.ram_bytes    = pending_ram,
+                                .pinned_bytes = std::min(pending_pinned, pending_ram)},
+        .headroom_bytes      = ram_hr,
+        .pin_limit_bytes     = sample.host_pinned_free_bytes,
+        .allow_unknown_ram   = false,
+    };
+    return ninfer::runtime::assess_host_admission(
+               host_budget, {.ram_bytes    = sleep_t.additional_peak_ram_bytes,
+                             .pinned_bytes = sleep_t.additional_peak_pinned_bytes})
+        .admitted();
+}
+
+void ModelRegistry::clear_slot_progress(std::size_t index) noexcept {
+    if (!models_[index].progress) { return; }
+    std::lock_guard p_lock(models_[index].progress->mutex);
+    models_[index].progress->current = {};
+    models_[index].progress->last_phase.reset();
+    models_[index].progress->last_sse_emit = {};
+}
+
+ninfer::StartupObserver ModelRegistry::make_progress_observer(
+    std::size_t index, std::shared_ptr<std::atomic<bool>> active) {
+    const std::string model_id                      = models_[index].definition.id;
+    const std::shared_ptr<Slot::ProgressState> prog = models_[index].progress;
+    return ninfer::StartupObserver{
+        .callback = [this, model_id, prog, active = std::move(active)](
+                        const ninfer::StartupEvent& event) {
+            if (!active->load(std::memory_order_acquire)) { return; }
+            const Clock::time_point now = Clock::now();
+            bool emit_sse               = false;
+            ModelLoadingProgress snapshot;
+            {
+                std::lock_guard s_lock(prog->mutex);
+                if (!active->load(std::memory_order_acquire)) { return; }
+                const bool phase_changed =
+                    !prog->last_phase.has_value() || *prog->last_phase != event.phase;
+                prog->current.phase = startup_phase_name(event.phase);
+                if (event.progress_unit == ninfer::StartupProgressUnit::Bytes) {
+                    prog->current.has_counter = true;
+                    prog->current.current     = event.current;
+                    prog->current.total       = event.total;
+                    prog->current.unit        = "bytes";
+                } else if (event.status == ninfer::StartupStatus::Begin) {
+                    prog->current.has_counter = false;
+                    prog->current.current     = 0;
+                    prog->current.total       = 0;
+                    prog->current.unit.clear();
+                }
+                if (event.status == ninfer::StartupStatus::Begin || phase_changed) {
+                    emit_sse            = true;
+                    prog->last_phase    = event.phase;
+                    prog->last_sse_emit = now;
+                } else if (event.status == ninfer::StartupStatus::Progress &&
+                           now - prog->last_sse_emit >= std::chrono::milliseconds(250)) {
+                    emit_sse            = true;
+                    prog->last_sse_emit = now;
+                }
+                snapshot = prog->current;
+            }
+            if (!emit_sse) { return; }
+            {
+                std::lock_guard c_lock(progress_channel_.mutex);
+                if (progress_channel_.stopping) { return; }
+                progress_channel_.events.push_back(ModelEvent{.model    = model_id,
+                                                              .event    = "model_progress",
+                                                              .state    = ModelState::Loading,
+                                                              .progress = std::move(snapshot)});
+                while (progress_channel_.events.size() > kKeptEvents) {
+                    progress_channel_.events.pop_front();
+                    ++progress_channel_.first_seq;
+                }
+            }
+            progress_channel_.cv.notify_all();
+        }};
+}
+
+void ModelRegistry::abort_waiters_for_slot_locked(std::size_t index, bool sleep_mode, bool hold,
+                                                  bool clear_all_drains) {
+    if (drain_reservation_ && (clear_all_drains || drain_reservation_->owner == index)) {
+        for (const std::size_t victim : drain_reservation_->victims) {
+            if (models_[victim].draining) {
+                models_[victim].draining = false;
+                publish_locked(victim);
+            }
+        }
+        drain_reservation_.reset();
+    }
+    if (clear_all_drains) {
+        for (std::size_t i = 0; i < models_.size(); ++i) {
+            if (models_[i].draining) {
+                models_[i].draining = false;
+                publish_locked(i);
+            }
+        }
+    }
+    Slot& slot = models_[index];
+    if (!slot.load_attempt) { return; }
+    slot.load_attempt->abort_for_release = true;
+    slot.load_attempt->failure_kind      = LoadFailureKind::NotLoaded;
+    slot.load_attempt->failure =
+        "model '" + slot.definition.id + "' release was requested";
+    if (slot.state == ModelState::Loading) {
+        slot.pending_unload = true;
+        if (sleep_mode && hold) { slot.pending_hold = true; }
+    } else {
+        if (router_) {
+            std::erase_if(admissions_,
+                          [&](const AdmissionEntry& e) { return e.index == index; });
+        }
+        release_active_load_locked(index);
+        if (eviction_owner_ != index) { slot.load_attempt.reset(); }
+    }
+    changed_.notify_all();
+}
+
+ModelReleaseResult ModelRegistry::release_slot_nonblocking_locked(std::unique_lock<std::mutex>& lock,
+                                                                  std::size_t index, bool sleep_mode,
+                                                                  bool hold) {
+    Slot& slot              = models_[index];
+    const std::string model = slot.definition.id;
+    if (slot.state == ModelState::Loading) {
+        abort_waiters_for_slot_locked(index, sleep_mode, hold, false);
+        slot.pending_unload = true;
+        if (sleep_mode && hold) { slot.pending_hold = true; }
+        return {.model = model, .outcome = ModelReleaseOutcome::Loading};
+    }
+    if (slot.load_attempt) { abort_waiters_for_slot_locked(index, sleep_mode, hold, false); }
+    if (slot.state == ModelState::Unloading) {
+        return {.model = model, .outcome = ModelReleaseOutcome::Unloading};
+    }
+    if (slot.state == ModelState::Unloaded) {
+        if (sleep_mode) {
+            if (hold && !slot.held) {
+                slot.held = true;
+                publish_locked(index);
+            }
+            if (slot.held) { return {.model = model, .outcome = ModelReleaseOutcome::Held}; }
+        }
+        return {.model = model, .outcome = ModelReleaseOutcome::NotLoaded};
+    }
+    if (slot.state == ModelState::Sleeping) {
+        if (sleep_mode) {
+            if (hold && !slot.held) {
+                slot.held = true;
+                publish_locked(index);
+            }
+            return {.model   = model,
+                    .outcome = slot.held ? ModelReleaseOutcome::Held : ModelReleaseOutcome::Sleeping};
+        }
+        if (slot.requests != 0 || slot.leases != 0) {
+            return {.model = model, .outcome = ModelReleaseOutcome::Busy};
+        }
+        try {
+            if (!unload_locked(lock, index, "manual", false)) {
+                return {.model   = model,
+                        .outcome = ModelReleaseOutcome::Failed,
+                        .error   = "the server is stopping"};
+            }
+            return {.model = model, .outcome = ModelReleaseOutcome::Unloaded};
+        } catch (const std::exception& error) {
+            return {.model = model, .outcome = ModelReleaseOutcome::Failed, .error = error.what()};
+        }
+    }
+    // ModelState::Loaded
+    if (slot.requests != 0 || slot.leases != 0) {
+        return {.model = model, .outcome = ModelReleaseOutcome::Busy};
+    }
+    if (sleep_mode) {
+        const bool try_suspend = slot.service->suspendable() && host_allows_sleep_locked(index);
+        if (try_suspend) {
+            try {
+                if (!put_to_sleep_locked(lock, index, hold, "manual")) {
+                    return {.model   = model,
+                            .outcome = ModelReleaseOutcome::Failed,
+                            .error   = "the server is stopping"};
+                }
+                return {.model   = model,
+                        .outcome = hold ? ModelReleaseOutcome::Held : ModelReleaseOutcome::Sleeping};
+            } catch (const ninfer::RequestError& error) {
+                if (error.kind() == ninfer::RequestErrorKind::Overloaded) {
+                    return {.model = model, .outcome = ModelReleaseOutcome::Busy};
+                }
+            } catch (const std::exception&) {
+                // Fall back to unloading below so VRAM is freed.
+            }
+        }
+        Slot& after = models_[index];
+        if (after.state == ModelState::Loading) {
+            return {.model = model, .outcome = ModelReleaseOutcome::Loading};
+        }
+        if (after.state == ModelState::Unloading) {
+            return {.model = model, .outcome = ModelReleaseOutcome::Unloading};
+        }
+        if (after.state == ModelState::Unloaded) {
+            return {.model   = model,
+                    .outcome = after.held ? ModelReleaseOutcome::Held
+                                          : ModelReleaseOutcome::Unloaded};
+        }
+        if (after.requests != 0 || after.leases != 0) {
+            return {.model = model, .outcome = ModelReleaseOutcome::Busy};
+        }
+        try {
+            if (!unload_locked(lock, index, "manual", hold)) {
+                return {.model   = model,
+                        .outcome = ModelReleaseOutcome::Failed,
+                        .error   = "the server is stopping"};
+            }
+            return {.model   = model,
+                    .outcome = hold ? ModelReleaseOutcome::Held : ModelReleaseOutcome::Unloaded};
+        } catch (const std::exception& error) {
+            return {.model = model, .outcome = ModelReleaseOutcome::Failed, .error = error.what()};
+        }
+    }
+    try {
+        if (!unload_locked(lock, index, "manual", false)) {
+            return {.model   = model,
+                    .outcome = ModelReleaseOutcome::Failed,
+                    .error   = "the server is stopping"};
+        }
+        return {.model = model, .outcome = ModelReleaseOutcome::Unloaded};
+    } catch (const std::exception& error) {
+        return {.model = model, .outcome = ModelReleaseOutcome::Failed, .error = error.what()};
+    }
+}
+
+BulkReleaseReport ModelRegistry::release_all(bool sleep_mode, bool hold) {
+    std::unique_lock lock(mutex_);
+    struct BulkGuard {
+        ModelRegistry& reg;
+        explicit BulkGuard(ModelRegistry& r) noexcept : reg(r) { ++reg.bulk_release_active_; }
+        ~BulkGuard() noexcept {
+            if (reg.bulk_release_active_ > 0) { --reg.bulk_release_active_; }
+            reg.changed_.notify_all();
+        }
+    } bulk_guard(*this);
+
+    if (stopping_) {
+        BulkReleaseReport report;
+        for (const Slot& slot : models_) {
+            if (!slot.definition.copy_of.empty()) { continue; }
+            report.results.push_back({.model   = slot.definition.id,
+                                      .outcome = ModelReleaseOutcome::Failed,
+                                      .error   = "the server is stopping"});
+        }
+        report.complete   = false;
+        report.any_failed = !report.results.empty();
+        return report;
+    }
+
+    for (std::size_t i = 0; i < models_.size(); ++i) {
+        abort_waiters_for_slot_locked(i, sleep_mode, hold, i == 0);
+    }
+
+    BulkReleaseReport report;
+    for (std::size_t i = 0; i < models_.size(); ++i) {
+        if (!models_[i].definition.copy_of.empty()) { continue; }
+        ModelReleaseResult result = release_slot_nonblocking_locked(lock, i, sleep_mode, hold);
+        if (result.outcome == ModelReleaseOutcome::Failed) { report.any_failed = true; }
+        if (result.outcome == ModelReleaseOutcome::Busy ||
+            result.outcome == ModelReleaseOutcome::Loading ||
+            result.outcome == ModelReleaseOutcome::Unloading) {
+            report.any_pending = true;
+        }
+        report.results.push_back(std::move(result));
+    }
+    report.complete = !report.any_failed && !report.any_pending;
+    return report;
+}
+
 std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
-    std::unique_lock<std::mutex>& lock, std::size_t keep, Clock::time_point deadline,
+    std::unique_lock<std::mutex>& lock, std::size_t keep,
+    const std::shared_ptr<LoadAttempt>& attempt, Clock::time_point deadline,
     const CancelCheck& is_cancelled, std::optional<Clock::time_point>* first_evict_at) {
     Clock::time_point switch_at = Clock::now() + policy_.switch_after;
+    const auto check_aborted = [&] {
+        if (stopping_) { throw ModelLoadFailed("the server is stopping"); }
+        if (bulk_release_active_ > 0 || (attempt && attempt->abort_for_release) ||
+            models_[keep].pending_unload) {
+            const std::string msg =
+                attempt && !attempt->failure.empty()
+                    ? attempt->failure
+                    : "model '" + models_[keep].definition.id + "' release was requested";
+            throw ModelNotLoaded(msg);
+        }
+    };
     const auto wait_for_room = [&](Clock::time_point wake) {
         const Clock::time_point step_wake =
             is_cancelled ? std::min(wake, Clock::now() + kCancelPollInterval) : wake;
         const auto status = changed_.wait_until(lock, step_wake);
+        check_aborted();
         if (is_cancelled && poll_cancelled_unlocked(lock, is_cancelled)) {
             throw ModelAdmissionCancelled("admission cancelled for model '" +
                                           models_[keep].definition.id + "'");
@@ -841,7 +1245,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
     };
 
     for (;;) {
-        if (stopping_) { throw ModelLoadFailed("the server is stopping"); }
+        check_aborted();
         if (is_cancelled && poll_cancelled_unlocked(lock, is_cancelled)) {
             throw ModelAdmissionCancelled("admission cancelled for model '" +
                                           models_[keep].definition.id + "'");
@@ -895,6 +1299,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                             const auto retry =
                                 std::min(deadline, Clock::now() + std::chrono::milliseconds(50));
                             changed_.wait_until(lock, retry);
+                            check_aborted();
                             if (Clock::now() >= deadline) {
                                 throw ModelRoomTimeout(
                                     "timed out waiting for room to load model '" +
@@ -915,6 +1320,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                 eviction_owner_.reset();
                 changed_.notify_all();
                 if (!ok) { throw ModelLoadFailed("the server is stopping"); }
+                check_aborted();
                 const auto elapsed = Clock::now() - start;
                 deadline += elapsed;
                 switch_at += elapsed;
@@ -1045,9 +1451,11 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
             const auto retry_at = std::min(deadline, Clock::now() + std::chrono::milliseconds(10));
             if (changed_.wait_until(lock, retry_at) == std::cv_status::timeout &&
                 Clock::now() >= deadline) {
+                check_aborted();
                 throw ModelRoomTimeout("timed out waiting for stable memory sample to load model '" +
                                        models_[keep].definition.id + "'");
             }
+            check_aborted();
             continue;
         }
 
@@ -1419,6 +1827,7 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                             const auto retry =
                                 std::min(deadline, Clock::now() + std::chrono::milliseconds(50));
                             changed_.wait_until(lock, retry);
+                            check_aborted();
                             if (Clock::now() >= deadline) {
                                 throw ModelRoomTimeout(
                                     "timed out waiting for room to load model '" +
@@ -1626,9 +2035,18 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             throw ModelAdmissionCancelled("admission cancelled for model '" +
                                           models_[index].definition.id + "'");
         }
+        if (bulk_release_active_ > 0) {
+            throw ModelNotLoaded("a bulk model release is in progress");
+        }
+        if (slot.pending_unload) {
+            throw ModelNotLoaded("model '" + slot.definition.id + "' is unloading");
+        }
         if (slot.state == ModelState::Loaded) { return; }
-        if (respect_hold && slot.state == ModelState::Sleeping && slot.held) {
-            throw ModelNotLoaded("model '" + slot.definition.id + "' is suspended");
+        if (respect_hold && slot.held &&
+            (slot.state == ModelState::Sleeping || slot.state == ModelState::Unloaded)) {
+            throw ModelNotLoaded(slot.state == ModelState::Sleeping
+                                     ? "model '" + slot.definition.id + "' is suspended"
+                                     : "model '" + slot.definition.id + "' is unloaded and held");
         }
         if (slot.load_attempt && slot.load_attempt != owned_attempt) {
             const std::shared_ptr<LoadAttempt> attempt = slot.load_attempt;
@@ -1636,7 +2054,9 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             ++attempt->interested;
             bool took_over = false;
             for (;;) {
-                if (slot.load_attempt != attempt || stopping_) { break; }
+                if (slot.load_attempt != attempt || attempt->abort_for_release || stopping_) {
+                    break;
+                }
                 if (attempt->owner_transferred) {
                     attempt->owner_transferred = false;
                     owned_attempt              = attempt;
@@ -1647,7 +2067,8 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                 if (is_cancelled) {
                     changed_.wait_for(lock, kCancelPollInterval);
                     if (slot.load_attempt == attempt && !stopping_ &&
-                        !attempt->owner_transferred && poll_cancelled_unlocked(lock, is_cancelled)) {
+                        !attempt->abort_for_release && !attempt->owner_transferred &&
+                        poll_cancelled_unlocked(lock, is_cancelled)) {
                         --attempt->waiters;
                         if (attempt->interested > 0) { --attempt->interested; }
                         changed_.notify_all();
@@ -1657,7 +2078,7 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                 } else {
                     changed_.wait(lock, [&] {
                         return slot.load_attempt != attempt || attempt->owner_transferred ||
-                               stopping_;
+                               attempt->abort_for_release || stopping_;
                     });
                 }
             }
@@ -1674,6 +2095,11 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             }
             if (attempt->interested > 0) { --attempt->interested; }
             if (stopping_) { throw ModelLoadFailed("the server is stopping"); }
+            if (attempt->failure_kind == LoadFailureKind::NotLoaded || attempt->abort_for_release) {
+                throw ModelNotLoaded(attempt->failure.empty()
+                                         ? "model '" + slot.definition.id + "' release was requested"
+                                         : attempt->failure);
+            }
             if (attempt->failure_kind == LoadFailureKind::InsufficientMemory) {
                 throw ModelInsufficientMemory(attempt->failure);
             }
@@ -1747,10 +2173,41 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                     }
                     throw ModelLoadFailed("the server is stopping");
                 }
+                if (bulk_release_active_ > 0 || models_[index].pending_unload ||
+                    (owned_attempt && owned_attempt->abort_for_release)) {
+                    const std::string msg =
+                        owned_attempt && !owned_attempt->failure.empty()
+                            ? owned_attempt->failure
+                            : "model '" + definition.id + "' release was requested";
+                    if (owned_attempt) {
+                        owned_attempt->failure_kind = LoadFailureKind::NotLoaded;
+                        owned_attempt->failure      = msg;
+                        if (owned_attempt->interested > 0) { --owned_attempt->interested; }
+                        if (models_[index].load_attempt == owned_attempt) {
+                            models_[index].load_attempt.reset();
+                        }
+                        changed_.notify_all();
+                    }
+                    throw ModelNotLoaded(msg);
+                }
                 if (models_[index].state == ModelState::Loaded) { return; }
-                if (respect_hold && models_[index].state == ModelState::Sleeping &&
-                    models_[index].held) {
-                    throw ModelNotLoaded("model '" + definition.id + "' is suspended");
+                if (respect_hold && models_[index].held &&
+                    (models_[index].state == ModelState::Sleeping ||
+                     models_[index].state == ModelState::Unloaded)) {
+                    const std::string msg =
+                        models_[index].state == ModelState::Sleeping
+                            ? "model '" + definition.id + "' is suspended"
+                            : "model '" + definition.id + "' is unloaded and held";
+                    if (owned_attempt) {
+                        owned_attempt->failure_kind = LoadFailureKind::NotLoaded;
+                        owned_attempt->failure      = msg;
+                        if (owned_attempt->interested > 0) { --owned_attempt->interested; }
+                        if (models_[index].load_attempt == owned_attempt) {
+                            models_[index].load_attempt.reset();
+                        }
+                        changed_.notify_all();
+                    }
+                    throw ModelNotLoaded(msg);
                 }
                 if ((models_[index].load_attempt &&
                      models_[index].load_attempt != owned_attempt) ||
@@ -1848,7 +2305,7 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
         std::optional<ninfer::EngineMemoryBudget> admitted_budget;
         try {
             admitted_budget =
-                make_room_locked(lock, index, deadline, is_cancelled, &first_evict_at);
+                make_room_locked(lock, index, attempt, deadline, is_cancelled, &first_evict_at);
         } catch (const ModelAdmissionCancelled&) {
             if (attempt->interested > 0) { --attempt->interested; }
             if (attempt->interested > 0) {
@@ -1861,10 +2318,24 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                 if (eviction_owner_ == index) { eviction_owner_.reset(); }
                 attempt->cancelled = true;
                 ++cancelled_admissions_total_;
-                models_[index].load_attempt.reset();
+                if (models_[index].load_attempt == attempt) {
+                    models_[index].load_attempt.reset();
+                }
                 changed_.notify_all();
                 emit_router_log("admission_cancelled", definition.id, "caller_disconnected");
             }
+            throw;
+        } catch (const ModelNotLoaded& error) {
+            erase_admission();
+            release_active_load_locked(index);
+            if (eviction_owner_ == index) { eviction_owner_.reset(); }
+            if (attempt->interested > 0) { --attempt->interested; }
+            attempt->failure_kind = LoadFailureKind::NotLoaded;
+            attempt->failure      = error.what();
+            models_[index].pending_unload = false;
+            models_[index].pending_hold   = false;
+            if (models_[index].load_attempt == attempt) { models_[index].load_attempt.reset(); }
+            changed_.notify_all();
             throw;
         } catch (const ModelInsufficientMemory& error) {
             erase_admission();
@@ -1944,6 +2415,12 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
         ModelDefinition factory_def = definition;
         if (admitted_budget) { factory_def.options.memory_budget = admitted_budget; }
 
+        clear_slot_progress(index);
+        auto progress_active = std::make_shared<std::atomic<bool>>(true);
+        ninfer::StartupObserver progress_observer =
+            waking ? ninfer::StartupObserver{}
+                   : make_progress_observer(index, progress_active);
+
         const auto load_started = Clock::now();
         lock.unlock();
         std::unique_ptr<ModelService> created;
@@ -1952,15 +2429,31 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             if (sleeping != nullptr) {
                 sleeping->resume();
             } else {
-                created = factory_(factory_def);
+                created = factory_(factory_def, std::move(progress_observer));
             }
         } catch (...) { failure = std::current_exception(); }
+        progress_active->store(false, std::memory_order_release);
+        clear_slot_progress(index);
         lock.lock();
 
         release_active_load_locked(index);
         Slot& done = models_[index];
 
         if (failure) {
+            if (done.pending_unload || bulk_release_active_ > 0 || attempt->abort_for_release) {
+                done.pending_unload = false;
+                done.pending_hold   = false;
+                done.state          = waking ? ModelState::Sleeping : ModelState::Unloaded;
+                if (done.load_attempt == attempt) { done.load_attempt.reset(); }
+                attempt->failure_kind = LoadFailureKind::NotLoaded;
+                if (attempt->failure.empty()) {
+                    attempt->failure = "model '" + definition.id + "' release was requested";
+                }
+                if (attempt->interested > 0) { --attempt->interested; }
+                publish_locked(index);
+                changed_.notify_all();
+                throw ModelNotLoaded(attempt->failure);
+            }
             // Check for external OOM pressure: evict one idle model that releases the failed
             // resource and retry once.
             bool oom_retry    = false;
@@ -2042,7 +2535,9 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                 }
             }
             done.load_attempt.reset();
-            done.failed = true;
+            done.pending_unload = false;
+            done.pending_hold   = false;
+            done.failed         = true;
             ++load_failures_total_;
             try {
                 std::rethrow_exception(failure);
@@ -2054,6 +2549,40 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             publish_locked(index);
             emit_router_log("load_failed", definition.id, done.last_error);
             throw ModelLoadFailed(attempt->failure);
+        }
+
+        if (done.pending_unload) {
+            // Unload requested while loading: transition directly Loading -> Unloading -> Unloaded
+            // without ever becoming Loaded or running a request.
+            std::unique_ptr<ModelService> to_destroy =
+                created ? std::move(created) : std::move(done.service);
+            const bool hold_after = done.pending_hold;
+            done.pending_unload   = false;
+            done.pending_hold     = false;
+            done.load_attempt.reset();
+            done.state            = ModelState::Unloading;
+            attempt->failure_kind = LoadFailureKind::NotLoaded;
+            attempt->failure      = "model '" + definition.id + "' was unloaded while loading";
+            if (attempt->interested > 0) { --attempt->interested; }
+            publish_locked(index);
+            lock.unlock();
+            if (waking && to_destroy != nullptr) { to_destroy->prepare_sleeping_eviction(); }
+            to_destroy.reset();
+            lock.lock();
+            Slot& unloaded = models_[index];
+            unloaded.homes.clear();
+            unloaded.state  = ModelState::Unloaded;
+            unloaded.held   = hold_after;
+            unloaded.failed = false;
+            unloaded.last_error.clear();
+            unloaded.draining = false;
+            unloaded.guaranteed_device_peaks.clear();
+            unloaded.guaranteed_ram_peak    = 0;
+            unloaded.guaranteed_pinned_peak = 0;
+            refresh_slot_backing_locked(index);
+            publish_locked(index);
+            changed_.notify_all();
+            throw ModelNotLoaded(attempt->failure);
         }
 
         done.load_attempt.reset();
@@ -2150,8 +2679,17 @@ ModelRegistry::Lease ModelRegistry::acquire(std::string_view model, std::optiona
             throw ModelAdmissionCancelled("admission cancelled for model '" +
                                           slot.definition.id + "'");
         }
-        if (slot.state == ModelState::Sleeping && slot.held) {
-            throw ModelNotLoaded("model '" + slot.definition.id + "' is suspended");
+        if (bulk_release_active_ > 0) {
+            throw ModelNotLoaded("a bulk model release is in progress");
+        }
+        if (slot.pending_unload) {
+            throw ModelNotLoaded("model '" + slot.definition.id + "' is unloading");
+        }
+        if (slot.held &&
+            (slot.state == ModelState::Sleeping || slot.state == ModelState::Unloaded)) {
+            throw ModelNotLoaded(slot.state == ModelState::Sleeping
+                                     ? "model '" + slot.definition.id + "' is suspended"
+                                     : "model '" + slot.definition.id + "' is unloaded and held");
         }
         if (slot.state == ModelState::Loaded && slot.draining) {
             // It makes way for a waiting model first, then loads again for this request.
@@ -2208,6 +2746,9 @@ std::optional<ModelRegistry::Lease> ModelRegistry::observe(std::string_view mode
 void ModelRegistry::load(std::string_view model) {
     std::unique_lock lock(mutex_);
     const std::size_t index = require_locked(model);
+    if (bulk_release_active_ > 0) {
+        throw ModelNotLoaded("a bulk model release is in progress");
+    }
     models_[index].held     = false;
     make_loaded_locked(lock, index);
 }
@@ -2230,6 +2771,17 @@ void ModelRegistry::unload(std::string_view model) {
     }
 }
 
+ModelReleaseResult ModelRegistry::try_unload(std::string_view model) {
+    std::unique_lock lock(mutex_);
+    const std::size_t index = require_locked(model);
+    if (stopping_) {
+        return {.model   = models_[index].definition.id,
+                .outcome = ModelReleaseOutcome::Failed,
+                .error   = "the server is stopping"};
+    }
+    return release_slot_nonblocking_locked(lock, index, false, false);
+}
+
 void ModelRegistry::sleep(std::string_view model, bool hold, bool wait) {
     std::unique_lock lock(mutex_);
     const std::size_t index = require_locked(model);
@@ -2247,18 +2799,47 @@ void ModelRegistry::sleep(std::string_view model, bool hold, bool wait) {
             changed_.wait(lock);
             continue;
         }
-        if (!slot.service->suspendable()) {
-            throw ModelNotLoaded("model '" + slot.definition.id +
-                                 "' was not started with --model-suspend");
+        if (slot.service->suspendable() && host_allows_sleep_locked(index)) {
+            try {
+                if (!put_to_sleep_locked(lock, index, hold, "manual")) {
+                    throw ModelLoadFailed("the server is stopping");
+                }
+                return;
+            } catch (const ninfer::RequestError& error) {
+                if (error.kind() == ninfer::RequestErrorKind::Overloaded) {
+                    throw ModelBusy(error.what());
+                }
+            } catch (const ModelLoadFailed&) {
+                throw;
+            } catch (const std::exception&) {
+                // Fall back to unloading below so VRAM is freed.
+            }
+            Slot& after = models_[index];
+            if (after.state == ModelState::Unloaded) { return; }
+            if (after.state != ModelState::Loaded || after.requests != 0 ||
+                (!wait && after.leases)) {
+                if (!wait) { throw ModelBusy("model '" + after.definition.id + "' is in use"); }
+                changed_.wait(lock);
+                continue;
+            }
         }
-        if (!put_to_sleep_locked(lock, index, hold, "manual")) {
+        if (!unload_locked(lock, index, "manual", hold)) {
             throw ModelLoadFailed("the server is stopping");
         }
         return;
     }
 }
 
+BulkReleaseReport ModelRegistry::unload_all() { return release_all(false, false); }
+
+BulkReleaseReport ModelRegistry::sleep_all(bool hold) { return release_all(true, hold); }
+
 ModelStatusSnapshot ModelRegistry::snapshot_locked(const Slot& slot) const {
+    std::optional<ModelLoadingProgress> loading_progress;
+    if (slot.state == ModelState::Loading && slot.progress) {
+        std::lock_guard p_lock(slot.progress->mutex);
+        if (!slot.progress->current.phase.empty()) { loading_progress = slot.progress->current; }
+    }
     return ModelStatusSnapshot{.id                   = slot.definition.id,
                                .aliases              = slot.definition.aliases,
                                .state                = slot.state,
@@ -2273,6 +2854,7 @@ ModelStatusSnapshot ModelRegistry::snapshot_locked(const Slot& slot) const {
                                .draining             = slot.draining,
                                .copy_of              = slot.definition.copy_of,
                                .memory               = build_memory_report_locked(slot),
+                               .loading_progress     = std::move(loading_progress),
                                .last_load_seconds    = slot.last_load_seconds,
                                .last_evict_seconds   = slot.last_evict_seconds,
                                .last_eviction_reason = slot.last_eviction_reason};
@@ -2750,6 +3332,57 @@ std::uint64_t ModelRegistry::events(std::uint64_t cursor, std::chrono::milliseco
     return next();
 }
 
+void ModelRegistry::events(EventCursor& cursor, std::chrono::milliseconds wait,
+                           std::vector<ModelEvent>& out) {
+    const auto drain = [&](std::uint64_t& seen_state_gen, bool& stopping_now) -> bool {
+        const std::size_t before = out.size();
+        {
+            std::lock_guard lock(mutex_);
+            stopping_now                    = stopping_;
+            const std::uint64_t next_state  = first_event_ + events_.size();
+            if (cursor.state == 0) { cursor.state = next_state; }
+            if (cursor.state < first_event_) { cursor.state = first_event_; }
+            for (std::uint64_t pos = cursor.state; pos < next_state; ++pos) {
+                out.push_back(events_[static_cast<std::size_t>(pos - first_event_)]);
+            }
+            cursor.state = next_state;
+            {
+                std::lock_guard p_lock(progress_channel_.mutex);
+                seen_state_gen = progress_channel_.state_generation;
+            }
+        }
+        {
+            std::lock_guard p_lock(progress_channel_.mutex);
+            stopping_now                 = stopping_now || progress_channel_.stopping;
+            const std::uint64_t next_prog =
+                progress_channel_.first_seq + progress_channel_.events.size();
+            if (cursor.progress == 0) { cursor.progress = next_prog; }
+            if (cursor.progress < progress_channel_.first_seq) {
+                cursor.progress = progress_channel_.first_seq;
+            }
+            for (std::uint64_t pos = cursor.progress; pos < next_prog; ++pos) {
+                out.push_back(progress_channel_.events[static_cast<std::size_t>(
+                    pos - progress_channel_.first_seq)]);
+            }
+            cursor.progress = next_prog;
+        }
+        return out.size() > before;
+    };
+
+    std::uint64_t seen_state_gen = 0;
+    bool stopping_now            = false;
+    if (drain(seen_state_gen, stopping_now) || stopping_now || wait.count() <= 0) { return; }
+    {
+        std::unique_lock p_lock(progress_channel_.mutex);
+        progress_channel_.cv.wait_for(p_lock, wait, [&] {
+            return progress_channel_.stopping ||
+                   progress_channel_.state_generation != seen_state_gen ||
+                   cursor.progress < progress_channel_.first_seq + progress_channel_.events.size();
+        });
+    }
+    (void)drain(seen_state_gen, stopping_now);
+}
+
 void ModelRegistry::for_each_service(
     const std::function<void(const std::string&, GenerationService&)>& visit) {
     std::vector<Lease> observed;
@@ -3053,8 +3686,9 @@ void ModelRegistry::idle_loop() {
         const Clock::time_point now = Clock::now();
         for (std::size_t index = 0; index < models_.size(); ++index) {
             Slot& slot = models_[index];
-            if (slot.requests != 0 || slot.load_attempt || !active_loads_.empty() ||
-                eviction_owner_.has_value() || drain_reservation_.has_value()) {
+            if (bulk_release_active_ > 0 || slot.requests != 0 || slot.load_attempt ||
+                !active_loads_.empty() || eviction_owner_.has_value() ||
+                drain_reservation_.has_value()) {
                 continue;
             }
             const auto idle = now - slot.last_used;
@@ -3077,64 +3711,17 @@ void ModelRegistry::idle_loop() {
                     eviction_owner_.reset();
                     changed_.notify_all();
                 } else if (slot.state == ModelState::Loaded && policy_.sleep_idle.count() > 0 &&
-                           idle >= policy_.sleep_idle && slot.service->suspendable()) {
-                    bool host_allows_sleep = true;
-                    if (memory_routing_active()) {
-                        const auto sleep_t = slot.service->sleep_transition();
-                        if (sleep_t.additional_peak_ram_bytes > 0 ||
-                            sleep_t.additional_peak_pinned_bytes > 0) {
-                            // Sample resident host backing before probing live free RAM, and apply
-                            // the same pending commitments and maximum model headroom as admission.
-                            std::uint64_t pending_ram    = 0;
-                            std::uint64_t pending_pinned = 0;
-                            std::uint64_t max_ram_headroom =
-                                explicit_model_ram_headroom(slot.definition.options);
-                            for (const Slot& other : models_) {
-                                if (!other.service ||
-                                    (other.state != ModelState::Loaded &&
-                                     other.state != ModelState::Sleeping)) {
-                                    continue;
-                                }
-                                const auto backing = other.service->current_backing();
-                                pending_ram        = sat_add(
-                                    pending_ram,
-                                    ninfer::runtime::unbacked_commitment_bytes(
-                                        other.guaranteed_ram_peak, backing.ram_bytes));
-                                pending_pinned = sat_add(
-                                    pending_pinned,
-                                    ninfer::runtime::unbacked_commitment_bytes(
-                                        other.guaranteed_pinned_peak, backing.pinned_bytes));
-                                max_ram_headroom = std::max<std::uint64_t>(
-                                    max_ram_headroom,
-                                    explicit_model_ram_headroom(other.definition.options));
-                            }
-                            const SystemMemorySample sample =
-                                memory_hooks_.probe(all_tracked_devices_locked());
-                            const std::uint64_t ram_hr =
-                                ninfer::runtime::effective_headroom_bytes(
-                                    policy_.ram_reserve_bytes,
-                                    ninfer::runtime::kDefaultRouterHostHeadroomBytes,
-                                    max_ram_headroom);
-                            const ninfer::runtime::HostAdmissionBudget host_budget{
-                                .live_free_ram_bytes = sample.host_ram_free_bytes,
-                                .pending_unbacked    = {.ram_bytes    = pending_ram,
-                                                        .pinned_bytes = std::min(pending_pinned,
-                                                                                 pending_ram)},
-                                .headroom_bytes      = ram_hr,
-                                .pin_limit_bytes     = sample.host_pinned_free_bytes,
-                                .allow_unknown_ram   = false,
-                            };
-                            host_allows_sleep =
-                                ninfer::runtime::assess_host_admission(
-                                    host_budget,
-                                    {.ram_bytes    = sleep_t.additional_peak_ram_bytes,
-                                     .pinned_bytes = sleep_t.additional_peak_pinned_bytes})
-                                    .admitted();
+                           idle >= policy_.sleep_idle) {
+                    if (slot.service->suspendable()) {
+                        if (host_allows_sleep_locked(index)) {
+                            eviction_owner_ = index;
+                            (void)put_to_sleep_locked(lock, index, false, "idle");
+                            eviction_owner_.reset();
+                            changed_.notify_all();
                         }
-                    }
-                    if (host_allows_sleep) {
+                    } else {
                         eviction_owner_ = index;
-                        (void)put_to_sleep_locked(lock, index, false, "idle");
+                        (void)unload_locked(lock, index, "idle", false);
                         eviction_owner_.reset();
                         changed_.notify_all();
                     }

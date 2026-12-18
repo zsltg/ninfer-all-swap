@@ -52,4 +52,13 @@ struct ModelMemoryReport {
     std::uint64_t blocked_missing_bytes = 0;
 };
 
+// The running startup phase of a model while it loads, and optional byte counters inside it.
+struct ModelLoadingProgress {
+    std::string phase;
+    bool has_counter      = false;
+    std::uint64_t current = 0;
+    std::uint64_t total   = 0;
+    std::string unit;
+};
+
 } // namespace ninfer::serve

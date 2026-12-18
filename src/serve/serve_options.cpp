@@ -380,7 +380,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --no-models-autoload          a request for a model that is not loaded fails\n"
            "                                instead of loading it (?autoload=1 overrides)\n"
            "  --sleep-idle-seconds N        put a model idle for N s to sleep (needs\n"
-           "                                --model-suspend); also without a router\n"
+           "                                --model-suspend; a router unloads a model that\n"
+           "                                cannot sleep); also without a router\n"
            "  --unload-idle-seconds N       unload a model idle for N s unless held asleep\n"
            "  --models-switch-seconds N     after N s without room, the least recently used\n"
            "                                busy model takes no new requests and makes way\n"
@@ -389,10 +390,15 @@ std::string serve_usage_text(const char* argv0) {
            "                                make way (default 60)\n"
            "\n"
            "MODEL SUSPEND\n"
-           "  --model-suspend               enable POST /v1/models/{id}/suspend and /resume\n"
+           "  --model-suspend [auto|on|off]\n"
+           "                                enable POST /v1/models/{id}/suspend and /resume\n"
            "                                (and /models/unload, /models/load): device memory\n"
            "                                at fixed addresses, released while suspended;\n"
-           "                                needs CUDA virtual memory management\n"
+           "                                needs CUDA virtual memory management; on is the\n"
+           "                                default value and refuses a model that cannot\n"
+           "                                suspend; auto (router) suspends the models that\n"
+           "                                can and leaves the others without it, and yields\n"
+           "                                to the model-suspend of a preset section\n"
            "  --suspend-snapshot M          where suspended state waits: pageable (default;\n"
            "                                host memory only while suspended) or pinned\n"
            "                                (reserved at startup, faster transfers)\n"
@@ -1821,7 +1827,34 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "wddm-evictable-budget", [&](bool on) { options.wddm_evictable_budget = on; })) {
             continue;
         }
-        if (product::switch_option(arg, "model-suspend", [&](bool on) { options.suspend.enabled = on; })) {
+        if (arg == "--no-model-suspend") {
+            options.suspend_mode    = ModelSuspendMode::Disabled;
+            options.suspend.enabled = false;
+            continue;
+        }
+        if (arg == "--model-suspend") {
+            // A bare switch enables it; a value (auto, on, off, true, false) may follow.
+            options.suspend_mode    = ModelSuspendMode::Enabled;
+            options.suspend.enabled = true;
+            if (i + 1 < arguments.size() && !arguments[i + 1].starts_with('-')) {
+                const std::string value = arguments[++i];
+                if (!recorder.splitting()) {
+                    if (value == "auto") {
+                        options.suspend_mode    = ModelSuspendMode::Auto;
+                        options.suspend.enabled = false;
+                    } else if (value == "on" || value == "true") {
+                        options.suspend_mode    = ModelSuspendMode::Enabled;
+                        options.suspend.enabled = true;
+                    } else if (value == "off" || value == "false") {
+                        options.suspend_mode    = ModelSuspendMode::Disabled;
+                        options.suspend.enabled = false;
+                    } else {
+                        throw std::invalid_argument(
+                            "--model-suspend must be auto, on, off, true or false (or given "
+                            "with no value)");
+                    }
+                }
+            }
             continue;
         }
         if (arg == "--models-dir") {

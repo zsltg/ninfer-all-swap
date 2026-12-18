@@ -343,13 +343,16 @@ int main(int argc, char** argv) {
         // timers and failure state.
         const auto make_service = [&](const ninfer::serve::ServeOptions& model_options,
                                       ninfer::product::StartupLogRenderer* external_startup_log =
-                                          nullptr) {
+                                          nullptr,
+                                      ninfer::StartupObserver extra_observer = {}) {
             std::optional<ninfer::product::StartupLogRenderer> owned_startup_log;
             ninfer::product::StartupLogRenderer& model_startup_log =
                 external_startup_log != nullptr ? *external_startup_log
                                                 : owned_startup_log.emplace(logging);
             auto service = std::make_unique<ninfer::serve::GenerationService>(
-                model_options, model_startup_log.observer(),
+                model_options,
+                ninfer::serve::compose_startup_observers(model_startup_log.observer(),
+                                                         std::move(extra_observer)),
                 ninfer::product::engine_diagnostic_observer(logger),
                 [&operational_log](const ninfer::SlotAutoSaveEvent& event) {
                     operational_log.slot_auto_save(event);
@@ -372,13 +375,25 @@ int main(int argc, char** argv) {
             return service;
         };
 
+        // `--model-suspend auto` of a single-model server resolves here, after the artifact is
+        // resolved (a router's registry resolves each model's own).
+        const auto resolve_auto_suspend = [](ninfer::serve::ServeOptions& model_options) {
+            if (model_options.suspend_mode != ninfer::serve::ModelSuspendMode::Auto) { return; }
+            model_options.suspend.enabled = ninfer::Engine::supports_suspend(
+                ninfer::serve::make_engine_options(model_options));
+            model_options.suspend_mode = model_options.suspend.enabled
+                                             ? ninfer::serve::ModelSuspendMode::Enabled
+                                             : ninfer::serve::ModelSuspendMode::Disabled;
+        };
         std::vector<ninfer::serve::ModelDefinition> definitions;
         std::unique_ptr<ninfer::serve::GenerationService> first;
         if (!options.router()) {
+            resolve_auto_suspend(options);
             try {
-                first = make_service(
-                    options.copies.empty() ? options : ninfer::serve::copy_options(options, 0),
-                    &startup_log);
+                ninfer::serve::ServeOptions first_options =
+                    options.copies.empty() ? options : ninfer::serve::copy_options(options, 0);
+                resolve_auto_suspend(first_options);
+                first = make_service(first_options, &startup_log);
             } catch (const std::exception& exception) {
                 // The startup log names the phase that failed; this is why.
                 startup_log.report_error(exception.what(), "--max-concurrency or --max-context");
@@ -393,6 +408,7 @@ int main(int argc, char** argv) {
             for (std::size_t copy = 1; copy < options.copies.size(); ++copy) {
                 const std::string model            = definitions.front().id;
                 ninfer::serve::ServeOptions copied = ninfer::serve::copy_options(options, copy);
+                resolve_auto_suspend(copied);
                 copied.model_id_override           = model;
                 std::vector<std::string> arguments = copied.effective_arguments;
                 definitions.push_back(
@@ -414,7 +430,8 @@ int main(int argc, char** argv) {
                 }
             }
             for (ninfer::serve::CatalogModel& model : ninfer::serve::build_catalog(
-                     options.models_dir, preset, options.model_layers)) {
+                     options.models_dir, preset, options.model_layers,
+                     ninfer::serve::make_catalog_artifact_inspector())) {
                 ninfer::serve::ServeOptions model_options =
                     ninfer::serve::parse_serve_options(ninfer::product::CommandLine{
                         .program  = argv[0],
@@ -448,13 +465,14 @@ int main(int argc, char** argv) {
                 .unload_idle           = std::chrono::seconds(options.unload_idle_seconds),
                 .switch_after          = std::chrono::seconds(options.models_switch_seconds),
                 .hold_min              = std::chrono::seconds(options.models_hold_seconds)},
-            [&](const ninfer::serve::ModelDefinition& definition)
+            [&](const ninfer::serve::ModelDefinition& definition,
+                ninfer::StartupObserver progress_observer)
                 -> std::unique_ptr<ninfer::serve::ModelService> {
                 if (first) {
                     return std::make_unique<ninfer::serve::EngineModelService>(std::move(first));
                 }
                 return std::make_unique<ninfer::serve::EngineModelService>(
-                    make_service(definition.options));
+                    make_service(definition.options, nullptr, std::move(progress_observer)));
             },
             options.router(),
             [&] {

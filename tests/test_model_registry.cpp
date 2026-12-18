@@ -7,9 +7,13 @@
 // between a model's copies: a conversation returns to the copy that read it, new ones spread out,
 // and a busy or failed copy is passed over.
 
+#include "artifact/framing.h"
+#include "ninfer/engine.h"
 #include "product/launch_config/launch_config.h"
+#include "serve/generation_service.h"
 #include "serve/model_catalog.h"
 #include "serve/model_registry.h"
+#include "serve/serve_options.h"
 
 #include <atomic>
 #include <chrono>
@@ -2968,6 +2972,746 @@ void review_followup_regressions() {
     }
 }
 
+void write_minimal_v3_artifact(const std::filesystem::path& path,
+                               const nlohmann::json& component_configs,
+                               const nlohmann::json& bindings) {
+    std::filesystem::create_directories(path.parent_path());
+    constexpr std::uint64_t kPayloadBytes = 256;
+    nlohmann::json components             = nlohmann::json::object();
+    for (const auto& [name, cfg] : component_configs.items()) {
+        components[name] = {{"config", cfg}};
+    }
+    const nlohmann::json objects = nlohmann::json::array({{
+        {"id", "table"},
+        {"kind", "tensor"},
+        {"shape", {1, 256}},
+        {"format", "gguf_iq4_nl"},
+        {"layout", "gguf_blocks_v1"},
+        {"offset", 0},
+        {"bytes", kPayloadBytes},
+    }});
+    const nlohmann::json root = {
+        {"components", std::move(components)},
+        {"objects", objects},
+        {"bindings", bindings},
+        {"uses", nlohmann::json::array()},
+        {"files", nlohmann::json::array({{{"path", nullptr}, {"payload_bytes", kPayloadBytes}}})}};
+    const std::string text = root.dump();
+    std::vector<char> header(ninfer::artifact::kHeaderBytes, 0);
+    for (std::size_t i = 0; i < 8; ++i) {
+        header[i] = static_cast<char>(ninfer::artifact::kEntryMagic[i]);
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        header[8 + i] = static_cast<char>((text.size() >> (8 * i)) & 255);
+    }
+    header[16]                 = 0x5a;
+    const std::size_t position = header.size() + text.size();
+    const std::size_t aligned =
+        (position + ninfer::artifact::kPayloadAlignment - 1) /
+        ninfer::artifact::kPayloadAlignment * ninfer::artifact::kPayloadAlignment;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(header.data(), static_cast<std::streamsize>(header.size()));
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    const std::vector<char> pad(aligned - position + kPayloadBytes, 0);
+    out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+}
+
+void g1_catalog_tables_and_auto_suspend() {
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / "ninfer_test_g1_catalog";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+
+    const std::string qwen_digest(64, 'a');
+    const std::string wrong_digest(64, 'b');
+    const std::string ds_digest(64, 'c');
+    const std::string hy_digest(64, 'd');
+
+    const auto qwen_dir        = root / "qwen4";
+    const auto qwen_model      = qwen_dir / "qwen4.ninfer";
+    const auto qwen_table      = qwen_dir / "qwen4-table.ninfer";
+    const auto root_qwen_table = root / "qwen4-root-table.ninfer";
+    const auto wrong_table     = qwen_dir / "wrong-table.ninfer";
+    const auto embedded_model  = root / "embedded.ninfer";
+    const auto ds_dir          = root / "ds";
+    const auto ds_model        = ds_dir / "ds.ninfer";
+    const auto ds_table        = root / "ds-engram.ninfer";
+    const auto hy_model        = root / "hy4.ninfer";
+    const auto hy_table        = root / "hy4-engram.ninfer";
+    const auto qwen35_model    = root / "qwen35.ninfer";
+
+    write_minimal_v3_artifact(
+        qwen_model,
+        {{"text", {{"architectures", {"Qwen4ExpForCausalLM"}}}},
+         {"ngram",
+          {{"architectures", {"Qwen4ExpNgramTable"}},
+           {"format", "gguf_iq4_nl"},
+           {"table_sha256", qwen_digest}}}},
+        nlohmann::json::object());
+    write_minimal_v3_artifact(
+        qwen_table,
+        {{"ngram",
+          {{"architectures", {"Qwen4ExpNgramTable"}},
+           {"format", "gguf_iq4_nl"},
+           {"table_sha256", qwen_digest}}}},
+        {{"ngram/table", {{"object", "table"}}}});
+    write_minimal_v3_artifact(
+        root_qwen_table,
+        {{"ngram",
+          {{"architectures", {"Qwen4ExpNgramTable"}},
+           {"format", "gguf_iq4_nl"},
+           {"table_sha256", qwen_digest}}}},
+        {{"ngram/table", {{"object", "table"}}}});
+    write_minimal_v3_artifact(
+        wrong_table,
+        {{"ngram",
+          {{"architectures", {"Qwen4ExpNgramTable"}},
+           {"format", "gguf_iq4_nl"},
+           {"table_sha256", wrong_digest}}}},
+        {{"ngram/table", {{"object", "table"}}}});
+    write_minimal_v3_artifact(
+        embedded_model,
+        {{"text", {{"architectures", {"Qwen4ExpForCausalLM"}}}},
+         {"ngram",
+          {{"architectures", {"Qwen4ExpNgramTable"}},
+           {"format", "gguf_iq4_nl"},
+           {"table_sha256", qwen_digest}}}},
+        {{"ngram/table", {{"object", "table"}}}});
+    write_minimal_v3_artifact(
+        ds_model,
+        {{"text", {{"architectures", {"DeepseekV41ForCausalLM"}}}},
+         {"engram",
+          {{"architectures", {"DeepseekV41EngramTable"}},
+           {"model_type", "deepseek_v41_engram"},
+           {"format", "gguf_iq4_nl"},
+           {"table_sha256", ds_digest}}}},
+        nlohmann::json::object());
+    write_minimal_v3_artifact(
+        ds_table,
+        {{"engram",
+          {{"architectures", {"DeepseekV41EngramTable"}},
+           {"model_type", "deepseek_v41_engram"},
+           {"format", "gguf_iq4_nl"},
+           {"table_sha256", ds_digest}}}},
+        {{"engram/table", {{"object", "table"}}}});
+    write_minimal_v3_artifact(
+        hy_model,
+        {{"text", {{"architectures", {"Hy4FlashForCausalLM"}}}},
+         {"engram",
+          {{"architectures", {"HYV4FlashEngramTable"}},
+           {"model_type", "hy4_flash_engram"},
+           {"format", "gguf_q4_0"},
+           {"table_sha256", hy_digest}}}},
+        nlohmann::json::object());
+    write_minimal_v3_artifact(
+        hy_table,
+        {{"engram",
+          {{"architectures", {"HYV4FlashEngramTable"}},
+           {"model_type", "hy4_flash_engram"},
+           {"format", "gguf_q4_0"},
+           {"table_sha256", hy_digest}}}},
+        {{"engram/table", {{"object", "table"}}}});
+    write_minimal_v3_artifact(
+        qwen35_model,
+        {{"text", {{"architectures", {"Qwen3_5MoeForCausalLM"}}}}},
+        nlohmann::json::object());
+
+    // 1. Engine::inspect_artifact distinguishes runnable models, embedded vs external tables, and
+    //    all three standalone table families cleanly.
+    {
+        const auto iq = ninfer::Engine::inspect_artifact(qwen_model);
+        const auto it = ninfer::Engine::inspect_artifact(qwen_table);
+        const auto ie = ninfer::Engine::inspect_artifact(embedded_model);
+        const auto id = ninfer::Engine::inspect_artifact(ds_table);
+        const auto ih = ninfer::Engine::inspect_artifact(hy_table);
+        expect(iq.kind == ninfer::ArtifactKind::TextModel &&
+                   iq.table_kind == ninfer::ArtifactTableKind::Qwen4Ngram &&
+                   iq.requires_external_table && !iq.embeds_table && iq.table_digest == qwen_digest,
+               "Engine::inspect_artifact reports Qwen4 model needing external table");
+        expect(it.kind == ninfer::ArtifactKind::NgramTable &&
+                   it.table_kind == ninfer::ArtifactTableKind::Qwen4Ngram && it.embeds_table,
+               "Engine::inspect_artifact classifies standalone Qwen4 n-gram table");
+        expect(ie.kind == ninfer::ArtifactKind::TextModel && !ie.requires_external_table &&
+                   ie.embeds_table,
+               "Engine::inspect_artifact recognizes embedded n-gram table");
+        expect(id.kind == ninfer::ArtifactKind::EngramTable &&
+                   id.table_kind == ninfer::ArtifactTableKind::DeepseekV41Engram,
+               "Engine::inspect_artifact classifies DeepSeek-V4.1 Engram table");
+        expect(ih.kind == ninfer::ArtifactKind::EngramTable &&
+                   ih.table_kind == ninfer::ArtifactTableKind::Hy4FlashEngram,
+               "Engine::inspect_artifact distinguishes Hy4-Flash Engram table from DeepSeek");
+    }
+
+    // 2. Standalone table filtering and digest-only auto-binding in discover_models / build_catalog.
+    const auto inspector = make_catalog_artifact_inspector();
+    {
+        const auto discovered = discover_models(root, inspector);
+        std::vector<std::string> ids;
+        for (const auto& m : discovered) { ids.push_back(m.id); }
+        expect(ids == std::vector<std::string>{"ds", "embedded", "hy4", "qwen35", "qwen4"},
+               "discover_models excludes standalone n-gram and Engram tables");
+
+        const auto catalog = build_catalog(root, std::nullopt, {}, inspector);
+        auto find_cat = [&](const std::string& id) -> const CatalogModel& {
+            for (const auto& m : catalog) {
+                if (m.id == id) { return m; }
+            }
+            throw std::runtime_error("missing catalog model: " + id);
+        };
+        const auto parse_cat = [&](const CatalogModel& m) {
+            return parse_serve_options(ninfer::product::CommandLine{
+                .program = "ninfer-serve", .artifact = m.artifact.string(), .layers = m.layers});
+        };
+        const ServeOptions qwen_opts = parse_cat(find_cat("qwen4"));
+        const ServeOptions ds_opts   = parse_cat(find_cat("ds"));
+        const ServeOptions hy_opts   = parse_cat(find_cat("hy4"));
+        const ServeOptions emb_opts  = parse_cat(find_cat("embedded"));
+        expect(qwen_opts.ngram_table.path == qwen_table,
+               "auto-binding prefers table in model subdir over --models-dir root");
+        expect(ds_opts.ngram_table.path == ds_table && hy_opts.ngram_table.path == hy_table,
+               "auto-binding finds matching Engram tables in --models-dir root");
+        expect(emb_opts.ngram_table.path.empty(),
+               "embedded table model does not bind an external table");
+        expect(std::find(qwen_opts.effective_arguments.begin(), qwen_opts.effective_arguments.end(),
+                         qwen_table.string()) != qwen_opts.effective_arguments.end(),
+               "bound table path appears in effective arguments reported by GET /models");
+
+        // Wrong digest never matches even when only a mismatched table exists.
+        const auto isolated_dir = root / "isolated_mismatch";
+        const auto iso_model    = isolated_dir / "iso.ninfer";
+        const auto iso_wrong    = isolated_dir / "wrong.ninfer";
+        write_minimal_v3_artifact(
+            iso_model,
+            {{"text", {{"architectures", {"Qwen4ExpForCausalLM"}}}},
+             {"ngram",
+              {{"architectures", {"Qwen4ExpNgramTable"}},
+               {"format", "gguf_iq4_nl"},
+               {"table_sha256", qwen_digest}}}},
+            nlohmann::json::object());
+        write_minimal_v3_artifact(
+            iso_wrong,
+            {{"ngram",
+              {{"architectures", {"Qwen4ExpNgramTable"}},
+               {"format", "gguf_iq4_nl"},
+               {"table_sha256", wrong_digest}}}},
+            {{"ngram/table", {{"object", "table"}}}});
+        const auto iso_cat = build_catalog(isolated_dir, std::nullopt, {}, inspector);
+        expect(parse_cat(iso_cat.front()).ngram_table.path.empty(),
+               "wrong-digest table in same directory is never auto-bound");
+
+        // --no-ngram-table and explicit --ngram-table opt out of auto-binding.
+        const auto no_tbl_cat = build_catalog(
+            root, std::nullopt, {{.source = "cli", .arguments = {"--no-ngram-table"}}}, inspector);
+        expect(parse_cat([&]() -> const CatalogModel& {
+                   for (const auto& m : no_tbl_cat) {
+                       if (m.id == "qwen4") { return m; }
+                   }
+                   throw std::runtime_error("missing qwen4");
+               }())
+                   .ngram_table.path.empty(),
+               "--no-ngram-table prevents automatic table binding");
+
+        // Preset explicit artifact path also runs auto-binding.
+        const std::filesystem::path preset_ini = root / "explicit.ini";
+        {
+            std::ofstream out(preset_ini);
+            out << "[custom]\nmodel = " << qwen_model.string() << "\n";
+        }
+        const auto preset_cfg = ninfer::product::read_config_file(preset_ini);
+        const auto preset_cat = build_catalog(std::nullopt, preset_cfg, {}, inspector);
+        expect(parse_cat(preset_cat.front()).ngram_table.path == qwen_table,
+               "explicit preset artifact path also auto-binds sibling table");
+    }
+
+    // 3. Mixed-family --model-suspend auto precedence and capability resolution.
+    {
+        const std::filesystem::path preset_ini = root / "suspend.ini";
+        {
+            std::ofstream out(preset_ini);
+            out << "[*]\nmodel-suspend = auto\n"
+                << "[qwen35]\nmodel = " << qwen35_model.string() << "\n"
+                << "[qwen4_default]\nmodel = " << qwen_model.string() << "\n"
+                << "[qwen35_off]\nmodel = " << qwen35_model.string() << "\nmodel-suspend = false\n"
+                << "[qwen4_strict]\nmodel = " << qwen_model.string() << "\nmodel-suspend = true\n";
+        }
+        const auto cfg = ninfer::product::read_config_file(preset_ini);
+        const auto cat = build_catalog(
+            std::nullopt, cfg, {{.source = "cli", .arguments = {"--model-suspend", "auto"}}},
+            inspector);
+        std::vector<ModelDefinition> defs;
+        for (const auto& m : cat) {
+            ServeOptions opts = parse_serve_options(ninfer::product::CommandLine{
+                .program = "ninfer-serve", .artifact = m.artifact.string(), .layers = m.layers});
+            std::vector<std::string> args = opts.effective_arguments;
+            defs.push_back({.id = m.id, .options = std::move(opts), .arguments = std::move(args)});
+        }
+        Journal journal;
+        MemoryControllerHooks hooks;
+        hooks.can_suspend = [&](const ModelDefinition& d) {
+            return std::filesystem::path(d.options.artifact_path).filename() == "qwen35.ninfer";
+        };
+        ModelRegistry reg(defs, RegistryPolicy{}, factory(journal), true, hooks);
+        expect(reg.status("qwen35")->arguments.empty() == false, "arguments preserved");
+        // Verify resolved options directly via FakeService inspect or load behavior:
+        bool qwen35_enabled       = false;
+        bool qwen4_default_off    = false;
+        bool qwen35_off_disabled  = false;
+        bool qwen4_strict_enabled = false;
+        for (const auto& d : defs) {
+            const bool resolved =
+                d.options.suspend_mode == ModelSuspendMode::Auto ? hooks.can_suspend(d)
+                                                                 : d.options.suspend.enabled;
+            if (d.id == "qwen35") { qwen35_enabled = resolved; }
+            if (d.id == "qwen4_default") { qwen4_default_off = !resolved; }
+            if (d.id == "qwen35_off") { qwen35_off_disabled = !resolved; }
+            if (d.id == "qwen4_strict") { qwen4_strict_enabled = resolved; }
+        }
+        expect(qwen35_enabled && qwen4_default_off && qwen35_off_disabled && qwen4_strict_enabled,
+               "--model-suspend auto yields to [model] false/true and downgrades unsupported "
+               "families while keeping explicit model-suspend = true strict");
+
+        // Also verify ModelRegistry itself disables auto-suspend on non-suspendable and keeps
+        // explicit model-suspend = true enabled.
+        std::map<std::string, bool> seen_suspend_enabled;
+        ModelRegistry reg_check(
+            defs, RegistryPolicy{},
+            [&](const ModelDefinition& d) {
+                seen_suspend_enabled[d.id] = d.options.suspend.enabled;
+                return std::make_unique<FakeService>(d.id, d.options.suspend.enabled, journal);
+            },
+            true, hooks);
+        reg_check.load("qwen35");
+        reg_check.load("qwen4_default");
+        reg_check.load("qwen35_off");
+        reg_check.load("qwen4_strict");
+        expect(seen_suspend_enabled["qwen35"] && !seen_suspend_enabled["qwen4_default"] &&
+                   !seen_suspend_enabled["qwen35_off"] && seen_suspend_enabled["qwen4_strict"],
+               "ModelRegistry resolves Auto via can_suspend while leaving explicit [model] "
+               "settings untouched");
+    }
+
+    std::filesystem::remove_all(root);
+}
+
+void g1_held_unloaded_bulk_release_and_progress() {
+    // 1. Held-unloaded state, non-holding --sleep-idle-seconds fallback, and manual sleep fallback.
+    {
+        Journal journal;
+        SimMemory mem;
+        mem.free_vram[0] = 24 * kGiB;
+        mem.free_ram     = 10 * kGiB;
+        const std::map<std::string, SimModelSpec> specs{
+            {"nonsusp", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = false}},
+            {"ramtight", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = true, .snapshot_bytes = 8 * kGiB}},
+            {"throws", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = true, .snapshot_bytes = 1 * kGiB}},
+            {"other", {.device = 0, .vram_bytes = 2 * kGiB, .ram_bytes = 1 * kGiB, .suspendable = false}},
+        };
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        policy.sleep_idle   = std::chrono::seconds(1);
+        ModelRegistry reg(
+            {model("nonsusp"), model("ramtight"), model("throws"), model("other")}, policy,
+            [&](const ModelDefinition& def) {
+                if (def.id == "throws") {
+                    FakeHooks hooks;
+                    hooks.on_suspend = [] { throw std::runtime_error("suspend boom"); };
+                    return std::unique_ptr<ModelService>(
+                        std::make_unique<FakeService>(def.id, true, journal, nullptr, hooks));
+                }
+                return std::unique_ptr<ModelService>(
+                    std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal));
+            },
+            true,
+            {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        { auto l = reg.acquire("nonsusp"); }
+        // Wait for --sleep-idle-seconds to unload non-suspendable model without holding.
+        expect(wait_for([&] { return state_of(reg, "nonsusp") == ModelState::Unloaded; },
+                        std::chrono::seconds(3)),
+               "--sleep-idle-seconds unloads non-suspendable model");
+        expect(!reg.status("nonsusp")->held,
+               "idle sleep unload of non-suspendable model does not hold it");
+        {
+            auto reloaded = reg.acquire("nonsusp");
+            expect(state_of(reg, "nonsusp") == ModelState::Loaded,
+                   "request reloads non-held model after idle sleep unload");
+        }
+
+        // Manual sleep with hold=true on non-suspendable unloads and holds; acquire refuses with
+        // ModelNotLoaded; load() clears hold; held-unloaded does not block other models.
+        reg.sleep("nonsusp", /*hold=*/true, /*wait=*/false);
+        expect(state_of(reg, "nonsusp") == ModelState::Unloaded && reg.status("nonsusp")->held,
+               "manual held sleep on non-suspendable unloads and sets held");
+        bool blocked_acquire = false;
+        try {
+            (void)reg.acquire("nonsusp");
+        } catch (const ModelNotLoaded&) { blocked_acquire = true; }
+        expect(blocked_acquire, "held-unloaded refuses automatic request reload");
+        { auto l = reg.acquire("other"); }
+        expect(state_of(reg, "other") == ModelState::Loaded,
+               "held-unloaded does not block memory admission of other models");
+        reg.load("nonsusp");
+        expect(state_of(reg, "nonsusp") == ModelState::Loaded && !reg.status("nonsusp")->held,
+               "explicit load clears held-unloaded and loads model");
+
+        // Manual sleep fallback when host RAM denies sleep and when Engine::suspend throws.
+        reg.load("ramtight");
+        reg.sleep("ramtight", /*hold=*/true, /*wait=*/false);
+        expect(state_of(reg, "ramtight") == ModelState::Unloaded && reg.status("ramtight")->held,
+               "manual sleep falls back to unload-and-hold when host RAM denies suspend");
+        reg.load("throws");
+        reg.sleep("throws", /*hold=*/false, /*wait=*/false);
+        expect(state_of(reg, "throws") == ModelState::Unloaded && !reg.status("throws")->held,
+               "manual sleep falls back to unload when suspend throws");
+    }
+
+    // 2. Non-waiting try_unload (unloading vs unloaded), delayed-factory pending_unload, waiter
+    //    cancellation with drain reservation release, bulk sleep_all preserving holds, and bulk
+    //    admission barrier.
+    {
+        Journal journal;
+        std::promise<void> destroy_entered;
+        std::promise<void> destroy_release;
+        struct SlowDestroyService final : public ModelService {
+            std::promise<void>& entered;
+            std::shared_future<void> release;
+            SlowDestroyService(std::promise<void>& e, std::shared_future<void> r)
+                : entered(e), release(std::move(r)) {}
+            ~SlowDestroyService() override {
+                entered.set_value();
+                release.wait();
+            }
+            GenerationService& service() override { throw std::logic_error("fake"); }
+            bool suspendable() const override { return false; }
+            void suspend() override {}
+            void resume() override {}
+        };
+        std::shared_future<void> destroy_future = destroy_release.get_future().share();
+        std::promise<void> factory_entered;
+        std::promise<void> factory_release;
+        std::shared_future<void> factory_future = factory_release.get_future().share();
+        std::atomic<int> delayed_requests{0};
+
+        RegistryPolicy policy;
+        policy.models_max   = 1;
+        policy.switch_after = std::chrono::seconds(0);
+        ModelRegistry reg(
+            {model("slow_unload"), model("delayed_load"), model("busy_one"), model("already_held")},
+            policy,
+            [&](const ModelDefinition& def) -> std::unique_ptr<ModelService> {
+                if (def.id == "slow_unload") {
+                    return std::make_unique<SlowDestroyService>(destroy_entered, destroy_future);
+                }
+                if (def.id == "delayed_load") {
+                    factory_entered.set_value();
+                    factory_future.wait();
+                    return std::make_unique<FakeService>(def.id, false, journal);
+                }
+                return std::make_unique<FakeService>(def.id, false, journal);
+            },
+            true);
+
+        reg.load("slow_unload");
+        auto t_unload = std::async(std::launch::async, [&] { return reg.try_unload("slow_unload"); });
+        expect(destroy_entered.get_future().wait_for(std::chrono::seconds(2)) ==
+                   std::future_status::ready,
+               "try_unload entered service teardown");
+        const auto mid_unload = reg.try_unload("slow_unload");
+        expect(mid_unload.outcome == ModelReleaseOutcome::Unloading,
+               "concurrent try_unload reports unloading while teardown runs");
+        destroy_release.set_value();
+        expect(t_unload.get().outcome == ModelReleaseOutcome::Unloaded,
+               "try_unload reports unloaded only after Engine destruction finishes");
+
+        // Pre-hold already_held and test sleep_all(hold=false) preserves existing hold.
+        reg.sleep("already_held", /*hold=*/true, /*wait=*/false);
+        expect(reg.status("already_held")->held, "already_held starts held");
+
+        // Delayed factory: start loading delayed_load, run bulk unload_all while it loads.
+        std::atomic<bool> caller_saw_not_loaded{false};
+        auto load_thread = std::thread([&] {
+            try {
+                auto lease = reg.acquire("delayed_load");
+                ++delayed_requests;
+            } catch (const ModelNotLoaded&) { caller_saw_not_loaded = true; }
+        });
+        expect(factory_entered.get_future().wait_for(std::chrono::seconds(2)) ==
+                   std::future_status::ready,
+               "delayed_load entered factory");
+        const BulkReleaseReport bulk = reg.unload_all();
+        bool saw_loading             = false;
+        for (const auto& r : bulk.results) {
+            if (r.model == "delayed_load" && r.outcome == ModelReleaseOutcome::Loading) {
+                saw_loading = true;
+            }
+        }
+        expect(saw_loading && !bulk.complete && bulk.any_pending,
+               "unload_all reports loading for in-flight factory");
+
+        // While pending_unload is set, a new acquire is rejected with ModelNotLoaded.
+        bool rejected_pending = false;
+        try {
+            (void)reg.acquire("delayed_load");
+        } catch (const ModelNotLoaded&) { rejected_pending = true; }
+        expect(rejected_pending, "acquire rejects pending_unload slot immediately");
+
+        // Release factory: must transition Loading -> Unloading -> Unloaded without running a request.
+        factory_release.set_value();
+        load_thread.join();
+        expect(caller_saw_not_loaded.load() && delayed_requests.load() == 0 &&
+                   state_of(reg, "delayed_load") == ModelState::Unloaded,
+               "pending_unload transitions directly to unloaded and never runs a request");
+
+        // sleep_all(hold=false) preserves existing hold on already_held.
+        reg.load("busy_one");
+        const BulkReleaseReport sleep_rep = reg.sleep_all(/*hold=*/false);
+        bool preserved_hold               = false;
+        for (const auto& r : sleep_rep.results) {
+            if (r.model == "already_held" && r.outcome == ModelReleaseOutcome::Held) {
+                preserved_hold = true;
+            }
+        }
+        expect(preserved_hold && reg.status("already_held")->held,
+               "sleep_all with auto_resume=true preserves existing holds");
+    }
+
+    // 3. Bulk barrier + queued waiter drain reservation cancellation.
+    {
+        Journal journal;
+        SimMemory mem;
+        mem.free_vram[0] = 5 * kGiB; // minus 1 GiB reserve = 4 GiB usable
+        mem.free_ram     = 32 * kGiB;
+        const std::map<std::string, SimModelSpec> specs{
+            {"busy", {.device = 0, .vram_bytes = 3 * kGiB, .ram_bytes = 1 * kGiB}},
+            {"waiter", {.device = 0, .vram_bytes = 3 * kGiB, .ram_bytes = 1 * kGiB}},
+        };
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        policy.switch_after = std::chrono::seconds(1);
+        policy.hold_min     = std::chrono::seconds(0);
+        ModelRegistry reg(
+            {model("busy"), model("waiter")}, policy,
+            [&](const ModelDefinition& def) {
+                return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+            },
+            true,
+            {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = sim_estimator(specs)});
+
+        auto busy_lease = reg.acquire("busy");
+        std::atomic<bool> waiter_aborted{false};
+        std::thread waiter_thread([&] {
+            try {
+                (void)reg.acquire("waiter");
+            } catch (const ModelNotLoaded&) { waiter_aborted = true; }
+        });
+        expect(wait_for([&] { return reg.status("busy")->draining; }, std::chrono::seconds(3)),
+               "waiter started draining busy model");
+        const BulkReleaseReport rep = reg.unload_all();
+        waiter_thread.join();
+        expect(waiter_aborted.load() && !reg.status("busy")->draining &&
+                   rep.any_pending,
+               "bulk unload_all aborts queued waiter, clears drain reservation, and reports busy");
+    }
+
+    // 3b. Bulk admission barrier rejects concurrent acquire while bulk release runs.
+    {
+        std::promise<void> destroy_entered;
+        std::promise<void> destroy_release;
+        struct BarrierSlowService final : public ModelService {
+            std::promise<void>& entered;
+            std::promise<void>& release;
+            BarrierSlowService(std::promise<void>& e, std::promise<void>& r)
+                : entered(e), release(r) {}
+            ~BarrierSlowService() override {
+                entered.set_value();
+                release.get_future().wait();
+            }
+            GenerationService& service() override { throw std::logic_error("fake"); }
+            bool suspendable() const override { return false; }
+            void suspend() override {}
+            void resume() override {}
+        };
+        Journal journal;
+        ModelRegistry reg(
+            {model("slow"), model("idle")}, RegistryPolicy{},
+            [&](const ModelDefinition& def) -> std::unique_ptr<ModelService> {
+                if (def.id == "slow") {
+                    return std::make_unique<BarrierSlowService>(destroy_entered, destroy_release);
+                }
+                return std::make_unique<FakeService>(def.id, false, journal);
+            },
+            true);
+        reg.load("slow");
+        auto bulk_fut = std::async(std::launch::async, [&] { return reg.unload_all(); });
+        expect(destroy_entered.get_future().wait_for(std::chrono::seconds(2)) ==
+                   std::future_status::ready,
+               "bulk unload_all entered service teardown");
+        bool barrier_rejected = false;
+        try {
+            (void)reg.acquire("idle");
+        } catch (const ModelNotLoaded&) { barrier_rejected = true; }
+        destroy_release.set_value();
+        expect(bulk_fut.get().complete && barrier_rejected,
+               "bulk admission barrier rejects concurrent acquire with ModelNotLoaded");
+    }
+
+    // 4. Live load progress: updates from loader thread while another thread observes, rate-limited
+    //    SSE EventCursor without evicting 256 state transitions, and cleared on failure.
+    {
+        Journal journal;
+        std::promise<void> loader_started;
+        std::promise<void> loader_proceed;
+        std::shared_future<void> proceed_future = loader_proceed.get_future().share();
+        std::atomic<bool> fail_load{false};
+
+        ModelRegistry reg(
+            {model("prog"), model("other")}, RegistryPolicy{},
+            [&](const ModelDefinition& def, ninfer::StartupObserver observer)
+                -> std::unique_ptr<ModelService> {
+                if (def.id == "prog") {
+                    observer.callback({.phase         = ninfer::StartupPhase::WeightsMaterialize,
+                                       .status        = ninfer::StartupStatus::Begin,
+                                       .progress_unit = ninfer::StartupProgressUnit::Bytes,
+                                       .current       = 100,
+                                       .total         = 1000});
+                    observer.callback({.phase         = ninfer::StartupPhase::WeightsMaterialize,
+                                       .status        = ninfer::StartupStatus::Progress,
+                                       .progress_unit = ninfer::StartupProgressUnit::Bytes,
+                                       .current       = 250,
+                                       .total         = 1000});
+                    // Rapid progress within 250ms should update status() without flooding SSE.
+                    observer.callback({.phase         = ninfer::StartupPhase::WeightsMaterialize,
+                                       .status        = ninfer::StartupStatus::Progress,
+                                       .progress_unit = ninfer::StartupProgressUnit::Bytes,
+                                       .current       = 500,
+                                       .total         = 1000});
+                    loader_started.set_value();
+                    proceed_future.wait();
+                    if (fail_load.load()) { throw std::runtime_error("load failed"); }
+                }
+                return std::make_unique<FakeService>(def.id, false, journal);
+            },
+            true);
+
+        ModelRegistry::EventCursor cursor;
+        std::vector<ModelEvent> init_events;
+        reg.events(cursor, std::chrono::milliseconds(0), init_events);
+
+        std::thread loader([&] {
+            try {
+                reg.load("prog");
+            } catch (...) {}
+        });
+        expect(loader_started.get_future().wait_for(std::chrono::seconds(2)) ==
+                   std::future_status::ready,
+               "prog loader emitted initial progress");
+
+        const auto snap = reg.status("prog");
+        expect(snap && snap->state == ModelState::Loading && snap->loading_progress &&
+                   snap->loading_progress->phase == "weights_materialize" &&
+                   snap->loading_progress->has_counter && snap->loading_progress->current == 500 &&
+                   snap->loading_progress->total == 1000 &&
+                   snap->loading_progress->unit == "bytes",
+               "status().loading_progress reflects latest counter while loading");
+
+        loader_proceed.set_value();
+        loader.join();
+
+        const auto done_snap = reg.status("prog");
+        expect(done_snap && done_snap->state == ModelState::Loaded && !done_snap->loading_progress,
+               "loading_progress clears on load completion");
+
+        std::vector<ModelEvent> evs;
+        reg.events(cursor, std::chrono::milliseconds(0), evs);
+        int progress_evs = 0;
+        int loaded_evs   = 0;
+        for (const ModelEvent& e : evs) {
+            if (e.event == "model_progress") { ++progress_evs; }
+            if (e.event == "model_status" && e.state == ModelState::Loaded) { ++loaded_evs; }
+        }
+        expect(progress_evs == 1 && loaded_evs == 1,
+               "SSE EventCursor rate-limits rapid progress within 250ms while keeping state events");
+
+        // Verify failure clears loading_progress.
+        reg.unload("prog");
+        fail_load = true;
+        std::promise<void> loader2_started;
+        std::promise<void> loader2_proceed;
+        std::shared_future<void> proceed2 = loader2_proceed.get_future().share();
+        ModelRegistry reg2(
+            {model("prog")}, RegistryPolicy{},
+            [&](const ModelDefinition&, ninfer::StartupObserver observer)
+                -> std::unique_ptr<ModelService> {
+                observer.callback({.phase  = ninfer::StartupPhase::TargetPlan,
+                                   .status = ninfer::StartupStatus::Begin});
+                loader2_started.set_value();
+                proceed2.wait();
+                throw std::runtime_error("boom");
+            },
+            true);
+        std::thread l2([&] {
+            try {
+                reg2.load("prog");
+            } catch (...) {}
+        });
+        loader2_started.get_future().wait();
+        expect(reg2.status("prog")->loading_progress &&
+                   reg2.status("prog")->loading_progress->phase == "target_plan" &&
+                   !reg2.status("prog")->loading_progress->has_counter,
+               "phase without byte counter omits counter");
+        loader2_proceed.set_value();
+        l2.join();
+        expect(!reg2.status("prog")->loading_progress && reg2.status("prog")->failed,
+               "loading_progress clears on load failure");
+
+        // Verify > 256 progress events never evict prior state transitions from the state deque.
+        std::promise<void> flood_done;
+        std::promise<void> flood_release;
+        std::shared_future<void> flood_rel = flood_release.get_future().share();
+        ModelRegistry reg3(
+            {model("flood"), model("idle")}, RegistryPolicy{},
+            [&](const ModelDefinition& def, ninfer::StartupObserver observer)
+                -> std::unique_ptr<ModelService> {
+                if (def.id == "flood") {
+                    for (int i = 0; i < 300; ++i) {
+                        observer.callback({.phase  = (i % 2 == 0)
+                                                         ? ninfer::StartupPhase::TargetPlan
+                                                         : ninfer::StartupPhase::WeightsMaterialize,
+                                           .status = ninfer::StartupStatus::Begin});
+                    }
+                    flood_done.set_value();
+                    flood_rel.wait();
+                }
+                return std::make_unique<FakeService>(def.id, false, journal);
+            },
+            true);
+        ModelRegistry::EventCursor flood_cursor;
+        std::vector<ModelEvent> dummy;
+        reg3.events(flood_cursor, std::chrono::milliseconds(0), dummy);
+        reg3.load("idle");
+        std::thread flood_t([&] { reg3.load("flood"); });
+        flood_done.get_future().wait();
+        flood_release.set_value();
+        flood_t.join();
+        std::vector<ModelEvent> flooded;
+        reg3.events(flood_cursor, std::chrono::milliseconds(0), flooded);
+        bool saw_idle_loaded = false;
+        int prog_count       = 0;
+        for (const ModelEvent& e : flooded) {
+            if (e.model == "idle" && e.event == "model_status" && e.state == ModelState::Loaded) {
+                saw_idle_loaded = true;
+            }
+            if (e.event == "model_progress") { ++prog_count; }
+        }
+        expect(saw_idle_loaded && prog_count > 0 && prog_count <= 256,
+               "300 progress phase transitions do not evict state transitions from state deque");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3005,6 +3749,8 @@ int main() {
         memory_multi_victim_drain_polling_timeout_and_failed_sleep();
         memory_concurrent_loading_coordination();
         review_followup_regressions();
+        g1_catalog_tables_and_auto_suspend();
+        g1_held_unloaded_bulk_release_and_progress();
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

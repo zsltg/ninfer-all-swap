@@ -65,8 +65,10 @@ struct ModelDescription {
     std::string last_error;
     // A router's loaded model that takes no new requests until it has made way for another.
     bool draining = false;
+    bool held     = false;
     // Memory and lifecycle telemetry reported by router mode when available.
     ModelMemoryReport memory;
+    std::optional<ModelLoadingProgress> loading_progress;
     double last_load_seconds             = 0.0;
     double last_evict_seconds            = 0.0;
     std::string last_eviction_reason;

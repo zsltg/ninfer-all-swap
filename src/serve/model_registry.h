@@ -21,6 +21,7 @@
 // choose_copy picks: the one that read the most of its conversation, unless it is busier than that
 // saves.
 
+#include "ninfer/startup.h"
 #include "runtime/engine/load_estimate.h"
 #include "runtime/engine/memory_budget.h"
 #include "runtime/engine/peak_observations.h"
@@ -28,6 +29,7 @@
 #include "serve/generation_service.h"
 #include "serve/model_memory_report.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -41,6 +43,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace ninfer::serve {
@@ -54,6 +57,33 @@ enum class ModelState : std::uint8_t {
 };
 
 [[nodiscard]] const char* model_state_name(ModelState state) noexcept;
+
+enum class ModelReleaseOutcome : std::uint8_t {
+    Unloaded,
+    Unloading,
+    Sleeping,
+    Held,
+    Busy,
+    Loading,
+    NotLoaded,
+    Failed,
+};
+
+[[nodiscard]] const char* model_release_outcome_name(ModelReleaseOutcome outcome) noexcept;
+[[nodiscard]] const char* startup_phase_name(ninfer::StartupPhase phase) noexcept;
+
+struct ModelReleaseResult {
+    std::string model;
+    ModelReleaseOutcome outcome = ModelReleaseOutcome::NotLoaded;
+    std::string error;
+};
+
+struct BulkReleaseReport {
+    std::vector<ModelReleaseResult> results;
+    bool complete    = true;
+    bool any_failed  = false;
+    bool any_pending = false;
+};
 
 struct ModelDefinition {
     std::string id;
@@ -85,6 +115,7 @@ struct ModelStatusSnapshot {
     std::string copy_of;
     // Memory observability (populated when memory-aware routing or live Engine stats apply).
     ModelMemoryReport memory;
+    std::optional<ModelLoadingProgress> loading_progress;
     double last_load_seconds             = 0.0;
     double last_evict_seconds            = 0.0;
     std::string last_eviction_reason;
@@ -184,6 +215,10 @@ struct MemoryControllerHooks {
     // Optional callback deciding whether an exception thrown by load/resume is an external
     // memory allocation failure eligible for re-measurement and retry.
     std::function<bool(const std::exception&)> is_oom_failure;
+    // Optional: whether a model started with `--model-suspend auto` can suspend on this host
+    // (family, CUDA virtual memory on every device, no WDDM evictable budget). Without it, auto
+    // resolves to no suspension.
+    std::function<bool(const ModelDefinition&)> can_suspend;
     // Optional operational log observer for router admission, eviction, shortage, and recovery
     // transitions.
     RouterLogObserver on_event;
@@ -218,8 +253,48 @@ public:
     virtual void prepare_sleeping_eviction() {}
 };
 
-using ModelServiceFactory =
-    std::function<std::unique_ptr<ModelService>(const ModelDefinition& definition)>;
+class ModelServiceFactory {
+public:
+    using SimpleFn   = std::function<std::unique_ptr<ModelService>(const ModelDefinition&)>;
+    using ObservedFn = std::function<std::unique_ptr<ModelService>(const ModelDefinition&,
+                                                                   ninfer::StartupObserver)>;
+
+    ModelServiceFactory() = default;
+    ModelServiceFactory(std::nullptr_t) noexcept {}
+
+    template <
+        class Fn,
+        std::enable_if_t<
+            !std::is_same_v<std::decay_t<Fn>, ModelServiceFactory> &&
+                std::is_invocable_r_v<std::unique_ptr<ModelService>, Fn&, const ModelDefinition&,
+                                      ninfer::StartupObserver>,
+            int> = 0>
+    ModelServiceFactory(Fn&& fn) : observed_(std::forward<Fn>(fn)) {}
+
+    template <
+        class Fn,
+        std::enable_if_t<
+            !std::is_same_v<std::decay_t<Fn>, ModelServiceFactory> &&
+                !std::is_invocable_r_v<std::unique_ptr<ModelService>, Fn&, const ModelDefinition&,
+                                       ninfer::StartupObserver> &&
+                std::is_invocable_r_v<std::unique_ptr<ModelService>, Fn&, const ModelDefinition&>,
+            int> = 0>
+    ModelServiceFactory(Fn&& fn) : simple_(std::forward<Fn>(fn)) {}
+
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return static_cast<bool>(observed_) || static_cast<bool>(simple_);
+    }
+
+    std::unique_ptr<ModelService> operator()(const ModelDefinition& definition,
+                                             ninfer::StartupObserver observer = {}) const {
+        if (observed_) { return observed_(definition, std::move(observer)); }
+        return simple_(definition);
+    }
+
+private:
+    SimpleFn simple_;
+    ObservedFn observed_;
+};
 
 // The production service: one Engine behind a GenerationService. Sleep is the Engine's suspend,
 // which needs the model started with --model-suspend.
@@ -275,7 +350,7 @@ private:
     std::unique_ptr<GenerationService> service_;
 };
 
-// One status or memory event, for GET /models/sse.
+// One status, memory, or loading progress event, for GET /models/sse.
 struct ModelEvent {
     std::string model;
     std::string event = "model_status";
@@ -283,6 +358,7 @@ struct ModelEvent {
     bool failed       = false;
     std::string error;
     std::optional<ModelMemoryReport> memory;
+    std::optional<ModelLoadingProgress> progress;
 };
 
 class ModelRegistry {
@@ -339,13 +415,18 @@ public:
     [[nodiscard]] std::optional<Lease> observe(std::string_view model);
 
     // Explicit lifecycle (POST /models/load, /models/unload). Load wakes a sleeping model. Unload
-    // waits for the model's leases to end.
+    // waits for the model's leases to end. try_unload releases an idle model without waiting on
+    // active requests or a load or unload already in flight.
     void load(std::string_view model);
     void unload(std::string_view model);
-    // Puts a loaded model to sleep (requires model suspend); a sleeping model stays as it is. A
-    // held model is not woken by requests, which fail until load() wakes it. Without `wait` a
-    // model in use refuses with ModelBusy instead of waiting for its requests to end.
+    [[nodiscard]] ModelReleaseResult try_unload(std::string_view model);
+    // Puts a loaded model to sleep, or unloads it when suspension is unsupported, unaffordable in
+    // host RAM, or fails. A held model refuses request-driven loads until load() loads or wakes it.
+    // Without `wait` a model in use refuses with ModelBusy instead of waiting for its requests.
     void sleep(std::string_view model, bool hold = false, bool wait = true);
+    // Releases every catalog model without waiting behind active requests or in-flight loads.
+    [[nodiscard]] BulkReleaseReport unload_all();
+    [[nodiscard]] BulkReleaseReport sleep_all(bool hold = false);
 
     [[nodiscard]] std::vector<ModelStatusSnapshot> status() const;
     [[nodiscard]] std::optional<ModelStatusSnapshot> status(std::string_view model) const;
@@ -362,10 +443,18 @@ public:
 
     [[nodiscard]] const RegistryPolicy& policy() const noexcept { return policy_; }
 
+    struct EventCursor {
+        std::uint64_t state    = 0;
+        std::uint64_t progress = 0;
+    };
+
     // Events since `cursor` (an opaque position; 0 starts from the oldest kept), waiting up to
     // `wait` for one when there is none. Returns the new cursor.
     std::uint64_t events(std::uint64_t cursor, std::chrono::milliseconds wait,
                          std::vector<ModelEvent>& out);
+    // Events on both the state/memory channel and the separate rate-limited progress channel.
+    void events(EventCursor& cursor, std::chrono::milliseconds wait,
+                std::vector<ModelEvent>& out);
 
     // Every loaded or sleeping model's service, for operations that address all of them (stop).
     void for_each_service(const std::function<void(const std::string&, GenerationService&)>& visit);
@@ -380,6 +469,7 @@ private:
         LoadFailed,
         InsufficientMemory,
         RoomTimeout,
+        NotLoaded,
     };
 
     struct LoadAttempt {
@@ -387,6 +477,7 @@ private:
         std::uint32_t interested     = 0;
         bool owner_transferred       = false;
         bool cancelled               = false;
+        bool abort_for_release       = false;
         std::chrono::steady_clock::time_point deadline{};
         LoadFailureKind failure_kind = LoadFailureKind::None;
         std::string failure;
@@ -438,8 +529,18 @@ private:
         std::chrono::steady_clock::time_point loaded_at{};
         bool failed = false;
         std::string last_error;
-        bool held     = false;
-        bool draining = false;
+        bool held           = false;
+        bool draining       = false;
+        bool pending_unload = false;
+        bool pending_hold   = false;
+        // Live startup phase and byte counters while state == Loading (own mutex, never mutex_).
+        struct ProgressState {
+            mutable std::mutex mutex;
+            ModelLoadingProgress current;
+            std::optional<ninfer::StartupPhase> last_phase;
+            std::chrono::steady_clock::time_point last_sse_emit{};
+        };
+        std::shared_ptr<ProgressState> progress;
         // A model with copies: their slots, this one's first. Empty for every other model.
         std::vector<std::size_t> copies;
         ConversationHomes homes;
@@ -473,6 +574,7 @@ private:
     // routing admitted the load; throws ModelInsufficientMemory or ModelRoomTimeout on refusal.
     std::optional<ninfer::EngineMemoryBudget>
     make_room_locked(std::unique_lock<std::mutex>& lock, std::size_t keep,
+                     const std::shared_ptr<LoadAttempt>& attempt,
                      std::chrono::steady_clock::time_point deadline,
                      const CancelCheck& is_cancelled = {},
                      std::optional<std::chrono::steady_clock::time_point>* first_evict_at = nullptr);
@@ -480,7 +582,16 @@ private:
     bool put_to_sleep_locked(std::unique_lock<std::mutex>& lock, std::size_t index,
                              bool hold = false, std::string reason = {});
     bool unload_locked(std::unique_lock<std::mutex>& lock, std::size_t index,
-                       std::string reason = {});
+                       std::string reason = {}, bool hold_after = false);
+    [[nodiscard]] bool host_allows_sleep_locked(std::size_t index) const;
+    void abort_waiters_for_slot_locked(std::size_t index, bool sleep_mode, bool hold,
+                                       bool clear_all_drains);
+    [[nodiscard]] ModelReleaseResult release_slot_nonblocking_locked(
+        std::unique_lock<std::mutex>& lock, std::size_t index, bool sleep_mode, bool hold);
+    [[nodiscard]] BulkReleaseReport release_all(bool sleep_mode, bool hold);
+    void clear_slot_progress(std::size_t index) noexcept;
+    [[nodiscard]] ninfer::StartupObserver make_progress_observer(
+        std::size_t index, std::shared_ptr<std::atomic<bool>> active);
     void publish_locked(std::size_t index);
     void release(std::size_t index, bool use) noexcept;
     void idle_loop();
@@ -504,8 +615,19 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     std::deque<ModelEvent> events_;
-    std::uint64_t first_event_ = 1;
-    bool stopping_             = false;
+    std::uint64_t first_event_         = 1;
+    std::uint32_t bulk_release_active_ = 0;
+    bool stopping_                     = false;
+    // Separate progress SSE queue so progress updates never evict state transitions from events_.
+    struct ProgressChannel {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::deque<ModelEvent> events;
+        std::uint64_t first_seq        = 1;
+        std::uint64_t state_generation = 0;
+        bool stopping                  = false;
+    };
+    ProgressChannel progress_channel_;
     // One entry per router model awaiting admission.
     std::deque<AdmissionEntry> admissions_;
     // In-flight model loads or wakes with their reserved peak device and host footprints.

@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <filesystem>
 #include <iterator>
 #include <mutex>
 #include <new>
@@ -1052,6 +1053,52 @@ void GenerationService::warmup() {
     run(prepared, nullptr);
 }
 
+ArtifactInspector make_catalog_artifact_inspector() {
+    return [](const std::filesystem::path& path) -> std::optional<CatalogArtifactInfo> {
+        try {
+            const ninfer::ArtifactInspection inspection = ninfer::Engine::inspect_artifact(path);
+            if (inspection.kind == ninfer::ArtifactKind::Unknown) { return std::nullopt; }
+            CatalogArtifactInfo info;
+            info.is_table = inspection.kind == ninfer::ArtifactKind::NgramTable ||
+                            inspection.kind == ninfer::ArtifactKind::EngramTable;
+            switch (inspection.table_kind) {
+            case ninfer::ArtifactTableKind::Qwen4Ngram:
+                info.table_family = "qwen4_ngram";
+                break;
+            case ninfer::ArtifactTableKind::DeepseekV41Engram:
+                info.table_family = "deepseek_v41_engram";
+                break;
+            case ninfer::ArtifactTableKind::Hy4FlashEngram:
+                info.table_family = "hy4_flash_engram";
+                break;
+            case ninfer::ArtifactTableKind::None:
+                break;
+            }
+            info.requires_external_table = inspection.requires_external_table;
+            info.embeds_table            = inspection.embeds_table;
+            info.table_digest            = inspection.table_digest;
+            info.table_format            = inspection.table_format;
+            return info;
+        } catch (const std::exception&) { return std::nullopt; }
+    };
+}
+
+ninfer::StartupObserver compose_startup_observers(ninfer::StartupObserver first,
+                                                   ninfer::StartupObserver second) {
+    if (!first.callback) { return second; }
+    if (!second.callback) { return first; }
+    return ninfer::StartupObserver{
+        .callback = [a = std::move(first.callback), b = std::move(second.callback)](
+                        const ninfer::StartupEvent& event) {
+            try {
+                a(event);
+            } catch (...) {}
+            try {
+                b(event);
+            } catch (...) {}
+        }};
+}
+
 MemoryControllerHooks make_router_memory_hooks() {
     auto logged_budget_unavailable = std::make_shared<std::atomic<bool>>(false);
     MemoryControllerHooks hooks;
@@ -1100,6 +1147,11 @@ MemoryControllerHooks make_router_memory_hooks() {
                          std::optional<ninfer::EngineMemoryBudget> budget) {
         ninfer::EngineOptions engine_options = make_engine_options(definition.options);
         return ninfer::Engine::estimate_load(engine_options, std::move(budget));
+    };
+    hooks.can_suspend = [](const ModelDefinition& definition) {
+        try {
+            return ninfer::Engine::supports_suspend(make_engine_options(definition.options));
+        } catch (const std::exception&) { return false; }
     };
     hooks.is_oom_failure = [](const std::exception& error) noexcept {
         return dynamic_cast<const ninfer::DeviceMemoryExhausted*>(&error) != nullptr ||
