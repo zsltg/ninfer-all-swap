@@ -319,7 +319,15 @@ the same process.
 ```
 
 - `--models-dir DIR` serves every `.ninfer` directly in `DIR` under its file stem, and every
-  subdirectory holding one `.ninfer` under the subdirectory name.
+  subdirectory holding one model under the subdirectory name. Standalone n-gram and Engram table
+  artifacts are not models: the router leaves them out of the catalog and of `GET /v1/models`, and
+  a subdirectory that holds one model and its table still counts as one model. A model that names
+  a table it does not store (Qwen4 n-gram table, DeepSeek-V4.1 or Hy4-Flash Engram table) uses
+  the table artifact with the same family and SHA-256 digest from its own directory or from `DIR`.
+  The router matches the digest only, never the table shape alone, because a table of the same
+  shape with other values changes the output. The router does not bind a table when the model
+  stores its table, or when `--ngram-table` or `--no-ngram-table` is set for the model. The bound
+  path appears in `status.args` of `GET /models`.
 - `--models-preset FILE` is an INI file in llama.cpp's preset format. `[*]` holds options for every
   model. Every other section names a model with `model = PATH` (or `artifact`), `alias = a, b` for
   extra names, `load-on-startup = true`, and any serve option without leading dashes, as in a
@@ -341,6 +349,16 @@ the same process.
   reservations fit. `auto` overlaps loads that target separate GPUs when host reservations fit, and
   keeps loads that share a GPU sequential. Single-model runs and per-model preset sections reject
   this flag.
+- `--model-suspend auto` (router option, or per model in a preset) suspends each model that can on
+  this host: a Qwen3.5-core model, CUDA virtual memory management on every device of the model, and
+  no `--wddm-evictable-budget`. Every other model runs without suspension and unloads when the
+  router needs its memory. A `model-suspend = true` or `false` in a model's own preset section
+  overrides an `auto` from the router configuration files or command line. An explicit
+  `--model-suspend` or `--no-model-suspend` on the router command line overrides the preset
+  section, as every command line option does. A model with `model-suspend = true` stays strict:
+  its load fails when its family, its devices, or the WDDM budget do not allow suspension. This
+  replaces the earlier rule that rejected `--model-suspend` in `[*]` for a family that cannot
+  suspend.
 - Each model receives its configuration in layers, lowest first: `[*]`, the model section, the
   router `--config` files, then the router command line. A later layer overrides an earlier one by
   the rules of [launch configuration files](cli.md#launch-configuration-files). Each model runs
@@ -398,7 +416,9 @@ smallest least-recently-used set of busy models that cover the deficit and have 
 at least `--models-hold-seconds N` (default 60). A draining model accepts no new requests, finishes
 its active requests, and then makes way for the waiting model. `--models-switch-seconds 0` never
 drains a model. `--sleep-idle-seconds N` puts a model idle for N seconds to sleep (it needs
-`--model-suspend`) and `--unload-idle-seconds N` unloads an idle model. Both idle timers apply to
+`--model-suspend`) and `--unload-idle-seconds N` unloads an idle model. In router mode, the router
+unloads an idle model that cannot suspend after `--sleep-idle-seconds` and loads it again on its
+next request, because the router does not hold it. Both idle timers apply to
 a single-model server too. If you suspend a model with `auto_resume: false`, the router keeps it
 asleep until you explicitly resume or unload it, and names that held model in any
 `model_insufficient_memory` error it blocks. Polling a model state (`/props`, `/metrics`, `/slots`)
@@ -416,12 +436,50 @@ sent during the switch waited for Qwen's answer and Bonsai's load (8.8 s).
 
 | Method and path | Behavior |
 |---|---|
-| `GET /models` | every catalog model: `status.value` (`unloaded`, `loading`, `loaded`, `sleeping`, `unloading`), `status.args` (its serve arguments), `status.draining` while a loaded model takes no new requests to make way for another, `status.memory` (structured per-GPU, host RAM, and pinned byte views under `minimum`, `preferred`, `load_peak`, `wake_peak`, `effective`, `guaranteed`, `suspended.predicted`, `suspended.observed`, plus `blocked.resource` and `blocked.missing_bytes` when admission was blocked), `status.last_load_ms`, `status.last_evict_ms`, `status.last_eviction_reason` (`vram`, `ram`, `pinned_memory`, `count_limit`, `idle`, `manual`, `oom_recovery`), `status.failed` and `status.error` after a failed load, `aliases`, and `path`. A loaded or sleeping model adds the fields of [`GET /v1/models`](#models) |
+| `GET /models` | every catalog model: `status.value` (`unloaded`, `loading`, `loaded`, `sleeping`, `unloading`), `status.args` (its serve arguments), `status.held` while the model stays out of memory until you load or resume it, `status.loading_phase` and `status.loading_progress` while it loads, `status.draining` while a loaded model takes no new requests to make way for another, `status.memory` (structured per-GPU, host RAM, and pinned byte views under `minimum`, `preferred`, `load_peak`, `wake_peak`, `effective`, `guaranteed`, `suspended.predicted`, `suspended.observed`, plus `blocked.resource` and `blocked.missing_bytes` when admission was blocked), `status.last_load_ms`, `status.last_evict_ms`, `status.last_eviction_reason` (`vram`, `ram`, `pinned_memory`, `count_limit`, `idle`, `manual`, `oom_recovery`), `status.failed` and `status.error` after a failed load, `aliases`, and `path`. A loaded or sleeping model adds the fields of [`GET /v1/models`](#models) |
 | `POST /models/load` | `{"model": "<id>"}`: load the model, or wake it when it sleeps |
-| `POST /models/unload` | `{"model": "<id>"}`: unload it once its requests have finished |
-| `POST /models/sleep` | `{"model": "<id>"}`: NInfer's addition, put an idle model to sleep; `409 model_busy` while it has requests |
+| `POST /models/unload` | `{"model": "<id>"}`: unload it once its requests have finished. `{"model": "<id>", "wait": false}` does not wait: it answers `409` with the outcome `busy`, `loading`, or `unloading` instead. `{"all": true}` releases every model (see below) |
+| `POST /models/sleep` | `{"model": "<id>"}`: NInfer's addition, put an idle model to sleep; `409 model_busy` while it has requests. `"auto_resume": false` holds the model. When the model cannot suspend, host RAM cannot hold its snapshot, or the suspension fails, the router unloads the model instead, so the request always frees GPU memory. `{"all": true}` releases every model (see below) |
 | `POST /models/plan` | `{"model": "<id>"}`: read-only admission preview returning `fits`, `already_loaded`, `requires_eviction`, ordered `actions` (`suspend`, `unload`, or `drain`), per-device `remaining_vram_bytes`, `remaining_ram_bytes`, `remaining_pinned_bytes`, and `blocked` details without reserving memory or mutating model state |
-| `GET /models/sse` | one event per status change (`{"model": "<id>", "event": "model_status", "data": {"status": "<state>"}}`, with `failed` and `error` after a failed load) and one `model_memory` event whenever a memory estimate becomes available, changes, or fails |
+| `GET /models/sse` | one event per status change (`{"model": "<id>", "event": "model_status", "data": {"status": "<state>"}}`, with `failed` and `error` after a failed load), one `model_memory` event whenever a memory estimate becomes available, changes, or fails, and `model_progress` events while a model loads (`data.phase`, and `data.progress` with `current`, `total`, `unit` when the phase reports a counter) |
+
+A model with `status.held` stays out of memory, whether it sleeps or is unloaded. A request for it
+fails with HTTP 503 `model_not_loaded` until `POST /models/load` or `POST /v1/models/{id}/resume`
+loads it. A held model that is unloaded holds no RAM or VRAM and does not block the admission of
+other models.
+
+`POST /models/unload` and `POST /models/sleep` accept `{"all": true}` in router mode to release every
+model in the catalog. A single-model server rejects it. `all` and `model` exclude each other, and
+the router rejects `wait: true` with `all: true` so one call cannot block behind running requests.
+`POST /models/sleep` takes `auto_resume` (default `true`): with `true`, a model that sleeps or
+unloads loads again on its next request. With `false`, the router holds the model. A model that is
+already held stays held. While the call runs, new requests for any model fail with `model_not_loaded`
+instead of loading a model behind the call. Callers that wait for a model to load, and queued
+admissions, fail with the same error. A model that loads at that moment goes straight to unloading and
+runs no request. The response lists each model:
+
+```json
+{"success": false,
+ "results": [{"model": "qwen3.8-27b", "outcome": "unloaded"},
+             {"model": "gemma-4-26b-a4b", "outcome": "busy"}],
+ "note": "..."}
+```
+
+`outcome` is `unloaded`, `unloading` (teardown still runs), `sleeping`, `held`, `busy`, `loading`,
+`not_loaded`, or `failed` (with an `error` string). The HTTP status is `200` when every model
+completed, `409` when no model failed but some are `busy`, `loading`, or `unloading`, and `500` when
+any model failed. Unloading every model still leaves the process's primary CUDA context on each GPU
+it used (a few hundred MiB per GPU) until `ninfer-serve` exits.
+
+`status.loading_phase` names the startup phase of a loading model (`engine_startup`,
+`cuda_initialize`, `artifact_inspect`, `target_plan`, `weights_materialize`, `weights_staging_pin`,
+`target_finalize`, `frontend_initialize`, `program_initialize`, `host_state_pin`, `host_kv_pin`,
+`cuda_graph_prepare`, `prefix_cache_load`, `engine_finalize`). `status.loading_progress` holds
+`current`, `total`, and `unit` of the running phase and is absent when the phase has no counter. The
+router reports no global percentage. Warm-up after Engine construction, and wakes from sleep, emit no
+phase events, and a load retry can repeat phases. `model_progress` events use their own queue, so
+progress traffic never pushes `model_status` events out. They arrive at the start of each phase and at
+most every 250 ms inside a phase.
 
 If an HTTP client disconnects while waiting for model admission, the router polls the connection status, removes the caller from the shared attempt, transfers ownership when other callers remain, and releases queue entries and drain flags when the last caller leaves before eviction or reservation commitment.
 

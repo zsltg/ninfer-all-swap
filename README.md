@@ -30,7 +30,24 @@ The recording below shows `ninfer-serve` running in router mode on a 24 GB GPU w
 
 ## Quick start in router mode
 
-Create a preset file (`router.ini`) that lists your `.ninfer` models and their per-model flags:
+The shortest setup serves every `.ninfer` file in a directory. Models load when a request names them, and a model that nobody used for five minutes unloads:
+
+```bash
+./build/apps/ninfer-serve --models-dir /path/to/models --models-max auto \
+  --model-suspend auto --unload-idle-seconds 300 --host 127.0.0.1 --port 8080
+```
+
+`--model-suspend auto` lets a model suspend to host RAM when its family and GPU support it. Other models unload. The router skips standalone n-gram and Engram table files, so they do not appear in `GET /v1/models`. A model that needs a separate table uses the table file of the same digest that lies beside the model or in the models directory.
+
+To give back the GPU memory at once, for example before you start a game, unload every model:
+
+```bash
+curl -X POST http://127.0.0.1:8080/models/unload -d '{"all": true}'
+```
+
+The process keeps its CUDA context on each GPU it used (a few hundred MiB per GPU) until `ninfer-serve` exits. The next request for a model loads it again.
+
+For per-model options, create a preset file (`router.ini`) that lists your `.ninfer` models and their per-model flags:
 
 ```ini
 [qwen4-35b-a3b]
@@ -71,6 +88,7 @@ These flags apply to router mode only. Single-model runs and per-model preset se
 | `--models-vram-reserve-mib N` | `1024` | Sets the global free VRAM reserve per GPU in MiB. The router applies the larger of this reserve and each model's own VRAM headroom once per GPU. |
 | `--models-ram-reserve-mib N` | `3072` | Sets the global free host RAM reserve in MiB. The router applies the larger of this reserve and each model's own RAM headroom once on the host. |
 | `--models-load-concurrency 1\|N\|auto` | `1` | Limits how many cold loads or wakes run at the same time. `1` runs one load at a time. A positive integer `N` allows up to `N` concurrent loads when their combined peak VRAM and host RAM reservations fit. `auto` overlaps loads that target separate GPUs when host reservations fit, and keeps loads that share a GPU sequential. |
+| `--model-suspend [auto\|on\|off]` | off | A bare `--model-suspend` (or `on`) enables suspension and refuses a model that cannot suspend. `auto` enables it for each model that can suspend on this host and leaves the other models without it. An explicit `model-suspend` in a preset section overrides an `auto` from the router. |
 
 Startup group admission also changed for `load-on-startup = true` sections in `--models-preset`. All startup models must fit together within the memory budgets and any positive `--models-max` cap before the first model loads. If the group does not fit, startup fails without loading any model.
 
@@ -88,6 +106,9 @@ Each model entry in `GET /models` adds these fields under `status`:
 | `status.last_load_ms` | Duration in milliseconds of the latest load or wake. |
 | `status.last_evict_ms` | Duration in milliseconds of the latest suspend or unload. |
 | `status.last_eviction_reason` | Reason for the latest eviction: `vram`, `ram`, `pinned_memory`, `count_limit`, `idle`, `manual`, or `oom_recovery`. |
+| `status.held` | `true` when the model stays out of memory until you load or resume it. A held model refuses requests with `model_not_loaded`. |
+| `status.loading_phase` | The startup phase of a model that is loading, for example `weights_materialize`. |
+| `status.loading_progress` | `current`, `total`, and `unit` (`bytes`) of the running phase. The field is absent when the phase reports no counter. |
 
 ### HTTP 503 error codes
 
