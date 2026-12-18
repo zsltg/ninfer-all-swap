@@ -9,7 +9,16 @@ force() {
 [[ "${GITHUB_EVENT_NAME:-}" != workflow_dispatch ]] || force 'Manual dispatch: all checks and builds requested.'
 if [[ "${1:-}" == --native ]]; then
   # The router already admitted this release. Include pending code when selecting object shards.
-  base="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .target_commitish)"
+  err_file="$(mktemp)"
+  trap 'rm -f "$err_file"' EXIT
+  if base="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .target_commitish 2>"$err_file")"; then
+    :
+  elif grep -q 'HTTP 404' "$err_file"; then
+    force 'No published release exists yet. Building all checks and shards.'
+  else
+    cat "$err_file" >&2
+    exit 1
+  fi
 elif [[ "${GITHUB_EVENT_NAME:-}" == pull_request || "${BEFORE:-}" == 0000000000000000000000000000000000000000 ]]; then
   base="$(git rev-parse --verify --quiet 'HEAD^1')"
 else

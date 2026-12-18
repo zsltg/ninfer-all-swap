@@ -122,6 +122,9 @@ if "/pulls?" in route:
 elif route.endswith("/commits/master"):
     print(os.environ["TEST_HEAD"])
 elif route.endswith("/releases/latest"):
+    if os.environ["TEST_BASE"] == "404":
+        sys.stderr.write("gh: Not Found (HTTP 404)\\n")
+        raise SystemExit(1)
     print(os.environ["TEST_BASE"])
 else:
     raise SystemExit("Unexpected API call: " + route)
@@ -215,3 +218,10 @@ else:
                            cwd=self.root, env=self.env, text=True, capture_output=True)
         self.assertNotEqual(p.returncode, 0)
         self.assertNotIn('=true', p.stdout)
+
+    def test_missing_latest_release_bootstraps_all_native_scopes(self):
+        self.env.update(GITHUB_EVENT_NAME='push', TEST_BASE='404')
+        outputs = self.scopes(native=True)
+        self.assertEqual(outputs.pop('shard_count'), '8')
+        self.assertEqual(json.loads(outputs.pop('shards')), list(range(8)))
+        self.assertEqual(outputs, dict.fromkeys(SCOPES.SCOPES, 'true'))
