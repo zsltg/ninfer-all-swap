@@ -961,6 +961,38 @@ struct BackingEpoch {
     std::uint64_t in_flight = 0;
 };
 
+// What a `.ninfer` file holds, as Engine::inspect_artifact reads it from the file's metadata.
+enum class ArtifactKind : std::uint8_t {
+    Unknown,
+    // A runnable model with a `text` component.
+    TextModel,
+    // A standalone table artifact that no Engine can run by itself.
+    NgramTable,
+    EngramTable,
+};
+
+enum class ArtifactTableKind : std::uint8_t {
+    None,
+    Qwen4Ngram,
+    DeepseekV41Engram,
+    Hy4FlashEngram,
+};
+
+struct ArtifactInspection {
+    ArtifactKind kind = ArtifactKind::Unknown;
+    // The `architectures` entry of the `text` component, or of the table component of a table.
+    std::string architecture;
+    ArtifactTableKind table_kind = ArtifactTableKind::None;
+    // A model that names a table but does not store it: a table artifact of the same digest must
+    // go with it (--ngram-table).
+    bool requires_external_table = false;
+    // The artifact stores the table rows itself (a table artifact, or a model with its table).
+    bool embeds_table = false;
+    // SHA-256 of the table bytes (lowercase hex) and the row format the table component names.
+    std::string table_digest;
+    std::string table_format;
+};
+
 // Resolved plan and minimum memory requirements returned by Engine::estimate_load.
 // Returned even when the minimum requirements exceed the supplied budget (`fits == false`).
 struct LoadMemoryEstimate {

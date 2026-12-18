@@ -554,6 +554,26 @@ void test_v3_bindings_routed_expert_and_component_classification() {
                    est.host.elastic_pinned_bytes >= kDefaultHostKvCapacityBytes && est.fits,
                "non-Qwen3.5 Legacy default host KV cache is elastic and fits in 6 GiB RAM");
     }
+
+    // suspend_supported requires a Qwen3.5-core architecture, suspend.enabled, no WDDM evictable
+    // budget, and VMM support on all target devices.
+    {
+        const artifact::Directory qwen = make_directory("Qwen3_5MoeForCausalLM", 2 * kGiB);
+        EngineOptions opts;
+        opts.device          = 0;
+        opts.suspend.enabled = true;
+
+        expect(estimate_artifact_load(opts, qwen).suspend_supported,
+               "Qwen3.5 suspend_supported is true when enabled with VMM and no WDDM budget");
+        expect(!estimate_artifact_load(opts, qwen, std::nullopt, /*devices_support_vmm=*/false)
+                    .suspend_supported,
+               "suspend_supported is false when devices lack CUDA VMM");
+
+        EngineOptions wddm_opts        = opts;
+        wddm_opts.wddm_evictable_budget = true;
+        expect(!estimate_artifact_load(wddm_opts, qwen).suspend_supported,
+               "suspend_supported is false with --wddm-evictable-budget");
+    }
 }
 
 int main() {

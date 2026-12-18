@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -93,6 +94,17 @@ public:
     [[nodiscard]] static LoadMemoryEstimate
     estimate_load(EngineOptions options,
                   std::optional<EngineMemoryBudget> budget = std::nullopt);
+
+    // Reads the metadata of the `.ninfer` file at `path` and reports what it holds: a runnable
+    // model, or a standalone n-gram or Engram table, with the table digest a model names. Runs on
+    // the host without allocating model VRAM or reading tensor data. Throws when the file is not a
+    // readable artifact.
+    [[nodiscard]] static ArtifactInspection inspect_artifact(const std::filesystem::path& path);
+
+    // True when `options` can run with --model-suspend on this host: a Qwen3.5-core text artifact,
+    // no --wddm-evictable-budget, and CUDA virtual memory management on every target device. Runs
+    // on the host without allocating model VRAM. False for an artifact that cannot be read.
+    [[nodiscard]] static bool supports_suspend(const EngineOptions& options);
 
     explicit Engine(EngineOptions options);
     ~Engine();

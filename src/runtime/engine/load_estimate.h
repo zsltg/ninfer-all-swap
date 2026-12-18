@@ -46,6 +46,7 @@ build_unload_transition(const MemorySummary& memory, const ResidencyStatus& resi
 // requirements even when they exceed `budget` (`fits == false`).
 [[nodiscard]] LoadMemoryEstimate
 estimate_artifact_load(EngineOptions resolved_options, const artifact::Directory& directory,
-                       std::optional<EngineMemoryBudget> budget = std::nullopt);
+                       std::optional<EngineMemoryBudget> budget = std::nullopt,
+                       bool devices_support_vmm                 = true);
 
 } // namespace ninfer::runtime

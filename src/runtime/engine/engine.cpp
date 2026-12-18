@@ -12,6 +12,7 @@
 #include "core/io_priority.h"
 #include "core/nvtx.h"
 #include "core/startup.h"
+#include "core/vmm.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
 #include "runtime/engine/backing_tracker.h"
@@ -1317,6 +1318,118 @@ private:
     std::thread writer;
 };
 
+namespace {
+
+// The CUDA virtual memory management every device of `options` needs for --model-suspend.
+bool devices_support_vmm(const EngineOptions& options) {
+    const std::vector<int> ids =
+        options.devices.empty() ? std::vector<int>{options.device} : options.devices;
+    for (const int id : ids) {
+        if (!vmm::supported(id)) { return false; }
+    }
+    return true;
+}
+
+std::string component_architecture(const artifact::Component& component) {
+    const auto& config = component.config;
+    if (config.is_object() && config.contains("architectures") &&
+        config.at("architectures").is_array() && !config.at("architectures").empty() &&
+        config.at("architectures")[0].is_string()) {
+        return config.at("architectures")[0].get<std::string>();
+    }
+    return {};
+}
+
+std::string component_string(const artifact::Component& component, const char* key) {
+    const auto& config = component.config;
+    if (config.is_object() && config.contains(key) && config.at(key).is_string()) {
+        return config.at(key).get<std::string>();
+    }
+    return {};
+}
+
+// A lowercase hexadecimal SHA-256, or nothing for any other text.
+std::string table_digest_of(const artifact::Component& component) {
+    std::string digest = component_string(component, "table_sha256");
+    if (digest.size() != 64 || digest.find_first_not_of("0123456789abcdef") != std::string::npos) {
+        return {};
+    }
+    return digest;
+}
+
+ArtifactTableKind engram_table_kind(const artifact::Component& engram) {
+    if (component_string(engram, "model_type") == "hy4_flash_engram" ||
+        component_architecture(engram) == "HYV4FlashEngramTable") {
+        return ArtifactTableKind::Hy4FlashEngram;
+    }
+    if (component_string(engram, "model_type") == "deepseek_v41_engram" ||
+        component_architecture(engram) == "DeepseekV41EngramTable") {
+        return ArtifactTableKind::DeepseekV41Engram;
+    }
+    return ArtifactTableKind::None;
+}
+
+} // namespace
+
+ArtifactInspection Engine::inspect_artifact(const std::filesystem::path& path) {
+    const artifact::Reader reader(path);
+    const artifact::Directory& d = reader.directory();
+    ArtifactInspection out;
+    if (!d.components.contains("text")) {
+        if (d.components.contains("ngram") && d.bindings.contains("ngram/table")) {
+            const artifact::Component& table = d.component("ngram");
+            out.kind                         = ArtifactKind::NgramTable;
+            out.table_kind                   = ArtifactTableKind::Qwen4Ngram;
+            out.architecture                 = component_architecture(table);
+            out.embeds_table                 = true;
+            out.table_digest                 = table_digest_of(table);
+            out.table_format                 = component_string(table, "format");
+        } else if (d.components.contains("engram") && d.bindings.contains("engram/table")) {
+            const artifact::Component& table = d.component("engram");
+            const ArtifactTableKind kind     = engram_table_kind(table);
+            if (kind == ArtifactTableKind::None) { return out; }
+            out.kind                         = ArtifactKind::EngramTable;
+            out.table_kind                   = kind;
+            out.architecture                 = component_architecture(table);
+            out.embeds_table                 = true;
+            out.table_digest                 = table_digest_of(table);
+            out.table_format                 = component_string(table, "format");
+        }
+        return out;
+    }
+    out.kind         = ArtifactKind::TextModel;
+    out.architecture = component_architecture(d.component("text"));
+    const char* table_component = nullptr;
+    if (d.components.contains("ngram")) {
+        out.table_kind  = ArtifactTableKind::Qwen4Ngram;
+        table_component = "ngram";
+    } else if (d.components.contains("engram")) {
+        out.table_kind  = engram_table_kind(d.component("engram"));
+        table_component = "engram";
+    }
+    if (table_component != nullptr) {
+        const artifact::Component& table = d.component(table_component);
+        out.embeds_table = d.bindings.contains(std::string(table_component) + "/table");
+        out.table_digest = table_digest_of(table);
+        out.table_format = component_string(table, "format");
+        out.requires_external_table = !out.embeds_table && !out.table_digest.empty();
+    }
+    return out;
+}
+
+bool Engine::supports_suspend(const EngineOptions& options) {
+    if (options.wddm_evictable_budget || options.artifact_path.empty()) { return false; }
+    try {
+        const ArtifactInspection inspection = inspect_artifact(options.artifact_path);
+        if (inspection.kind != ArtifactKind::TextModel ||
+            (inspection.architecture != "Qwen3_5ForCausalLM" &&
+             inspection.architecture != "Qwen3_5MoeForCausalLM")) {
+            return false;
+        }
+    } catch (const std::exception&) { return false; }
+    return devices_support_vmm(options);
+}
+
 LoadMemoryEstimate Engine::estimate_load(EngineOptions options,
                                          std::optional<EngineMemoryBudget> budget) {
     EngineOptions resolved = prepared_engine_options(std::move(options));
@@ -1335,8 +1448,9 @@ LoadMemoryEstimate Engine::estimate_load(EngineOptions options,
     std::vector<std::filesystem::path> overlays;
     if (!resolved.loop_depth.adapter.empty()) { overlays.push_back(resolved.loop_depth.adapter); }
     const artifact::Reader reader(resolved.artifact_path, overlays);
+    const bool vmm_ok = !resolved.suspend.enabled || devices_support_vmm(resolved);
     return runtime::estimate_artifact_load(std::move(resolved), reader.directory(),
-                                           std::move(budget));
+                                           std::move(budget), vmm_ok);
 }
 
 Engine::Engine(EngineOptions options) {

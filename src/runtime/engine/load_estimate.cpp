@@ -646,10 +646,13 @@ build_unload_transition(const MemorySummary& memory, const ResidencyStatus& resi
 
 LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
                                           const artifact::Directory& directory,
-                                          std::optional<EngineMemoryBudget> budget) {
+                                          std::optional<EngineMemoryBudget> budget,
+                                          bool devices_support_vmm) {
     LoadMemoryEstimate out;
     out.architecture      = read_architecture(directory);
-    out.suspend_supported = is_qwen35_core(out.architecture) && resolved_options.suspend.enabled;
+    out.suspend_supported = is_qwen35_core(out.architecture) &&
+                            resolved_options.suspend.enabled &&
+                            !resolved_options.wddm_evictable_budget && devices_support_vmm;
     if (budget) { resolved_options.memory_budget = budget; }
     out.resolved_options = std::move(resolved_options);
     const EngineOptions& options = out.resolved_options;
