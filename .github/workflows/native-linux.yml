@@ -101,7 +101,7 @@ jobs:
         run: |
           . /etc/os-release
           test "$ID:$VERSION_ID" = debian:13
-          test "$GITHUB_WORKSPACE" = /__w/ninfer-all/ninfer-all
+          test "$GITHUB_WORKSPACE" = /__w/ninfer-all-swap/ninfer-all-swap
       - uses: actions/checkout@v7
       - name: Trust the mounted checkout for subsequent Git commands
         run: |

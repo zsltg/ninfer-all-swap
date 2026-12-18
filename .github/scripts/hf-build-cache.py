@@ -14,10 +14,10 @@ import threading
 
 import hf_client
 
-BUCKET = 'WaveCut/ninfer-cache'
-ROOT = 'github-actions/v2/iamwavecut/ninfer-all'
+BUCKET = 'zsltg/ninfer-all-swap-cache'
+ROOT = 'github-actions/v2/zsltg/ninfer-all-swap'
 # Retention owns both areas; archive-linux-artifact.py writes the second one.
-AREAS = {'github-actions': ROOT, 'native-artifacts': 'native-artifacts/v2/iamwavecut/ninfer-all'}
+AREAS = {'github-actions': ROOT, 'native-artifacts': 'native-artifacts/v2/zsltg/ninfer-all-swap'}
 MASTER = 'refs/heads/master'
 MANIFEST = 'snapshot.json'
 STALE_SECONDS = 3 * 24 * 3600
@@ -407,16 +407,16 @@ def require_cache_writer(family, ref):
     workflow = os.environ.get('GITHUB_WORKFLOW_REF', '').split('@')[0]
     job = os.environ.get('GITHUB_JOB')
     master_push = (os.environ.get('GITHUB_WORKFLOW_REF') ==
-                   'iamwavecut/ninfer-all/.github/workflows/master.yml@refs/heads/master'
+                   'zsltg/ninfer-all-swap/.github/workflows/master.yml@refs/heads/master'
                    and os.environ.get('GITHUB_EVENT_NAME') == 'push' and os.environ.get('GITHUB_REF') == MASTER)
-    if workflow == 'iamwavecut/ninfer-all/.github/workflows/ci.yml' or (master_push and job == 'cuda'):
+    if workflow == 'zsltg/ninfer-all-swap/.github/workflows/ci.yml' or (master_push and job == 'cuda'):
         if (ref != ci_target_ref() or os.environ.get('GITHUB_JOB') != 'cuda' or
                 not family.startswith('ci-linux-cuda-') or
                 not os.environ.get('GITHUB_RUN_ID', '').isdecimal()):
             raise ValueError("CI may save only its own family for the branch it builds")
         return
-    bootstrap = workflow == 'iamwavecut/ninfer-all/.github/workflows/linux-cache-bootstrap.yml'
-    if ((workflow != 'iamwavecut/ninfer-all/.github/workflows/native-release.yml' and not master_push and not bootstrap) or
+    bootstrap = workflow == 'zsltg/ninfer-all-swap/.github/workflows/linux-cache-bootstrap.yml'
+    if ((workflow != 'zsltg/ninfer-all-swap/.github/workflows/native-release.yml' and not master_push and not bootstrap) or
             os.environ.get('GITHUB_EVENT_NAME') not in ('push', 'workflow_dispatch') or
             not ref.startswith('refs/heads/') or ref != os.environ.get('GITHUB_REF') or
             not os.environ.get('GITHUB_RUN_ID', '').isdecimal()):
@@ -432,7 +432,7 @@ def require_cache_writer(family, ref):
 def require_retention_job():
     """Only master's retention workflow deletes shared state; a maintainer may run it locally."""
     if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('GITHUB_WORKFLOW_REF') != \
-            'iamwavecut/ninfer-all/.github/workflows/build-cache-retention.yml@refs/heads/master':
+            'zsltg/ninfer-all-swap/.github/workflows/build-cache-retention.yml@refs/heads/master':
         raise ValueError('Only the master retention workflow may delete shared caches')
 
 

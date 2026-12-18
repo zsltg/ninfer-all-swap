@@ -15,8 +15,8 @@ import time
 
 import hf_client
 
-BUCKET = "WaveCut/ninfer-cache"
-ROOT = "native-artifacts/v2/iamwavecut/ninfer-all"
+BUCKET = "zsltg/ninfer-all-swap-cache"
+ROOT = "native-artifacts/v2/zsltg/ninfer-all-swap"
 
 
 def digest(path):
@@ -103,9 +103,9 @@ def failure(error):
 
 def main():
     workflow = os.environ.get("GITHUB_WORKFLOW_REF", "").split("@", 1)
-    allowed = ("iamwavecut/ninfer-all/.github/workflows/native-release.yml",
-               "iamwavecut/ninfer-all/.github/workflows/linux-cache-bootstrap.yml")
-    master_push = (workflow == ["iamwavecut/ninfer-all/.github/workflows/master.yml", "refs/heads/master"]
+    allowed = ("zsltg/ninfer-all-swap/.github/workflows/native-release.yml",
+               "zsltg/ninfer-all-swap/.github/workflows/linux-cache-bootstrap.yml")
+    master_push = (workflow == ["zsltg/ninfer-all-swap/.github/workflows/master.yml", "refs/heads/master"]
                    and os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REF") == "refs/heads/master")
     if (len(workflow) != 2 or (workflow[0] not in allowed and not master_push) or not workflow[1].startswith("refs/heads/")
             or os.environ.get("GITHUB_JOB") not in ("linux", "universal-linux")):

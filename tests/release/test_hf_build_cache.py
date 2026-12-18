@@ -334,8 +334,8 @@ class CheckpointTests(unittest.TestCase):
                                       extra_refs=['refs/heads/dev/absent']) is False)
 
     def test_merged_branch_comes_only_from_this_repository_merge_subject(self):
-        repository = 'iamwavecut/ninfer-all'
-        self.assertEqual(CACHE.merged_branch('Merge pull request #330 from iamwavecut/dev/launch-config', repository),
+        repository = 'zsltg/ninfer-all-swap'
+        self.assertEqual(CACHE.merged_branch('Merge pull request #330 from zsltg/dev/launch-config', repository),
                          'refs/heads/dev/launch-config')
         for subject in ('Merge pull request #155 from witherhoard99/master',
                         'fix(launcher): name the missing backend files',
@@ -416,16 +416,16 @@ class RetentionTests(unittest.TestCase):
         self.assertTrue(self.kept('linux-shared-v1', 'refs/heads/master'))
 
     def test_earlier_layouts_and_branch_backups_are_removed(self):
-        self.bucket.write('github-actions/v1/iamwavecut/ninfer-all/0123/linux/0.tar', b'old layout')
+        self.bucket.write('github-actions/v1/zsltg/ninfer-all-swap/0123/linux/0.tar', b'old layout')
         backup = f"{CACHE.AREAS['native-artifacts']}/{CACHE.ref_key('refs/heads/merged')}/ninfer-linux-x64-cuda13.4/7/COMPLETE.json"
         self.bucket.write(backup, b'{}')
         self.save('linux', 'refs/heads/master')
         self.prune()
         self.assertNotIn(backup, self.bucket.files)
-        self.assertIn('github-actions/v1/iamwavecut/ninfer-all/0123/linux/0.tar', self.bucket.files)
+        self.assertIn('github-actions/v1/zsltg/ninfer-all-swap/0123/linux/0.tar', self.bucket.files)
         self.advance(4)
         self.prune()
-        self.assertNotIn('github-actions/v1/iamwavecut/ninfer-all/0123/linux/0.tar', self.bucket.files)
+        self.assertNotIn('github-actions/v1/zsltg/ninfer-all-swap/0123/linux/0.tar', self.bucket.files)
         self.assertTrue(self.kept('linux', 'refs/heads/master'))
 
     def test_dry_run_deletes_nothing(self):
@@ -443,11 +443,11 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(backup.ROOT, CACHE.AREAS['native-artifacts'])
 
     def test_only_master_retention_workflow_deletes_in_actions(self):
-        workflow = 'iamwavecut/ninfer-all/.github/workflows/build-cache-retention.yml'
+        workflow = 'zsltg/ninfer-all-swap/.github/workflows/build-cache-retention.yml'
         with patch.dict(os.environ, GITHUB_ACTIONS='true', GITHUB_WORKFLOW_REF=workflow + '@refs/heads/master'):
             CACHE.require_retention_job()
         for ref in (workflow + '@refs/heads/other',
-                    'iamwavecut/ninfer-all/.github/workflows/ci.yml@refs/heads/master'):
+                    'zsltg/ninfer-all-swap/.github/workflows/ci.yml@refs/heads/master'):
             with patch.dict(os.environ, GITHUB_ACTIONS='true', GITHUB_WORKFLOW_REF=ref), \
                     self.assertRaises(ValueError):
                 CACHE.require_retention_job()
@@ -457,13 +457,13 @@ class CacheOwnershipTests(unittest.TestCase):
     def setUp(self):
         self.env = dict(GITHUB_REF='refs/heads/master', GITHUB_RUN_ID='200',
                         GITHUB_JOB='linux', GITHUB_EVENT_NAME='push',
-                        GITHUB_WORKFLOW_REF='iamwavecut/ninfer-all/.github/workflows/native-release.yml@refs/heads/master')
+                        GITHUB_WORKFLOW_REF='zsltg/ninfer-all-swap/.github/workflows/native-release.yml@refs/heads/master')
 
     def test_only_native_builds_can_write_their_own_families(self):
         with patch.dict(os.environ, self.env, clear=True):
             CACHE.require_cache_writer('native-linux-cuda-13.4.3', 'refs/heads/master')
             for override in (dict(GITHUB_JOB='cuda'), dict(GITHUB_EVENT_NAME='pull_request'),
-                             dict(GITHUB_WORKFLOW_REF='iamwavecut/ninfer-all/.github/workflows/ci.yml@refs/heads/master')):
+                             dict(GITHUB_WORKFLOW_REF='zsltg/ninfer-all-swap/.github/workflows/ci.yml@refs/heads/master')):
                 with patch.dict(os.environ, override), self.assertRaises(ValueError):
                     CACHE.require_cache_writer('native-linux-cuda-13.4.3', 'refs/heads/master')
             with self.assertRaises(ValueError):
@@ -473,9 +473,9 @@ class CacheOwnershipTests(unittest.TestCase):
 
     def test_ci_writes_only_its_own_family_for_the_branch_it_builds(self):
         env = dict(self.env, GITHUB_JOB='cuda',
-                   GITHUB_WORKFLOW_REF='iamwavecut/ninfer-all/.github/workflows/ci.yml@refs/heads/master')
+                   GITHUB_WORKFLOW_REF='zsltg/ninfer-all-swap/.github/workflows/ci.yml@refs/heads/master')
         pull = dict(GITHUB_EVENT_NAME='pull_request', GITHUB_REF='refs/pull/7/merge', GITHUB_HEAD_REF='dev/x',
-                    GITHUB_WORKFLOW_REF='iamwavecut/ninfer-all/.github/workflows/ci.yml@refs/pull/7/merge')
+                    GITHUB_WORKFLOW_REF='zsltg/ninfer-all-swap/.github/workflows/ci.yml@refs/pull/7/merge')
         with patch.dict(os.environ, env, clear=True):
             CACHE.require_cache_writer('ci-linux-cuda-13.4.3-v1', 'refs/heads/master')
             with patch.dict(os.environ, GITHUB_REF='refs/heads/ci/probe'):
@@ -500,7 +500,7 @@ class CacheOwnershipTests(unittest.TestCase):
 
     def test_master_router_keeps_native_and_ci_families_separate(self):
         ref = 'refs/heads/master'
-        workflow = 'iamwavecut/ninfer-all/.github/workflows/master.yml@' + ref
+        workflow = 'zsltg/ninfer-all-swap/.github/workflows/master.yml@' + ref
         for job, own, other in [('cuda', 'ci-linux-cuda-test', 'native-linux-cuda-test'),
                                 ('linux', 'native-linux-cuda-test', 'ci-linux-cuda-test')]:
             with self.subTest(job=job), patch.dict(os.environ, self.env | dict(
@@ -512,7 +512,7 @@ class CacheOwnershipTests(unittest.TestCase):
 
     def test_native_writers_write_only_their_own_branch(self):
         env = dict(self.env, GITHUB_JOB='linux',
-                   GITHUB_WORKFLOW_REF='iamwavecut/ninfer-all/.github/workflows/native-release.yml@refs/heads/master')
+                   GITHUB_WORKFLOW_REF='zsltg/ninfer-all-swap/.github/workflows/native-release.yml@refs/heads/master')
         with patch.dict(os.environ, env, clear=True):
             CACHE.require_cache_writer('native-linux-cuda-13.4.3-shared-v1', env['GITHUB_REF'])
             with self.assertRaises(ValueError):
@@ -534,7 +534,7 @@ class CacheOwnershipTests(unittest.TestCase):
 
     def test_bootstrap_can_write_only_its_linux_shared_cache(self):
         env = dict(self.env, GITHUB_EVENT_NAME='workflow_dispatch',
-                   GITHUB_WORKFLOW_REF='iamwavecut/ninfer-all/.github/workflows/linux-cache-bootstrap.yml@refs/heads/build/windows-release')
+                   GITHUB_WORKFLOW_REF='zsltg/ninfer-all-swap/.github/workflows/linux-cache-bootstrap.yml@refs/heads/build/windows-release')
         with patch.dict(os.environ, env, clear=True):
             CACHE.require_cache_writer('native-linux-cuda-13.4.3-shared-v1', env['GITHUB_REF'])
             for family in ('native-linux-cuda-13.4.3-host-v2', 'native-windows-cuda-13.4.3', 'vcpkg-test'):

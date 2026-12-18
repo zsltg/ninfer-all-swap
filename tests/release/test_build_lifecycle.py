@@ -111,7 +111,7 @@ class BuildLifecycleTest(unittest.TestCase):
                 cwd=root, env=os.environ | {"HF_TOKEN": "test-only", "PYTHONPATH": str(root),
                                            "GITHUB_REF": "refs/heads/test", "GITHUB_RUN_ID": "1",
                                            "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_JOB": "linux",
-                                           "GITHUB_WORKFLOW_REF": "iamwavecut/ninfer-all/.github/workflows/native-release.yml@refs/heads/test"},
+                                           "GITHUB_WORKFLOW_REF": "zsltg/ninfer-all-swap/.github/workflows/native-release.yml@refs/heads/test"},
                 capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 124, result.stderr)
             progress = (root / "transfer-progress").read_text()
