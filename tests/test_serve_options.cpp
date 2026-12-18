@@ -2715,6 +2715,67 @@ int main() {
         }
     }
 
+    // G2: --models-cache-dir, --models-cache-gib-per-model, router --prefix-cache-file rejection,
+    // zero host cache rejection with disk tier, and copy_options persistent_identity propagation.
+    {
+        const auto cache_opts = parse({"ninfer-serve", "--models-dir", "/models",
+                                       "--models-cache-dir", "router-kv-cache",
+                                       "--models-cache-gib-per-model", "16"});
+        failures += check(
+            cache_opts.models_cache_dir &&
+                *cache_opts.models_cache_dir ==
+                    (std::filesystem::current_path() / "router-kv-cache").lexically_normal() &&
+                cache_opts.models_cache_gib_per_model == 16ULL,
+            "--models-cache-dir and --models-cache-gib-per-model must normalize and parse");
+        failures += check(serve_help.find("--models-cache-dir") != std::string::npos &&
+                              serve_help.find("--models-cache-gib-per-model") != std::string::npos,
+                          "serve help must include --models-cache-dir and --models-cache-gib-per-model");
+
+        const std::filesystem::path reg_file =
+            std::filesystem::temp_directory_path() / "ninfer-test-models-cache-file.txt";
+        {
+            std::ofstream out(reg_file);
+            out << "x";
+        }
+        for (const auto& bad : std::vector<std::vector<std::string>>{
+                 {"ninfer-serve", "model.ninfer", "--models-cache-dir", "/tmp/c"},
+                 {"ninfer-serve", "model.ninfer", "--models-cache-gib-per-model", "8"},
+                 {"ninfer-serve", "--models-dir", "/models", "--models-cache-gib-per-model", "8"},
+                 {"ninfer-serve", "--models-dir", "/models", "--models-cache-dir", "/tmp/c",
+                  "--models-cache-gib-per-model", "0"},
+                 {"ninfer-serve", "--models-dir", "/models", "--models-cache-dir", ""},
+                 {"ninfer-serve", "--models-dir", "/models", "--models-cache-dir",
+                  reg_file.string()},
+                 {"ninfer-serve", "--models-dir", "/models", "--models-cache-dir", "/tmp/c",
+                  "--no-prefix-reuse"},
+                 {"ninfer-serve", "--models-dir", "/models", "--models-cache-dir", "/tmp/c",
+                  "--host-cache-mib", "0"},
+                 {"ninfer-serve", "--models-dir", "/models", "--models-cache-dir", "/tmp/c",
+                  "--host-kv-mib", "0"},
+                 {"ninfer-serve", "model.ninfer", "--disk-kv-path", "/tmp/dkv",
+                  "--host-cache-mib", "0"},
+                 {"ninfer-serve", "model.ninfer", "--disk-kv-path", "/tmp/dkv",
+                  "--host-kv-mib", "0"},
+                 {"ninfer-serve", "--models-dir", "/models", "--prefix-cache-file", "shared.cache"},
+             }) {
+            bool rejected = false;
+            try {
+                (void)parse(bad);
+            } catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "invalid G2 router cache or zero-host-cache option accepted");
+        }
+        std::filesystem::remove(reg_file);
+
+        ServeOptions with_id = parse({"ninfer-serve", "model.ninfer", "--copies", "0;1",
+                                      "--prefix-cache-file", "copy.cache"});
+        with_id.context_cache.hybrid.persistent_identity = "test-build-identity";
+        const ServeOptions copy0 = copy_options(with_id, 0);
+        const ServeOptions copy1 = copy_options(with_id, 1);
+        failures += check(copy0.context_cache.hybrid.persistent_identity == "test-build-identity" &&
+                              copy1.context_cache.hybrid.persistent_identity ==
+                                  "test-build-identity",
+                          "copy_options must preserve persistent_identity across copies");
+    }
 
     return failures == 0 ? 0 : 1;
 }

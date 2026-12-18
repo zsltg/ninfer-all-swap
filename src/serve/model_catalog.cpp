@@ -49,7 +49,8 @@ bool catalog_key(const std::string& key) {
 
 bool router_only_preset_key(const std::string& key) {
     return key == "models-max" || key == "models-vram-reserve-mib" ||
-           key == "models-ram-reserve-mib" || key == "models-load-concurrency";
+           key == "models-ram-reserve-mib" || key == "models-load-concurrency" ||
+           key == "models-cache-dir" || key == "models-cache-gib-per-model";
 }
 
 bool parse_bool(const std::string& section, const std::string& key, const std::string& value) {
@@ -127,6 +128,61 @@ bool layers_name_ngram_table(const std::vector<product::ArgumentLayer>& layers) 
     return false;
 }
 
+std::optional<std::string> last_option_value(const std::vector<product::ArgumentLayer>& layers,
+                                             std::string_view flag) {
+    std::optional<std::string> value;
+    for (const product::ArgumentLayer& layer : layers) {
+        for (std::size_t i = 0; i < layer.arguments.size(); ++i) {
+            if (layer.arguments[i] == flag && i + 1 < layer.arguments.size()) {
+                value = layer.arguments[++i];
+            }
+        }
+    }
+    return value;
+}
+
+bool layers_disable_prefix_reuse(const std::vector<product::ArgumentLayer>& layers) {
+    bool disabled = false;
+    for (const product::ArgumentLayer& layer : layers) {
+        for (const std::string& argument : layer.arguments) {
+            if (argument == "--no-prefix-reuse") {
+                disabled = true;
+            } else if (argument == "--prefix-reuse") {
+                disabled = false;
+            }
+        }
+    }
+    return disabled;
+}
+
+bool layers_name_disk_kv_path(const std::vector<product::ArgumentLayer>& layers) {
+    for (const product::ArgumentLayer& layer : layers) {
+        for (const std::string& argument : layer.arguments) {
+            if (argument == "--disk-kv-path") { return true; }
+        }
+    }
+    return false;
+}
+
+bool layers_name_hybrid_only_cache(const std::vector<product::ArgumentLayer>& layers) {
+    bool alt_selected = false;
+    for (const product::ArgumentLayer& layer : layers) {
+        for (const std::string& argument : layer.arguments) {
+            if (argument == "--use-alt-prefix-caching") {
+                alt_selected = true;
+            } else if (argument == "--use-original-prefix-caching") {
+                alt_selected = false;
+            } else if (argument == "--device-snapshot-slots" ||
+                       argument == "--cache-taps-per-request" ||
+                       argument == "--cache-tap-ladder" ||
+                       argument == "--cache-tap-min-gap") {
+                return true;
+            }
+        }
+    }
+    return alt_selected;
+}
+
 // The .ninfer files directly in `directory`, in path order.
 std::vector<std::filesystem::path> artifacts_in(const std::filesystem::path& directory) {
     std::vector<std::filesystem::path> out;
@@ -169,10 +225,13 @@ std::vector<CatalogModel> discover_models(const std::filesystem::path& directory
     return out;
 }
 
-std::vector<CatalogModel> build_catalog(const std::optional<std::filesystem::path>& models_dir,
-                                        const std::optional<product::ConfigFile>& preset,
-                                        const std::vector<product::ArgumentLayer>& shared,
-                                        const ArtifactInspector& inspector) {
+std::vector<CatalogModel>
+build_catalog(const std::optional<std::filesystem::path>& models_dir,
+              const std::optional<product::ConfigFile>& preset,
+              const std::vector<product::ArgumentLayer>& shared,
+              const ArtifactInspector& inspector,
+              const std::optional<std::filesystem::path>& models_cache_dir,
+              std::optional<std::uint64_t> models_cache_gib_per_model) {
     std::vector<CatalogModel> models;
     if (models_dir) { models = discover_models(*models_dir, inspector); }
     product::ArgumentLayer global{.source = "preset [*]", .arguments = {}};
@@ -185,6 +244,11 @@ std::vector<CatalogModel> build_catalog(const std::optional<std::filesystem::pat
                     throw std::invalid_argument("preset [*]: --" + key +
                                                 " applies only to the router command line, not a "
                                                 "preset section");
+                }
+                if (key == "prefix-cache-file") {
+                    throw std::invalid_argument(
+                        "preset [*]: --prefix-cache-file applies per model in [model] sections, "
+                        "not in [*]");
                 }
                 product::append_config_option(global.arguments, "preset [*]: " + key, key, value);
             }
@@ -225,6 +289,7 @@ std::vector<CatalogModel> build_catalog(const std::optional<std::filesystem::pat
         }
     }
     std::set<std::string> seen;
+    std::vector<std::pair<std::filesystem::path, std::string>> seen_prefix_cache_files;
     // Inspections of one build: a table file is read once for every model that could use it.
     std::map<std::string, std::optional<CatalogArtifactInfo>> inspected;
     const auto inspect_cached = [&](const std::filesystem::path& path) {
@@ -303,6 +368,37 @@ std::vector<CatalogModel> build_catalog(const std::optional<std::filesystem::pat
         }
         model.layers = std::move(layers);
         bind_ngram_table(model);
+        const std::optional<std::string> pcf =
+            last_option_value(model.layers, "--prefix-cache-file");
+        if (pcf && !pcf->empty()) {
+            const std::filesystem::path normalized =
+                std::filesystem::absolute(*pcf).lexically_normal();
+            for (const auto& [prev_path, prev_id] : seen_prefix_cache_files) {
+                std::error_code same_error;
+                const bool same = prev_path == normalized ||
+                                  (std::filesystem::equivalent(normalized, prev_path, same_error) &&
+                                   !same_error);
+                if (same) {
+                    throw std::invalid_argument("--prefix-cache-file '" + normalized.string() +
+                                                "' is used by both model '" + prev_id +
+                                                "' and model '" + model.id + "'");
+                }
+            }
+            seen_prefix_cache_files.emplace_back(normalized, model.id);
+        }
+        if (models_cache_dir && !layers_name_disk_kv_path(model.layers) &&
+            !(pcf && !pcf->empty()) && !layers_disable_prefix_reuse(model.layers) &&
+            !layers_name_hybrid_only_cache(model.layers)) {
+            std::vector<std::string> cache_args{"--disk-kv-path", models_cache_dir->string(),
+                                                "--disk-kv-restore"};
+            if (models_cache_gib_per_model) {
+                cache_args.emplace_back("--disk-kv-gib");
+                cache_args.push_back(std::to_string(*models_cache_gib_per_model));
+            }
+            model.layers.insert(model.layers.begin(),
+                                product::ArgumentLayer{.source    = "--models-cache-dir",
+                                                       .arguments = std::move(cache_args)});
+        }
     }
     if (models.empty()) {
         throw std::invalid_argument(

@@ -165,6 +165,10 @@ struct ServeOptions {
     // load on demand. Every other option on the command line applies to each model.
     std::optional<std::filesystem::path> models_dir;
     std::optional<std::filesystem::path> models_preset;
+    // Router-wide directory for each model's incremental disk prefix cache (--disk-kv-path and
+    // --disk-kv-restore) and optional per-model cap in GiB (unset keeps the 64 GiB default).
+    std::optional<std::filesystem::path> models_cache_dir;
+    std::optional<std::uint64_t> models_cache_gib_per_model;
     // Maximum models loaded at once; 0 means auto (bounded by VRAM and RAM budgets).
     std::uint32_t models_max = 0;
     // Enables VRAM- and RAM-aware model admission and eviction in router mode.

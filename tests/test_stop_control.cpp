@@ -220,6 +220,74 @@ int main() {
         const ninfer::PrefixCacheSaveControl copy = original; // NOLINT(performance-unnecessary-copy-initialization)
         (void)copy.abandon(std::chrono::milliseconds(0));
         failures += check(original.abandoned(), "copies of a save control must share its state");
+
+        // Re-starting a control after a prior save resets saved state before the new write.
+        const ninfer::PrefixCacheSaveControl reused;
+        failures += check(reused.begin(), "first save begins");
+        reused.end(true);
+        failures += check(reused.begin(), "second save begins");
+        reused.end(false);
+        failures += check(reused.abandon(std::chrono::milliseconds(0)) == Abandon::Unsaved,
+                          "a restarted save resets prior saved status");
+    }
+
+    {
+        // StopControl::set_saves_prefix_cache switches wording and invokes abandon_save.
+        Observed seen;
+        StopControl control(false, seen.actions());
+        control.set_saves_prefix_cache(true);
+        control.serve([&] { ++seen.stops; });
+        control.handle(StopEvent::Interrupt, t0);
+        failures += check(contains(seen.line(), "save the prefix cache"),
+                          "set_saves_prefix_cache must update the interrupt prompt");
+        control.handle(StopEvent::Interrupt, t0 + kTick);
+        control.handle(StopEvent::Interrupt, t0 + 2 * kTick);
+        failures += check(seen.abandons == 1 && seen.exits == 1,
+                          "second Ctrl+C must abandon router saves once enabled");
+
+        // PrefixCacheSaveGroup abandons concurrent saves together within a single deadline.
+        PrefixCacheSaveGroup group;
+        const ninfer::PrefixCacheSaveControl a;
+        const ninfer::PrefixCacheSaveControl b;
+        group.add(a);
+        group.add(b);
+        failures += check(a.begin() && b.begin(), "both group saves must begin");
+        std::thread fin_a([&] {
+            while (!a.abandoned()) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            a.end(false);
+        });
+        std::thread fin_b([&] {
+            while (!b.abandoned()) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            b.end(false);
+        });
+        const Abandon group_res = group.abandon_all(std::chrono::seconds(2));
+        fin_a.join();
+        fin_b.join();
+        failures += check(group_res == Abandon::Unsaved,
+                          "group abandon must stop all writers within the shared timeout");
+
+        PrefixCacheSaveGroup saved_group;
+        const ninfer::PrefixCacheSaveControl sa;
+        const ninfer::PrefixCacheSaveControl sb;
+        (void)sa.begin();
+        sa.end(true);
+        (void)sb.begin();
+        sb.end(true);
+        saved_group.add(sa);
+        saved_group.add(sb);
+        failures += check(saved_group.abandon_all(std::chrono::milliseconds(0)) == Abandon::Saved,
+                          "group abandon must report Saved when every save finished");
+
+        PrefixCacheSaveGroup stuck_group;
+        const ninfer::PrefixCacheSaveControl stuck_ctrl;
+        (void)stuck_ctrl.begin();
+        stuck_group.add(stuck_ctrl);
+        failures += check(
+            stuck_group.abandon_all(std::chrono::milliseconds(10)) == Abandon::StillWriting,
+            "group abandon must report StillWriting when a writer misses the timeout");
+        stuck_ctrl.end(false);
     }
 
     if (failures == 0) { std::cout << "ok\n"; }

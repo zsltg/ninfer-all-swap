@@ -15,6 +15,11 @@ const std::string kWithin =
 StopControl::StopControl(bool saves_prefix_cache, StopControlActions actions)
     : saves_prefix_cache_(saves_prefix_cache), actions_(std::move(actions)) {}
 
+void StopControl::set_saves_prefix_cache(bool enabled) {
+    std::lock_guard lock(mutex_);
+    saves_prefix_cache_ = enabled;
+}
+
 void StopControl::serve(std::function<void()> stop_server) {
     std::lock_guard lock(mutex_);
     stop_server_ = std::move(stop_server);
@@ -114,6 +119,50 @@ StopConsoleLine StopControl::resting_line_locked() const {
                         ? "Closing: saving the prefix cache | Press Ctrl+C again to exit without "
                           "saving"
                         : "Closing | Press Ctrl+C again to exit at once"};
+}
+
+void PrefixCacheSaveGroup::add(PrefixCacheSaveControl control) {
+    std::lock_guard lock(mutex_);
+    controls_.push_back(std::move(control));
+}
+
+bool PrefixCacheSaveGroup::empty() const {
+    std::lock_guard lock(mutex_);
+    return controls_.empty();
+}
+
+PrefixCacheSaveControl::Abandon
+PrefixCacheSaveGroup::abandon_all(std::chrono::milliseconds timeout) const {
+    std::vector<PrefixCacheSaveControl> controls;
+    {
+        std::lock_guard lock(mutex_);
+        controls = controls_;
+    }
+    if (controls.empty()) { return PrefixCacheSaveControl::Abandon::Unsaved; }
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point deadline = Clock::now() + timeout;
+    std::vector<std::size_t> writing;
+    bool all_saved = true;
+    for (std::size_t i = 0; i < controls.size(); ++i) {
+        const auto result = controls[i].abandon(std::chrono::milliseconds(0));
+        if (result == PrefixCacheSaveControl::Abandon::StillWriting) {
+            all_saved = false;
+            writing.push_back(i);
+        } else if (result != PrefixCacheSaveControl::Abandon::Saved) {
+            all_saved = false;
+        }
+    }
+    for (const std::size_t i : writing) {
+        const auto remaining = std::max(
+            Clock::duration::zero(), deadline - Clock::now());
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
+        const auto result = controls[i].abandon(ms);
+        if (result == PrefixCacheSaveControl::Abandon::StillWriting) {
+            return PrefixCacheSaveControl::Abandon::StillWriting;
+        }
+    }
+    return all_saved ? PrefixCacheSaveControl::Abandon::Saved
+                     : PrefixCacheSaveControl::Abandon::Unsaved;
 }
 
 } // namespace ninfer::serve

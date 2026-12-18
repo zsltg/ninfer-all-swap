@@ -3712,6 +3712,114 @@ void g1_held_unloaded_bulk_release_and_progress() {
     }
 }
 
+void g2_models_cache_dir_and_prefix_cache_rules() {
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / "ninfer_test_g2_catalog";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    const auto cache_root = root / "kv-cache";
+
+    // 1. Preset rejects router-only models-cache-dir / models-cache-gib-per-model and global
+    //    [*] prefix-cache-file.
+    for (const char* bad_ini : {
+             "[*]\nmodels-cache-dir = /tmp/c\n[m]\nmodel = /models/m.ninfer\n",
+             "[*]\nmodels-cache-gib-per-model = 16\n[m]\nmodel = /models/m.ninfer\n",
+             "[m]\nmodel = /models/m.ninfer\nmodels-cache-dir = /tmp/c\n",
+             "[m]\nmodel = /models/m.ninfer\nmodels-cache-gib-per-model = 16\n",
+             "[*]\nprefix-cache-file = /tmp/shared.cache\n[m]\nmodel = /models/m.ninfer\n",
+         }) {
+        bool rejected = false;
+        try {
+            (void)build_catalog(std::nullopt, ninfer::product::parse_config_text(bad_ini), {});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        expect(rejected, "build_catalog must reject preset G2 router-only or global cache keys");
+    }
+
+    // 2. Duplicate normalized --prefix-cache-file across two models names both model ids.
+    {
+        const std::string dup_ini =
+            "[alpha]\nmodel = /models/a.ninfer\nprefix-cache-file = sub/../dup.cache\n"
+            "[beta]\nmodel = /models/b.ninfer\nprefix-cache-file = dup.cache\n";
+        bool dup_rejected = false;
+        try {
+            (void)build_catalog(std::nullopt, ninfer::product::parse_config_text(dup_ini), {});
+        } catch (const std::invalid_argument& err) {
+            const std::string msg = err.what();
+            dup_rejected          = msg.find("alpha") != std::string::npos &&
+                           msg.find("beta") != std::string::npos;
+        }
+        expect(dup_rejected,
+               "duplicate normalized --prefix-cache-file must fail and name both model ids");
+    }
+
+    // 3. --models-cache-dir injects --disk-kv-path and --disk-kv-restore (+ optional
+    //    --disk-kv-gib), skips models opting out, and respects per-model overrides.
+    {
+        const auto cache_a   = (root / "custom-disk").lexically_normal();
+        const auto pcf_dir   = root / "pcf";
+        std::filesystem::create_directories(pcf_dir);
+        const auto pcf_b     = (pcf_dir / "b.cache").lexically_normal();
+        const std::string ini =
+            "[plain]\nmodel = /models/plain.ninfer\n"
+            "[over]\nmodel = /models/over.ninfer\ndisk-kv-gib = 12\nno-disk-kv-restore = true\n"
+            "[custom_disk]\nmodel = /models/cd.ninfer\ndisk-kv-path = " +
+            cache_a.string() +
+            "\n"
+            "[custom_pcf]\nmodel = /models/cp.ninfer\nprefix-cache-file = " +
+            pcf_b.string() +
+            "\n"
+            "[no_reuse]\nmodel = /models/nr.ninfer\nprefix-reuse = false\n"
+            "[hybrid_alt]\nmodel = /models/ha.ninfer\nuse-alt-prefix-caching = true\n";
+
+        const auto catalog = build_catalog(
+            std::nullopt, ninfer::product::parse_config_text(ini), {}, {}, cache_root, 32ULL);
+        auto parse_entry = [&](const std::string& id) {
+            for (const auto& m : catalog) {
+                if (m.id == id) {
+                    return parse_serve_options(ninfer::product::CommandLine{
+                        .program = "ninfer-serve", .artifact = m.artifact.string(), .layers = m.layers});
+                }
+            }
+            throw std::runtime_error("missing catalog entry: " + id);
+        };
+
+        const ServeOptions plain = parse_entry("plain");
+        expect(plain.context_cache.disk_kv_path == cache_root &&
+                   plain.context_cache.disk_kv_restore &&
+                   plain.context_cache.disk_kv_capacity_bytes == (32ULL << 30U) &&
+                   std::find(plain.effective_arguments.begin(), plain.effective_arguments.end(),
+                             "--disk-kv-restore") != plain.effective_arguments.end(),
+               "plain catalog model receives --disk-kv-path, --disk-kv-restore, and --disk-kv-gib");
+
+        const ServeOptions over = parse_entry("over");
+        expect(over.context_cache.disk_kv_path == cache_root &&
+                   !over.context_cache.disk_kv_restore &&
+                   over.context_cache.disk_kv_capacity_bytes == (12ULL << 30U),
+               "per-model [over] section overrides --disk-kv-gib and --no-disk-kv-restore");
+
+        const ServeOptions custom_disk = parse_entry("custom_disk");
+        expect(custom_disk.context_cache.disk_kv_path == cache_a &&
+                   !custom_disk.context_cache.disk_kv_restore,
+               "explicit --disk-kv-path model skips --models-cache-dir injection");
+
+        const ServeOptions custom_pcf = parse_entry("custom_pcf");
+        expect(custom_pcf.context_cache.disk_kv_path.empty() &&
+                   custom_pcf.context_cache.hybrid.persistent_file == pcf_b,
+               "explicit --prefix-cache-file model skips --models-cache-dir injection");
+
+        const ServeOptions no_reuse = parse_entry("no_reuse");
+        expect(no_reuse.context_cache.disk_kv_path.empty() && !no_reuse.allow_prefix_reuse,
+               "--no-prefix-reuse model skips --models-cache-dir injection");
+
+        const ServeOptions hybrid_alt = parse_entry("hybrid_alt");
+        expect(hybrid_alt.context_cache.disk_kv_path.empty() &&
+                   hybrid_alt.context_cache.mode == ninfer::ContextCacheMode::Hybrid,
+               "hybrid-only cache model skips --models-cache-dir injection");
+    }
+
+    std::filesystem::remove_all(root);
+}
+
 } // namespace
 
 int main() {
@@ -3751,6 +3859,7 @@ int main() {
         review_followup_regressions();
         g1_catalog_tables_and_auto_suspend();
         g1_held_unloaded_bulk_release_and_progress();
+        g2_models_cache_dir_and_prefix_cache_rules();
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

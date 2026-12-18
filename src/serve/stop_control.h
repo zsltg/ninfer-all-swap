@@ -19,8 +19,23 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace ninfer::serve {
+
+// Collects the save controls of loaded engines so a second Ctrl+C abandons every active prefix
+// cache save together within one shared timeout.
+class PrefixCacheSaveGroup {
+public:
+    void add(PrefixCacheSaveControl control);
+    [[nodiscard]] bool empty() const;
+    [[nodiscard]] PrefixCacheSaveControl::Abandon
+    abandon_all(std::chrono::milliseconds timeout) const;
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<PrefixCacheSaveControl> controls_;
+};
 
 enum class StopEvent : std::uint8_t {
     Interrupt, // Ctrl+C / SIGINT: needs a confirming second press
@@ -55,6 +70,9 @@ public:
     StopControl(const StopControl&)            = delete;
     StopControl& operator=(const StopControl&) = delete;
 
+    // Enables or disables prefix-cache shutdown wording before serve().
+    void set_saves_prefix_cache(bool enabled);
+
     // Stop events reach `stop_server` from here until end_serving(). It must not block.
     void serve(std::function<void()> stop_server);
     // listen() returned. The Engine may still be failing requests and saving the prefix cache,
@@ -76,7 +94,7 @@ private:
     [[nodiscard]] StopConsoleLine prompt_line_locked() const;
     [[nodiscard]] StopConsoleLine resting_line_locked() const;
 
-    const bool saves_prefix_cache_;
+    bool saves_prefix_cache_;
     const StopControlActions actions_;
     std::mutex mutex_;
     Phase phase_ = Phase::Inactive;

@@ -278,9 +278,12 @@ int main(int argc, char** argv) {
     // (redirected, or not a terminal) logs them instead.
     const std::shared_ptr<ninfer::product::TerminalProgress> console_line =
         logging.terminal_progress();
-    // Shares its state with the Engine's copy of the options, and outlives the Engine.
-    const ninfer::PrefixCacheSaveControl save_control =
-        options.context_cache.hybrid.persistent_save;
+    // Shares its state with the Engine copies of the options, and outlives every Engine.
+    ninfer::serve::PrefixCacheSaveGroup save_controls;
+    if (!options.router() && options.copies.empty() &&
+        !options.context_cache.hybrid.persistent_file.empty()) {
+        save_controls.add(options.context_cache.hybrid.persistent_save);
+    }
     StopControl stop_control(
         !options.context_cache.hybrid.persistent_file.empty(),
         {.show =
@@ -301,7 +304,8 @@ int main(int argc, char** argv) {
          },
          // The writer checks between slabs of a few MiB, so it lets go within milliseconds unless
          // the disk stalls.
-         .abandon_save = [save_control] { return save_control.abandon(std::chrono::seconds(2)); },
+         .abandon_save =
+             [&save_controls] { return save_controls.abandon_all(std::chrono::seconds(2)); },
          .exit_now =
              [&] {
                  logging.flush();
@@ -334,6 +338,16 @@ int main(int argc, char** argv) {
                 operational_log.server_failure(
                     false, "--slot-save-path is not a usable directory: " +
                                options.slot_save_path.string());
+                return 1;
+            }
+        }
+        if (options.models_cache_dir) {
+            std::error_code directory_error;
+            std::filesystem::create_directories(*options.models_cache_dir, directory_error);
+            if (!std::filesystem::is_directory(*options.models_cache_dir, directory_error)) {
+                operational_log.server_failure(
+                    false, "--models-cache-dir is not a usable directory: " +
+                               options.models_cache_dir->string());
                 return 1;
             }
         }
@@ -393,6 +407,11 @@ int main(int argc, char** argv) {
                 ninfer::serve::ServeOptions first_options =
                     options.copies.empty() ? options : ninfer::serve::copy_options(options, 0);
                 resolve_auto_suspend(first_options);
+                if (!options.copies.empty() &&
+                    !first_options.context_cache.hybrid.persistent_file.empty()) {
+                    save_controls.add(first_options.context_cache.hybrid.persistent_save);
+                    stop_control.set_saves_prefix_cache(true);
+                }
                 first = make_service(first_options, &startup_log);
             } catch (const std::exception& exception) {
                 // The startup log names the phase that failed; this is why.
@@ -409,6 +428,10 @@ int main(int argc, char** argv) {
                 const std::string model            = definitions.front().id;
                 ninfer::serve::ServeOptions copied = ninfer::serve::copy_options(options, copy);
                 resolve_auto_suspend(copied);
+                if (!copied.context_cache.hybrid.persistent_file.empty()) {
+                    save_controls.add(copied.context_cache.hybrid.persistent_save);
+                    stop_control.set_saves_prefix_cache(true);
+                }
                 copied.model_id_override           = model;
                 std::vector<std::string> arguments = copied.effective_arguments;
                 definitions.push_back(
@@ -431,7 +454,8 @@ int main(int argc, char** argv) {
             }
             for (ninfer::serve::CatalogModel& model : ninfer::serve::build_catalog(
                      options.models_dir, preset, options.model_layers,
-                     ninfer::serve::make_catalog_artifact_inspector())) {
+                     ninfer::serve::make_catalog_artifact_inspector(), options.models_cache_dir,
+                     options.models_cache_gib_per_model)) {
                 ninfer::serve::ServeOptions model_options =
                     ninfer::serve::parse_serve_options(ninfer::product::CommandLine{
                         .program  = argv[0],
@@ -442,6 +466,11 @@ int main(int argc, char** argv) {
                 model_options.port              = options.port;
                 model_options.api_key           = options.api_key;
                 model_options.model_id_override = model.id;
+                if (!model_options.context_cache.hybrid.persistent_file.empty()) {
+                    model_options.context_cache.hybrid.persistent_identity = binary_identity();
+                    save_controls.add(model_options.context_cache.hybrid.persistent_save);
+                    stop_control.set_saves_prefix_cache(true);
+                }
                 std::vector<std::string> arguments = model_options.effective_arguments;
                 definitions.push_back(
                     ninfer::serve::ModelDefinition{.id              = model.id,

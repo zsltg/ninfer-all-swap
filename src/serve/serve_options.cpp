@@ -195,6 +195,7 @@ constexpr std::string_view kContextCapacitySettings[] = {
 // Options of the router itself; every other option of a router's layers is each model's.
 bool router_option(std::string_view argument) {
     return argument == "--models-dir" || argument == "--models-preset" ||
+           argument == "--models-cache-dir" || argument == "--models-cache-gib-per-model" ||
            argument == "--models-max" || argument == "--models-vram-reserve-mib" ||
            argument == "--models-ram-reserve-mib" || argument == "--models-load-concurrency" ||
            argument == "--sleep-idle-seconds" || argument == "--unload-idle-seconds" ||
@@ -388,6 +389,14 @@ std::string serve_usage_text(const char* argv0) {
            "                                once its own are done (default 30, 0 = never)\n"
            "  --models-hold-seconds N       a model loaded less than N s ago is not made to\n"
            "                                make way (default 60)\n"
+           "  --models-cache-dir DIR        enable the incremental disk prefix cache for every\n"
+           "                                catalog model that sets no cache of its own\n"
+           "                                (--disk-kv-path and --disk-kv-restore); removed\n"
+           "                                models or old KV formats stay on disk until you\n"
+           "                                delete them\n"
+           "  --models-cache-gib-per-model N\n"
+           "                                per-model disk prefix cache cap in GiB under\n"
+           "                                --models-cache-dir (default 64 per model directory)\n"
            "\n"
            "MODEL SUSPEND\n"
            "  --model-suspend [auto|on|off]\n"
@@ -1865,6 +1874,24 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.models_preset = require_value("--models-preset");
             continue;
         }
+        if (arg == "--models-cache-dir") {
+            const std::string value = require_value("--models-cache-dir");
+            if (value.empty()) {
+                throw std::invalid_argument("--models-cache-dir must not be empty");
+            }
+            options.models_cache_dir = value;
+            continue;
+        }
+        if (arg == "--models-cache-gib-per-model") {
+            const std::uint64_t gib = parse_u64(require_value("--models-cache-gib-per-model"),
+                                                "models-cache-gib-per-model");
+            if (gib == 0 || gib > (std::numeric_limits<std::uint64_t>::max() >> 30U)) {
+                throw std::invalid_argument(
+                    "--models-cache-gib-per-model must be positive and in range");
+            }
+            options.models_cache_gib_per_model = gib;
+            continue;
+        }
         if (arg == "--models-max") {
             const std::string value = require_value("--models-max");
             if (value == "auto") {
@@ -2302,6 +2329,21 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             {"disk-kv-path", "disk-kv-restore", "disk-kv-directstorage", "disk-kv-gib"},
             "--disk-kv-restore, --disk-kv-directstorage and --disk-kv-gib need --disk-kv-path");
     }
+    if (!options.context_cache.disk_kv_path.empty() || options.models_cache_dir.has_value()) {
+        if (host_cache_budget_explicit && !options.context_cache.host_cache_auto &&
+            options.context_cache.host_cache_budget_bytes == 0) {
+            throw product::OptionConflict(
+                {"disk-kv-path", "models-cache-dir", "host-cache-mib"},
+                "--disk-kv-path and --models-cache-dir need a non-zero host cache, which "
+                "--host-cache-mib 0 removes");
+        }
+        if (host_kv_mib_explicit && options.context_cache.host_kv_capacity_bytes == 0) {
+            throw product::OptionConflict(
+                {"disk-kv-path", "models-cache-dir", "host-kv-mib"},
+                "--disk-kv-path and --models-cache-dir need a non-zero host cache, which "
+                "--host-kv-mib 0 removes");
+        }
+    }
     if (!options.devices.empty() && device_explicit) {
         throw std::invalid_argument("--device and --devices are mutually exclusive");
     }
@@ -2491,6 +2533,38 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             "--models-load-concurrency applies only to router mode, not a single model or "
             "per-model preset section");
     }
+    if (artifact_given &&
+        (options.models_cache_dir.has_value() ||
+         options.models_cache_gib_per_model.has_value())) {
+        throw std::invalid_argument(
+            "--models-cache-dir and --models-cache-gib-per-model apply only to router mode, not "
+            "a single model or per-model preset section");
+    }
+    if (options.models_cache_gib_per_model.has_value() && !options.models_cache_dir.has_value()) {
+        throw product::OptionConflict(
+            {"models-cache-dir", "models-cache-gib-per-model"},
+            "--models-cache-gib-per-model requires --models-cache-dir");
+    }
+    if (options.models_cache_dir.has_value()) {
+        *options.models_cache_dir =
+            std::filesystem::absolute(*options.models_cache_dir).lexically_normal();
+        std::error_code dir_error;
+        if (std::filesystem::exists(*options.models_cache_dir, dir_error) &&
+            !std::filesystem::is_directory(*options.models_cache_dir, dir_error)) {
+            throw std::invalid_argument("--models-cache-dir " + options.models_cache_dir->string() +
+                                        " is not a directory");
+        }
+        if (!options.allow_prefix_reuse) {
+            throw product::OptionConflict(
+                {"prefix-reuse", "models-cache-dir"},
+                "--no-prefix-reuse cannot be combined with --models-cache-dir");
+        }
+    }
+    if (options.router() && !options.context_cache.hybrid.persistent_file.empty()) {
+        throw std::invalid_argument(
+            "--prefix-cache-file applies per model in [model] preset sections, not to router "
+            "mode as a whole. Use --models-cache-dir for shared router caching");
+    }
     if (options.sleep_idle_seconds != 0 && !options.suspend.enabled && !options.router()) {
         throw product::OptionConflict({"sleep-idle-seconds", "model-suspend"},
                                       "--sleep-idle-seconds requires --model-suspend");
@@ -2559,6 +2633,7 @@ ServeOptions copy_options(const ServeOptions& options, std::size_t index) {
     command_line.layers.push_back(
         {.source = "--copies", .arguments = {"--devices", options.copies.at(index)}});
     ServeOptions copy = parse_serve_options(command_line);
+    copy.context_cache.hybrid.persistent_identity = options.context_cache.hybrid.persistent_identity;
     if (index != 0) {
         const std::string suffix = ".copy" + std::to_string(index + 1);
         for (std::filesystem::path* path :

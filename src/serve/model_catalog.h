@@ -70,10 +70,18 @@ struct CatalogModel {
 // family and digest that lies beside it or in `models_dir`. A table of another digest never
 // matches. The router's `--model-suspend auto` yields to the `--model-suspend` or
 // `--no-model-suspend` of a model's own preset section.
+//
+// When `models_cache_dir` is set, every model that names neither `--disk-kv-path`,
+// `--prefix-cache-file`, `--no-prefix-reuse`, nor a hybrid-only prefix cache option receives
+// `--disk-kv-path` and `--disk-kv-restore` (plus `--disk-kv-gib` when
+// `models_cache_gib_per_model` is set) as its lowest-precedence cache layer. Explicit
+// `--prefix-cache-file` paths must be unique across the catalog.
 [[nodiscard]] std::vector<CatalogModel>
 build_catalog(const std::optional<std::filesystem::path>& models_dir,
               const std::optional<product::ConfigFile>& preset,
               const std::vector<product::ArgumentLayer>& shared,
-              const ArtifactInspector& inspector = {});
+              const ArtifactInspector& inspector = {},
+              const std::optional<std::filesystem::path>& models_cache_dir = std::nullopt,
+              std::optional<std::uint64_t> models_cache_gib_per_model        = std::nullopt);
 
 } // namespace ninfer::serve

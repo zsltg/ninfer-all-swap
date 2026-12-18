@@ -115,7 +115,8 @@ bool takes_text(std::string_view arg) {
            arg == "--context-cost-presets" || arg == "--prefix-cache-file" ||
            arg == "--disk-kv-path" || arg == "--request-log-jsonl" ||
            arg == "--thinking-budget-message" || arg == "--slot-save-path" ||
-           arg == "--models-dir" || arg == "--models-preset" || arg == "--graft" ||
+           arg == "--models-dir" || arg == "--models-preset" ||
+           arg == "--models-cache-dir" || arg == "--graft" ||
            arg == "--default-graft" || arg == "--ngram-table" || arg == "--ngram-profile" ||
            arg == "--corpus" || arg == "--text" || arg == "--output" || arg == "--weights" ||
            arg == "-m" || arg == "-f" || arg == "--output-file" || arg == "--out" ||
