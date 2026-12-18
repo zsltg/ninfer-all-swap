@@ -524,6 +524,36 @@ void test_v3_bindings_routed_expert_and_component_classification() {
         expect(wake_t.released_ram_bytes == 12 * kGiB && wake_t.released_pinned_bytes == 0,
                "wake of pageable snapshot releases pageable RAM");
     }
+
+    // Non-Qwen3.5 families default to Legacy mode with 8 GiB host_kv_capacity_bytes, which
+    // ContextImageStore::pin_reserve shrinks dynamically; it must be marked elastic so a 6 GiB
+    // host RAM budget still admits the model.
+    {
+        artifact::Directory dir;
+        dir.components["text"].config = {
+            {"architectures", nlohmann::json::array({"Qwen4ExpForCausalLM"})},
+            {"num_hidden_layers", 4},
+            {"hidden_size", 2048},
+            {"num_key_value_heads", 2},
+            {"head_dim", 128},
+        };
+        EngineOptions opts;
+        opts.device                  = 0;
+        opts.max_context             = 4096;
+        opts.max_concurrency         = 1;
+        opts.context_cache.enabled   = true;
+        opts.context_cache.mode      = ContextCacheMode::Legacy;
+        opts.expert_residency        = ExpertResidency::Host;
+
+        EngineMemoryBudget budget;
+        budget.devices        = {{.device = 0, .budget_bytes = 16 * kGiB}};
+        budget.host_ram_bytes = 6 * kGiB;
+
+        const LoadMemoryEstimate est = estimate_artifact_load(opts, dir, budget);
+        expect(est.host.elastic_ram_bytes >= kDefaultHostKvCapacityBytes &&
+                   est.host.elastic_pinned_bytes >= kDefaultHostKvCapacityBytes && est.fits,
+               "non-Qwen3.5 Legacy default host KV cache is elastic and fits in 6 GiB RAM");
+    }
 }
 
 int main() {

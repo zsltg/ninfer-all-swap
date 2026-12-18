@@ -843,6 +843,15 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
             }
         } else {
             out.host.kv_cache_bytes = options.context_cache.host_kv_capacity_bytes;
+            if (!is_qwen35_core(out.architecture) &&
+                options.context_cache.host_kv_capacity_bytes == kDefaultHostKvCapacityBytes) {
+                // Non-Qwen3.5 families default to Legacy mode with kDefaultHostKvCapacityBytes
+                // (8 GiB), which ContextImageStore::pin_reserve shrinks to available host RAM.
+                out.host.elastic_ram_bytes =
+                    sat_add(out.host.elastic_ram_bytes, out.host.kv_cache_bytes);
+                out.host.elastic_pinned_bytes =
+                    sat_add(out.host.elastic_pinned_bytes, out.host.kv_cache_bytes);
+            }
         }
     }
     if (options.kv_host_tier.bytes != 0) {
