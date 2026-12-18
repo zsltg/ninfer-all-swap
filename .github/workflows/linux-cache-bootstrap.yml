@@ -14,8 +14,31 @@ concurrency:
 jobs:
   checks:
     uses: ./.github/workflows/build-workflow-checks.yml
+  inputs:
+    runs-on: ubuntu-24.04
+    outputs:
+      images: ${{ steps.images.outputs.images }}
+      runner: ${{ steps.runner.outputs.label }}
+      jobs: ${{ steps.runner.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/linux-toolchain.sh resolve >> "$GITHUB_OUTPUT"
+      - id: runner
+        env:
+          CONFIGURED: ${{ vars.NINFER_LINUX_RUNNER }}
+        run: |
+          if [[ "$CONFIGURED" == ninfer-native-debian13 ]]; then
+            echo label=ninfer-native-debian13 >> "$GITHUB_OUTPUT"
+            echo jobs=32 >> "$GITHUB_OUTPUT"
+          else
+            echo label=ubuntu-24.04 >> "$GITHUB_OUTPUT"
+            echo jobs=4 >> "$GITHUB_OUTPUT"
+          fi
   linux:
-    needs: checks
+    needs: [checks, inputs]
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -27,8 +50,9 @@ jobs:
             archs: '75;80;86;89;120a'
     uses: ./.github/workflows/native-linux.yml
     with:
+      image: ${{ fromJSON(needs.inputs.outputs.images)[matrix.cuda] || 'debian:13-slim' }}
       cuda: ${{ matrix.cuda }}
       archs: ${{ matrix.archs }}
-      runner: ninfer-native-debian13
-      jobs: 32
+      runner: ${{ needs.inputs.outputs.runner }}
+      jobs: ${{ fromJSON(needs.inputs.outputs.jobs) }}
     secrets: inherit
