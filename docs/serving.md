@@ -359,6 +359,23 @@ the same process.
   its load fails when its family, its devices, or the WDDM budget do not allow suspension. This
   replaces the earlier rule that rejected `--model-suspend` in `[*]` for a family that cannot
   suspend.
+- `--models-cache-dir DIR` and `--models-cache-gib-per-model N` enable incremental disk prefix
+  caching across router swaps. Both options apply only to the router command line and router
+  configuration files. Single-model runs and preset sections reject them. For every catalog model
+  that sets no `--disk-kv-path`, `--prefix-cache-file`, `--no-prefix-reuse`, or hybrid-only
+  prefix option, the router prepends `--disk-kv-path DIR` and `--disk-kv-restore` (plus
+  `--disk-kv-gib N` when `--models-cache-gib-per-model N` is set). A per-model preset section can
+  still override `--disk-kv-gib` or `--no-disk-kv-restore`. Each model writes inside its own
+  subdirectory under `DIR` keyed by artifact, KV format, and drafter up to 64 GiB by default, and
+  subdirectories for removed models or retired KV formats remain on disk for operator cleanup.
+  `--models-cache-dir` keeps the automatic host KV cache funded inside the router RAM budget (up to
+  8 GiB or any lower `--host-cache-max-mib`) and rejects `--host-cache-mib 0` or `--host-kv-mib 0`.
+  This cache persists prompt prefixes across unloads and restarts, separate from saved
+  conversation sessions under `--slot-save-path`.
+- Explicit `--prefix-cache-file` in router mode is allowed only inside individual `[model]` preset
+  sections. The router rejects `--prefix-cache-file` on the router command line and in `[*]`.
+  Every normalized `--prefix-cache-file` path must be unique across the catalog. At shutdown, a
+  second Ctrl+C can abandon any in-progress router prefix-cache saves.
 - Each model receives its configuration in layers, lowest first: `[*]`, the model section, the
   router `--config` files, then the router command line. A later layer overrides an earlier one by
   the rules of [launch configuration files](cli.md#launch-configuration-files). Each model runs
