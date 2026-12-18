@@ -39,6 +39,7 @@ PrefixCacheSaveControl::abandon(std::chrono::milliseconds timeout) const noexcep
 bool PrefixCacheSaveControl::begin() const noexcept {
     std::lock_guard lock(state_->mutex);
     if (state_->abandoned.load(std::memory_order_relaxed)) { return false; }
+    state_->saved  = false;
     state_->saving = true;
     return true;
 }

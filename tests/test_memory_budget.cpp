@@ -2,6 +2,8 @@
 #include "runtime/engine/memory_budget.h"
 
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -573,6 +575,57 @@ void test_v3_bindings_routed_expert_and_component_classification() {
         wddm_opts.wddm_evictable_budget = true;
         expect(!estimate_artifact_load(wddm_opts, qwen).suspend_supported,
                "suspend_supported is false with --wddm-evictable-budget");
+    }
+
+    // G2: host_cache_auto + disk_kv_path reports non-zero elastic host KV cache capped at
+    // min(host_cache_max_bytes, 8 GiB), and an existing --prefix-cache-file reserves a
+    // non-elastic floor for restored prefix images.
+    {
+        artifact::Directory q4_dir;
+        q4_dir.components["text"].config = {
+            {"architectures", nlohmann::json::array({"Qwen4ExpForCausalLM"})},
+            {"num_hidden_layers", 4},
+            {"hidden_size", 2048},
+            {"num_key_value_heads", 2},
+            {"head_dim", 128},
+        };
+        EngineOptions opts;
+        opts.device                        = 0;
+        opts.max_context                   = 4096;
+        opts.max_concurrency               = 1;
+        opts.context_cache.enabled         = true;
+        opts.context_cache.mode            = ContextCacheMode::Legacy;
+        opts.context_cache.host_cache_auto = true;
+        opts.context_cache.disk_kv_path    = "/tmp/models-cache-test";
+
+        const LoadMemoryEstimate uncapped = estimate_artifact_load(opts, q4_dir);
+        expect(uncapped.host.kv_cache_bytes == kDefaultHostKvCapacityBytes &&
+                   uncapped.host.elastic_ram_bytes >= kDefaultHostKvCapacityBytes &&
+                   uncapped.host.elastic_pinned_bytes >= kDefaultHostKvCapacityBytes,
+               "disk-backed host_cache_auto reports 8 GiB elastic host KV cache");
+
+        opts.context_cache.host_cache_max_bytes = 2 * kGiB;
+        const LoadMemoryEstimate capped         = estimate_artifact_load(opts, q4_dir);
+        expect(capped.host.kv_cache_bytes == 2 * kGiB &&
+                   capped.host.elastic_ram_bytes >= 2 * kGiB,
+               "disk-backed host_cache_auto respects host_cache_max_bytes");
+
+        const std::filesystem::path cache_file =
+            std::filesystem::temp_directory_path() / "ninfer-g2-budget-prefix.cache";
+        {
+            std::ofstream out(cache_file, std::ios::binary | std::ios::trunc);
+            const std::vector<char> payload(512 * kMiB, 0);
+            out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        }
+        EngineOptions file_opts                        = opts;
+        file_opts.context_cache.disk_kv_path.clear();
+        file_opts.context_cache.hybrid.persistent_file = cache_file;
+        const LoadMemoryEstimate with_file             = estimate_artifact_load(file_opts, q4_dir);
+        std::filesystem::remove(cache_file);
+        expect(with_file.host.kv_cache_bytes == 2 * kGiB &&
+                   with_file.host.elastic_ram_bytes == (2 * kGiB - 512 * kMiB) &&
+                   with_file.host.elastic_pinned_bytes == (2 * kGiB - 512 * kMiB),
+               "existing --prefix-cache-file reserves non-elastic host RAM for restored images");
     }
 }
 

@@ -44,28 +44,39 @@ ContextCacheOptions resolve_auto_host_cache(const ContextCacheOptions& requested
     return resolved;
 }
 
-ContextCacheOptions resolve_auto_host_cache_now(
-    const ContextCacheOptions& requested, std::uint64_t extra_reserve_bytes,
-    const DeviceContext& device, const std::optional<EngineMemoryBudget>& memory_budget) {
+ContextCacheOptions resolve_auto_host_cache_for_budget(
+    const ContextCacheOptions& requested, std::optional<std::uint64_t> live_available_bytes,
+    std::optional<std::uint64_t> total_bytes, std::optional<std::uint64_t> pinnable_bytes,
+    std::uint64_t extra_reserve_bytes,
+    const std::optional<EngineMemoryBudget>& memory_budget) {
     if (!requested.host_cache_auto) { return requested; }
     if (memory_budget) {
+        ContextCacheOptions adjusted = requested;
         if (memory_budget->multi_model_sizing) {
-            ContextCacheOptions resolved     = requested;
-            resolved.host_cache_auto         = false;
-            resolved.host_cache_budget_bytes = 0;
-            return resolved;
+            if (requested.disk_kv_path.empty() && requested.hybrid.persistent_file.empty()) {
+                adjusted.host_cache_auto         = false;
+                adjusted.host_cache_budget_bytes = 0;
+                return adjusted;
+            }
+            // Disk-backed prefix caches need a host staging pool under multi-model routing. Cap it
+            // at 8 GiB (or any lower explicit ceiling) so one model leaves RAM for peer models.
+            const std::size_t cap =
+                requested.host_cache_max_bytes
+                    ? std::min<std::size_t>(*requested.host_cache_max_bytes,
+                                            kDefaultHostKvCapacityBytes)
+                    : kDefaultHostKvCapacityBytes;
+            adjusted.host_cache_max_bytes = cap;
         }
         std::optional<std::uint64_t> available = memory_budget->host_ram_bytes;
-        const auto live_avail                  = available_host_memory_bytes();
         if (!available) {
-            available = live_avail;
-        } else if (live_avail) {
+            available = live_available_bytes;
+        } else if (live_available_bytes) {
             // Live available RAM already reflects host experts, pinned weights, and tables
-            // allocated earlier in this load; clamp so automatic host caching cannot double-spend
+            // allocated earlier in this load. Clamp so automatic host caching cannot double-spend
             // the pre-load router budget.
             const std::uint64_t live_net =
-                *live_avail > requested.host_cache_reserve_bytes
-                    ? *live_avail - requested.host_cache_reserve_bytes
+                *live_available_bytes > requested.host_cache_reserve_bytes
+                    ? *live_available_bytes - requested.host_cache_reserve_bytes
                     : 0ULL;
             available = std::min(*available, live_net);
         }
@@ -77,27 +88,29 @@ ContextCacheOptions resolve_auto_host_cache_now(
         if (memory_budget->host_pinned_bytes) {
             available = std::min(*available, *memory_budget->host_pinned_bytes);
         }
-        if (const auto pinnable = pinnable_host_memory_bytes(device)) {
-            available = std::min(*available, *pinnable);
-        }
+        if (pinnable_bytes) { available = std::min(*available, *pinnable_bytes); }
         // The router already subtracted global RAM headroom once from memory_budget.
-        ContextCacheOptions adjusted       = requested;
-        adjusted.host_cache_reserve_bytes  = 0;
-        return resolve_auto_host_cache(adjusted, *available, total_host_memory_bytes(),
-                                       extra_reserve_bytes);
+        adjusted.host_cache_reserve_bytes = 0;
+        return resolve_auto_host_cache(adjusted, *available, total_bytes, extra_reserve_bytes);
     }
-    std::optional<std::uint64_t> available = available_host_memory_bytes();
+    std::optional<std::uint64_t> available = live_available_bytes;
     if (!available) {
         throw std::runtime_error(
             "--host-cache-mib auto needs the host's available memory, which this platform does "
             "not report; give the budget in MiB");
     }
     // The tier is pinned, which Windows and WSL2 charge to every GPU's shared memory segment.
-    if (const auto pinnable = pinnable_host_memory_bytes(device)) {
-        available = std::min(*available, *pinnable);
-    }
-    return resolve_auto_host_cache(requested, *available, total_host_memory_bytes(),
-                                   extra_reserve_bytes);
+    if (pinnable_bytes) { available = std::min(*available, *pinnable_bytes); }
+    return resolve_auto_host_cache(requested, *available, total_bytes, extra_reserve_bytes);
+}
+
+ContextCacheOptions resolve_auto_host_cache_now(
+    const ContextCacheOptions& requested, std::uint64_t extra_reserve_bytes,
+    const DeviceContext& device, const std::optional<EngineMemoryBudget>& memory_budget) {
+    if (!requested.host_cache_auto) { return requested; }
+    return resolve_auto_host_cache_for_budget(
+        requested, available_host_memory_bytes(), total_host_memory_bytes(),
+        pinnable_host_memory_bytes(device), extra_reserve_bytes, memory_budget);
 }
 
 } // namespace ninfer::runtime

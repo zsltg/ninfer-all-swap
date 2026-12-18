@@ -764,11 +764,12 @@ public:
     // Read the highest-priority images first, including those the disk scan found.
     // A different build or profile, or a missing file, ends the read. Return the number kept.
     std::uint32_t load_file(const std::filesystem::path& file, std::string_view identity) {
+        if (identity.empty()) { return 0; }
         std::ifstream in(file, std::ios::binary);
         ContextImageFileHeader head;
         if (!in || !in.read(reinterpret_cast<char*>(&head), sizeof(head)) ||
             std::memcmp(head.magic, ContextImageFileHeader{}.magic, 8) != 0 ||
-            head.identity_bytes != identity.size()) {
+            head.identity_bytes == 0 || head.identity_bytes != identity.size()) {
             return 0;
         }
         std::string written(head.identity_bytes, '\0');

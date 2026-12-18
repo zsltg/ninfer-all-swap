@@ -831,9 +831,24 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
         if (options.context_cache.host_cache_budget_bytes) {
             out.host.kv_cache_bytes = *options.context_cache.host_cache_budget_bytes;
         } else if (options.context_cache.host_cache_auto) {
-            // Under multi-model routing, leave automatic host caches at zero minimum unless an
-            // explicit cap is configured so the first model does not consume all host RAM.
-            out.host.kv_cache_bytes = 0;
+            if (!options.context_cache.disk_kv_path.empty() ||
+                !options.context_cache.hybrid.persistent_file.empty()) {
+                out.host.kv_cache_bytes =
+                    options.context_cache.host_cache_max_bytes
+                        ? std::min<std::uint64_t>(*options.context_cache.host_cache_max_bytes,
+                                                  kDefaultHostKvCapacityBytes)
+                        : kDefaultHostKvCapacityBytes;
+                if (!is_qwen35_core(out.architecture)) {
+                    out.host.elastic_ram_bytes =
+                        sat_add(out.host.elastic_ram_bytes, out.host.kv_cache_bytes);
+                    out.host.elastic_pinned_bytes =
+                        sat_add(out.host.elastic_pinned_bytes, out.host.kv_cache_bytes);
+                }
+            } else {
+                // Under multi-model routing, leave automatic host caches at zero minimum unless an
+                // explicit cap is configured so the first model does not consume all host RAM.
+                out.host.kv_cache_bytes = 0;
+            }
         } else if (options.context_cache.mode == ContextCacheMode::Hybrid) {
             out.host.kv_cache_bytes = kDefaultHybridHostCacheBytes;
             if (!is_qwen35_core(out.architecture)) {
@@ -854,6 +869,26 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
                     sat_add(out.host.elastic_ram_bytes, out.host.kv_cache_bytes);
                 out.host.elastic_pinned_bytes =
                     sat_add(out.host.elastic_pinned_bytes, out.host.kv_cache_bytes);
+            }
+        }
+        if (!options.context_cache.hybrid.persistent_file.empty() &&
+            !is_qwen35_core(out.architecture) && out.host.kv_cache_bytes > 0) {
+            // An existing --prefix-cache-file restores eagerly at load, so router admission
+            // reserves up to the file size as a non-elastic host cache floor.
+            std::error_code cache_error;
+            const std::uint64_t file_bytes = std::filesystem::file_size(
+                options.context_cache.hybrid.persistent_file, cache_error);
+            if (!cache_error && file_bytes > 0) {
+                const std::uint64_t restored_floor =
+                    std::min<std::uint64_t>(file_bytes, out.host.kv_cache_bytes);
+                out.host.elastic_ram_bytes =
+                    out.host.elastic_ram_bytes > restored_floor
+                        ? out.host.elastic_ram_bytes - restored_floor
+                        : 0ULL;
+                out.host.elastic_pinned_bytes =
+                    out.host.elastic_pinned_bytes > restored_floor
+                        ? out.host.elastic_pinned_bytes - restored_floor
+                        : 0ULL;
             }
         }
     }

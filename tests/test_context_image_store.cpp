@@ -373,6 +373,22 @@ void check_pinnable_room() {
     }
 }
 
+void check_empty_identity_without_cuda(const std::filesystem::path& root) {
+    const auto file = root / "empty-identity.cache";
+    std::filesystem::create_directories(root);
+    {
+        ninfer::runtime::ContextImageFileHeader head;
+        head.images         = 1;
+        head.identity_bytes = 0;
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(&head), sizeof(head));
+    }
+    Store store;
+    configure(store, 0, {}, false);
+    check(store.load_file(file, "") == 0, "load_file refuses empty current identity");
+    check(store.load_file(file, "build-1") == 0, "load_file refuses zero-length stored identity");
+}
+
 void check_disk_tier(const std::filesystem::path& root) {
     const auto dir = root / "disk";
     const auto a = prompt(100), b = prompt(200), c = prompt(300);
@@ -412,6 +428,35 @@ void check_disk_tier(const std::filesystem::path& root) {
         Store store;
         configure(store, 8, dir, true, "test-image3-other");
         check(store.images().empty(), "another profile's files are not indexed");
+    }
+    {
+        // Simulate --models-cache-dir unload + reload: model evicts all host images to disk,
+        // reloads from disk with disk_restore=true, and reuses the saved prefix tokens.
+        const auto cache_dir  = root / "models-cache-dir" / "profile-a";
+        const auto full_prompt = prompt(240, 9);
+        const auto prefix      = std::vector<TokenId>(full_prompt.begin(), full_prompt.begin() + 180);
+        {
+            Store store;
+            configure(store, 8, cache_dir, true);
+            (void)store.put(prefix, {}, PrefixReusePath::PrivateEndpoint, 180, own(), save(180, 9));
+            const auto [spilled, spilled_bytes] = store.spill_to_disk();
+            check(spilled == 1 && spilled_bytes > image_bytes(180),
+                  "unload spills host prefix image into --models-cache-dir");
+        }
+        {
+            Store reloaded;
+            configure(reloaded, 8, cache_dir, true);
+            const auto [served, reused] = reloaded.best([&](const Store::Image& img) -> std::uint32_t {
+                std::uint32_t match = 0;
+                while (match < img.tokens.size() && match < full_prompt.size() &&
+                       img.tokens[match] == full_prompt[match]) {
+                    ++match;
+                }
+                return match;
+            });
+            check(reused == 180 && loads(reloaded, prefix, 180, 9),
+                  "reload from --models-cache-dir reuses all saved prefix tokens");
+        }
     }
 }
 
@@ -499,6 +544,7 @@ void check_cache_file(const std::filesystem::path& root) {
     {
         Store store;
         configure(store, 8, {}, false);
+        check(store.load_file(file, "") == 0, "an empty build identity is never loaded");
         check(store.load_file(file, "build-2") == 0, "another build's file is not read");
         check(store.load_file(file, "build-1") == 2, "the build's file is read");
         check(loads(store, a, 100, 1) && loads(store, b, 200, 2), "the file's images read back");
@@ -768,6 +814,19 @@ void check_message_checkpoint() {
 } // namespace
 
 int main() {
+    const auto pre_root = scratch();
+    try {
+        check_empty_identity_without_cuda(pre_root);
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << '\n';
+        ++failures;
+    }
+    std::filesystem::remove_all(pre_root);
+    if (failures != 0) {
+        std::cerr << failures << " check(s) failed\n";
+        return 1;
+    }
+
     int count                   = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&count);
     if (ninfer::test::cuda_unavailable(count_err) || (count_err == cudaSuccess && count == 0)) {

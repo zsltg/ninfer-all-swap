@@ -107,6 +107,41 @@ int check_budget() {
         (void)resolve_auto_host_cache(requested, 40 * kGiB, std::nullopt, 0);
     } catch (const std::invalid_argument&) { refused = true; }
     failures += check(refused, "a percentage without the machine's total was accepted");
+
+    // Multi-model routing zeros host_cache_auto unless a disk tier or prefix cache file is active.
+    ninfer::EngineMemoryBudget multi_budget;
+    multi_budget.host_ram_bytes     = 20 * kGiB;
+    multi_budget.host_pinned_bytes  = 16 * kGiB;
+    multi_budget.multi_model_sizing = true;
+
+    ContextCacheOptions bare_auto;
+    bare_auto.host_cache_auto = true;
+    const ContextCacheOptions zeroed = ninfer::runtime::resolve_auto_host_cache_for_budget(
+        bare_auto, 20 * kGiB, 64 * kGiB, 16 * kGiB, 0, multi_budget);
+    failures += check(!zeroed.host_cache_auto && zeroed.host_cache_budget_bytes == 0,
+                      "multi_model_sizing must keep bare host_cache_auto at zero");
+
+    ContextCacheOptions disk_auto = bare_auto;
+    disk_auto.disk_kv_path        = "/tmp/models-cache";
+    const ContextCacheOptions disk_funded = ninfer::runtime::resolve_auto_host_cache_for_budget(
+        disk_auto, 20 * kGiB, 64 * kGiB, 16 * kGiB, 0, multi_budget);
+    failures += check(
+        !disk_funded.host_cache_auto &&
+            disk_funded.host_cache_budget_bytes == ninfer::kDefaultHostKvCapacityBytes,
+        "multi_model_sizing must keep disk-backed host_cache_auto funded up to 8 GiB");
+
+    disk_auto.host_cache_max_bytes = 2 * kGiB;
+    const ContextCacheOptions capped = ninfer::runtime::resolve_auto_host_cache_for_budget(
+        disk_auto, 20 * kGiB, 64 * kGiB, 16 * kGiB, 0, multi_budget);
+    failures += check(!capped.host_cache_auto && capped.host_cache_budget_bytes == 2 * kGiB,
+                      "disk-backed multi_model_sizing must respect host_cache_max_bytes");
+
+    ContextCacheOptions file_auto = bare_auto;
+    file_auto.hybrid.persistent_file = "/tmp/model.cache";
+    const ContextCacheOptions file_funded = ninfer::runtime::resolve_auto_host_cache_for_budget(
+        file_auto, 12 * kGiB, 64 * kGiB, 4 * kGiB, 0, multi_budget);
+    failures += check(!file_funded.host_cache_auto && file_funded.host_cache_budget_bytes == 4 * kGiB,
+                      "multi_model_sizing must fund --prefix-cache-file within pinned limit");
     return failures;
 }
 
