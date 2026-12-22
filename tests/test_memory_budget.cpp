@@ -318,6 +318,308 @@ void test_qwen4_fallback_sequence() {
     const LoadMemoryEstimate tp_est = estimate_artifact_load(tp_opts, q4_dir, tp_tight);
     expect(!tp_est.shared_streamed_kv && !tp_est.shared_sparse_kv,
            "Qwen4 keeps unshared KV pools under tensor parallelism");
+
+    // 5. Review #19: --kv-resident all (0) disables streamed KV sharing; auto and positive
+    // resident counts share only excess multi-sequence KV and always retain >= 1 full sequence.
+    const std::uint64_t one_seq_kv = 1024 * kMiB; // 8 sparse layers * 2 * 4 heads * 128 * 2 * 65536
+    {
+        EngineOptions all_opts         = opts;
+        all_opts.expert_residency      = ExpertResidency::Device;
+        all_opts.kv_cache              = KvCacheStorage::Float16;
+        all_opts.kv_capacity           = KvCapacityPolicy::explicit_capacity(65536);
+        all_opts.kv_resident_positions = 0U; // --kv-resident all
+
+        const LoadMemoryEstimate all_snap =
+            estimate_artifact_load(all_opts, q4_dir, generous);
+        EngineMemoryBudget below_one_seq = generous;
+        below_one_seq.devices = {{.device       = 0,
+                                  .budget_bytes = all_snap.devices[0].peak_bytes -
+                                                  (3 * one_seq_kv) - 512 * kMiB}};
+        const LoadMemoryEstimate all_tight =
+            estimate_artifact_load(all_opts, q4_dir, below_one_seq);
+        const std::uint64_t shared_one_seq_kv = one_seq_kv + 1 * kMiB; // 1,024 pages + 1 spare page
+        expect(!all_tight.shared_streamed_kv && all_tight.shared_sparse_kv &&
+                   all_tight.devices[0].kv_cache_bytes == shared_one_seq_kv && !all_tight.fits,
+               "Qwen4 --kv-resident all never enables shared_streamed_kv or drops below 1 seq KV");
+
+        EngineOptions pos_opts         = all_opts;
+        pos_opts.kv_resident_positions = 49152U; // 768 MiB device pool, 4,096 MiB pinned host KV
+        const LoadMemoryEstimate pos_direct = estimate_artifact_load(pos_opts, q4_dir, generous);
+        expect(pos_direct.host.pinned_buffer_bytes >= 4 * one_seq_kv &&
+                   pos_direct.devices[0].kv_cache_bytes == 4 * (768 * kMiB),
+               "Qwen4 explicit --kv-resident 49152 charges full pinned host KV planes up front");
+
+        EngineMemoryBudget pos_tight = generous;
+        pos_tight.devices = {{.device = 0, .budget_bytes = pos_direct.devices[0].peak_bytes - 512 * kMiB}};
+        const LoadMemoryEstimate pos_est = estimate_artifact_load(pos_opts, q4_dir, pos_tight);
+        expect(pos_est.shared_streamed_kv && pos_est.devices[0].kv_cache_bytes == 768 * kMiB &&
+                   pos_est.host.pinned_buffer_bytes >= 4 * one_seq_kv,
+               "Qwen4 positive --kv-resident shares 768 MiB device pool while funding 4 GiB host KV");
+
+        // Review #20: tight 512 MiB pinned limit rejects explicit streaming and blocks auto
+        // switch to streaming (falling through to shared_sparse_kv instead).
+        EngineMemoryBudget pin_tight = pos_tight;
+        pin_tight.host_pinned_bytes  = 512 * kMiB;
+        const LoadMemoryEstimate pos_pin_fail = estimate_artifact_load(pos_opts, q4_dir, pin_tight);
+        expect(!pos_pin_fail.fits, "Qwen4 explicit streaming refuses 512 MiB pinned limit");
+
+        EngineOptions auto_opts         = all_opts;
+        auto_opts.kv_resident_positions = std::nullopt; // --kv-resident auto
+        auto_opts.context_cache.enabled = false;
+        const LoadMemoryEstimate auto_direct = estimate_artifact_load(auto_opts, q4_dir, generous);
+        EngineMemoryBudget auto_pin_tight    = generous;
+        auto_pin_tight.host_pinned_bytes     = 512 * kMiB;
+        auto_pin_tight.devices = {{.device       = 0,
+                                   .budget_bytes = auto_direct.devices[0].peak_bytes - 512 * kMiB}};
+        const LoadMemoryEstimate auto_no_stream =
+            estimate_artifact_load(auto_opts, q4_dir, auto_pin_tight);
+        expect(!auto_no_stream.shared_streamed_kv && auto_no_stream.shared_sparse_kv &&
+                   auto_no_stream.devices[0].kv_cache_bytes == shared_one_seq_kv,
+               "Qwen4 auto streaming does not engage under 512 MiB pinned limit; uses shared_sparse_kv");
+
+        // Review #21: --kv-resident 65535 rounds to 65,536 (>= max_context), disabling streaming
+        // so tight VRAM selects shared_sparse_kv rather than claiming 48 KiB of streamed savings.
+        EngineOptions near_max_opts         = auto_opts;
+        near_max_opts.kv_resident_positions = 65535U;
+        const LoadMemoryEstimate near_direct =
+            estimate_artifact_load(near_max_opts, q4_dir, generous);
+        EngineMemoryBudget near_tight = generous;
+        near_tight.devices = {{.device       = 0,
+                               .budget_bytes = near_direct.devices[0].peak_bytes - 48 * 1024}};
+        const LoadMemoryEstimate near_est =
+            estimate_artifact_load(near_max_opts, q4_dir, near_tight);
+        expect(!near_est.shared_streamed_kv &&
+                   (near_est.host_snapshots || near_est.shared_sparse_kv),
+               "Qwen4 --kv-resident 65535 disables streaming after 4-token block rounding");
+
+        // Review #22 & #25: explicit --kv-page-budget with upfront streaming caps the pinned host
+        // store (accounting for the +1 spare physical page) while keeping separate streamed device
+        // pools. At 1,024 logical pages of 1 MiB, 1,024 MiB throws while 1,025 MiB succeeds.
+        EngineOptions paged_stream_opts         = pos_opts;
+        paged_stream_opts.kv_page_budget_mib    = 2048;
+        paged_stream_opts.context_cache.enabled = false;
+        const LoadMemoryEstimate paged_stream_ok =
+            estimate_artifact_load(paged_stream_opts, q4_dir, generous);
+        expect(paged_stream_ok.fits &&
+                   paged_stream_ok.host.pinned_buffer_bytes == 2047 * kMiB &&
+                   paged_stream_ok.devices[0].kv_cache_bytes == 4 * (768 * kMiB),
+               "Qwen4 --kv-resident 49152 --kv-page-budget 2048 charges 2,047 MiB pinned and 3 GiB device pools");
+        EngineMemoryBudget paged_pin_tight = generous;
+        paged_pin_tight.host_pinned_bytes  = 512 * kMiB;
+        const LoadMemoryEstimate paged_stream_fail =
+            estimate_artifact_load(paged_stream_opts, q4_dir, paged_pin_tight);
+        expect(!paged_stream_fail.fits,
+               "Qwen4 --kv-resident 49152 --kv-page-budget 2048 refuses 512 MiB pinned limit");
+
+        // Review #25: 1,024 MiB fails (spare page makes one sequence 1,025 MiB); 1,025 MiB fits,
+        // both with streaming enabled and disabled.
+        for (const bool stream_on : {true, false}) {
+            EngineOptions min_budget_opts         = all_opts;
+            min_budget_opts.context_cache.enabled = false;
+            min_budget_opts.kv_resident_positions = stream_on ? 49152U : 0U;
+            min_budget_opts.kv_page_budget_mib    = 1024;
+            bool threw_1024                       = false;
+            try {
+                (void)estimate_artifact_load(min_budget_opts, q4_dir, generous);
+            } catch (const std::invalid_argument&) { threw_1024 = true; }
+            expect(threw_1024, "Qwen4 --kv-page-budget 1024 fails because shared store needs spare page");
+
+            min_budget_opts.kv_page_budget_mib = 1025;
+            const LoadMemoryEstimate ok_1025 =
+                estimate_artifact_load(min_budget_opts, q4_dir, generous);
+            expect(ok_1025.fits, "Qwen4 --kv-page-budget 1025 fits with spare page included");
+            if (stream_on) {
+                expect(ok_1025.host.pinned_buffer_bytes == 1025 * kMiB &&
+                           ok_1025.devices[0].kv_cache_bytes == 4 * (768 * kMiB),
+                       "Qwen4 streamed --kv-page-budget 1025 charges 1,025 MiB pinned and device pools");
+            } else {
+                expect(ok_1025.devices[0].kv_cache_bytes == 1025 * kMiB &&
+                           ok_1025.host.pinned_buffer_bytes == 0,
+                       "Qwen4 unstreamed --kv-page-budget 1025 charges 1,025 MiB device KV");
+            }
+        }
+
+        // Review #23, #24, #26: effective query width, MTP KV storage, and two-step slot decision.
+        const auto dense_q4_dir =
+            make_directory("Qwen4ForCausalLM", /*text_bytes=*/4 * kGiB, /*expert_bytes=*/0);
+        EngineOptions dense_opts;
+        dense_opts.device                = 0;
+        dense_opts.max_concurrency       = 1;
+        dense_opts.max_context           = 16384;
+        dense_opts.kv_cache              = KvCacheStorage::Float16;
+        dense_opts.kv_resident_positions = 4096U;
+        const std::uint64_t dense_16k_kv = 256 * kMiB;
+        const LoadMemoryEstimate dense_16k =
+            estimate_artifact_load(dense_opts, dense_q4_dir, generous);
+        expect(dense_16k.devices[0].kv_cache_bytes == dense_16k_kv &&
+                   dense_16k.host.pinned_buffer_bytes == 0,
+               "dense Qwen4 at 16,384 context disables streaming because width 8 needs 16,416 positions");
+
+        EngineOptions dense_20k_opts     = dense_opts;
+        dense_20k_opts.max_context       = 20480;
+        const std::uint64_t min_pool_8   = 4104ULL * 4ULL * (16ULL * 1024ULL); // 16,416 * 16 KiB
+        const std::uint64_t dense_20k_kv = 20480ULL * (16ULL * 1024ULL);
+        const LoadMemoryEstimate dense_20k =
+            estimate_artifact_load(dense_20k_opts, dense_q4_dir, generous);
+        expect(dense_20k.devices[0].kv_cache_bytes == min_pool_8 &&
+                   dense_20k.host.pinned_buffer_bytes == dense_20k_kv,
+               "dense Qwen4 at 20,480 context enables streaming with 4,104-slot minimum pool");
+
+        // Review #24: MTP adds a 9th sparse-attention KV state (2 KiB/tok -> +32 MiB at 16k,
+        // +40 MiB at 20k, +32.0625 MiB in the 4,104-slot device pool).
+        const std::uint64_t mtp_16k_kv    = 16384ULL * (18ULL * 1024ULL);
+        const std::uint64_t mtp_20k_kv    = 20480ULL * (18ULL * 1024ULL); // 360 MiB
+        const std::uint64_t mtp_min_pool8 = 4104ULL * 4ULL * (18ULL * 1024ULL);
+        EngineOptions mtp7_opts;
+        mtp7_opts.device                   = 0;
+        mtp7_opts.max_concurrency          = 1;
+        mtp7_opts.max_context              = 16384;
+        mtp7_opts.expert_residency         = ExpertResidency::Host;
+        mtp7_opts.kv_cache                 = KvCacheStorage::Float16;
+        mtp7_opts.kv_resident_positions    = 4096U;
+        mtp7_opts.speculative.backend      = SpeculativeBackend::Mtp;
+        mtp7_opts.speculative.draft_tokens = 7;
+        const LoadMemoryEstimate mtp7_16k = estimate_artifact_load(mtp7_opts, q4_dir, generous);
+        expect(mtp7_16k.devices[0].kv_cache_bytes == mtp_16k_kv &&
+                   mtp7_16k.devices[0].kv_cache_bytes > dense_16k.devices[0].kv_cache_bytes &&
+                   mtp7_16k.host.pinned_buffer_bytes < mtp_16k_kv,
+               "Qwen4 host-expert 7-draft MTP at 16,384 context disables streaming and includes MTP KV");
+
+        EngineOptions mtp7_20k_opts = mtp7_opts;
+        mtp7_20k_opts.max_context   = 20480;
+        const LoadMemoryEstimate mtp7_20k = estimate_artifact_load(mtp7_20k_opts, q4_dir, generous);
+        expect(mtp7_20k.devices[0].kv_cache_bytes == mtp_min_pool8 &&
+                   mtp7_20k.devices[0].kv_cache_bytes > dense_20k.devices[0].kv_cache_bytes &&
+                   mtp7_20k.host.pinned_buffer_bytes >= mtp_20k_kv,
+               "Qwen4 host-expert 7-draft MTP at 20,480 context includes MTP KV in pool and pinned store");
+
+        // Review #26: dense Qwen4 with 15 MTP drafts checks verify_width=16 first (32,832 positions)
+        // and disables streaming at 20,480 tokens, whereas 7 MTP drafts (verify_width=8) streams.
+        EngineOptions dense_mtp7_20k                  = dense_20k_opts;
+        dense_mtp7_20k.speculative.backend            = SpeculativeBackend::Mtp;
+        dense_mtp7_20k.speculative.draft_tokens       = 7;
+        const LoadMemoryEstimate dense_mtp7_est =
+            estimate_artifact_load(dense_mtp7_20k, dense_q4_dir, generous);
+        expect(dense_mtp7_est.devices[0].kv_cache_bytes == mtp_min_pool8 &&
+                   dense_mtp7_est.host.pinned_buffer_bytes == mtp_20k_kv,
+               "dense Qwen4 with 7 MTP drafts streams at 20,480 tokens");
+
+        EngineOptions dense_mtp15_20k            = dense_mtp7_20k;
+        dense_mtp15_20k.speculative.draft_tokens = 15;
+        const LoadMemoryEstimate dense_mtp15_est =
+            estimate_artifact_load(dense_mtp15_20k, dense_q4_dir, generous);
+        expect(dense_mtp15_est.devices[0].kv_cache_bytes == mtp_20k_kv &&
+                   dense_mtp15_est.host.pinned_buffer_bytes == 0,
+               "dense Qwen4 with 15 MTP drafts disables streaming at 20,480 tokens (verify_width=16)");
+
+        // Review #27: DMTP allocates the same MTP KV state as MTP (11 sparse states for 40 layers
+        // with 10 sparse layers -> 440 MiB pinned at 20,480 positions, refused at 420 MiB pin limit).
+        {
+            artifact::Directory q4_40_dir;
+            q4_40_dir.components["text"].config = {
+                {"architectures", nlohmann::json::array({"Qwen4ForCausalLM"})},
+                {"num_hidden_layers", 40},
+                {"full_attention_interval", 4},
+                {"hidden_size", 2560},
+                {"num_key_value_heads", 2},
+                {"head_dim", 256},
+            };
+            EngineMemoryBudget pin_420 = generous;
+            pin_420.host_pinned_bytes  = 420 * kMiB;
+            for (const SpeculativeBackend backend :
+                 {SpeculativeBackend::Mtp, SpeculativeBackend::DMtp}) {
+                EngineOptions o;
+                o.device                   = 0;
+                o.max_concurrency          = 1;
+                o.max_context              = 20480;
+                o.kv_cache                 = KvCacheStorage::Float16;
+                o.kv_resident_positions    = 4096U;
+                o.speculative.backend      = backend;
+                o.speculative.draft_tokens = 7;
+                const LoadMemoryEstimate est = estimate_artifact_load(o, q4_40_dir, pin_420);
+                expect(!est.fits && est.host.pinned_buffer_bytes == 440 * kMiB &&
+                           est.devices[0].kv_cache_bytes == 4104ULL * 4ULL * (22ULL * 1024ULL),
+                       "Qwen4 MTP and DMTP both include MTP KV state and reject 420 MiB pin limit");
+            }
+        }
+
+        // Review #28: Qwen4 INT8 KV includes the 4 FP16 scales per 256-dim vector (528 bytes/head),
+        // so 1,025 physical pages of 64 tokens across 8 sparse layers * 2 heads need 528.515625 MiB:
+        // 528 MiB fails and 529 MiB succeeds with streaming both on and off.
+        {
+            artifact::Directory q4_d256_dir;
+            q4_d256_dir.components["text"].config = {
+                {"architectures", nlohmann::json::array({"Qwen4ExpForCausalLM"})},
+                {"num_hidden_layers", 32},
+                {"full_attention_interval", 4},
+                {"hidden_size", 2048},
+                {"num_key_value_heads", 2},
+                {"head_dim", 256},
+            };
+            const std::uint64_t expected_int8_store = 1025ULL * 64ULL * 8ULL * 2ULL * 528ULL;
+            for (const bool stream_on : {true, false}) {
+                EngineOptions int8_opts;
+                int8_opts.device                = 0;
+                int8_opts.max_concurrency       = 4;
+                int8_opts.max_context           = 65536;
+                int8_opts.expert_residency      = ExpertResidency::Device;
+                int8_opts.kv_cache              = KvCacheStorage::Int8Group64;
+                int8_opts.kv_resident_positions = stream_on ? 49152U : 0U;
+                int8_opts.kv_page_budget_mib    = 528;
+                bool threw_528                  = false;
+                try {
+                    (void)estimate_artifact_load(int8_opts, q4_d256_dir, generous);
+                } catch (const std::invalid_argument&) { threw_528 = true; }
+                expect(threw_528,
+                       "Qwen4 INT8 --kv-page-budget 528 fails once INT8 scale planes are counted");
+
+                int8_opts.kv_page_budget_mib = 529;
+                const LoadMemoryEstimate ok_529 =
+                    estimate_artifact_load(int8_opts, q4_d256_dir, generous);
+                expect(ok_529.fits, "Qwen4 INT8 --kv-page-budget 529 fits");
+                if (stream_on) {
+                    expect(ok_529.host.pinned_buffer_bytes == expected_int8_store,
+                           "Qwen4 streamed INT8 --kv-page-budget 529 charges physical store with scales");
+                } else {
+                    expect(ok_529.devices[0].kv_cache_bytes == expected_int8_store,
+                           "Qwen4 unstreamed INT8 --kv-page-budget 529 charges physical store with scales");
+                }
+            }
+
+            // Review #29: Qwen4 packed BF16 (bf16p) uses 384 data + 8 side bytes per 256-dim vector
+            // (784 bytes/head), so 1,025 physical pages need 784.765625 MiB: 784 MiB fails and
+            // 785 MiB succeeds with streaming both on and off.
+            const std::uint64_t expected_bf16p_store = 1025ULL * 64ULL * 8ULL * 2ULL * 784ULL;
+            for (const bool stream_on : {true, false}) {
+                EngineOptions bf16p_opts;
+                bf16p_opts.device                = 0;
+                bf16p_opts.max_concurrency       = 4;
+                bf16p_opts.max_context           = 65536;
+                bf16p_opts.expert_residency      = ExpertResidency::Device;
+                bf16p_opts.kv_cache              = KvCacheStorage::Bf16Packed;
+                bf16p_opts.kv_resident_positions = stream_on ? 49152U : 0U;
+                bf16p_opts.kv_page_budget_mib    = 784;
+                bool threw_784                   = false;
+                try {
+                    (void)estimate_artifact_load(bf16p_opts, q4_d256_dir, generous);
+                } catch (const std::invalid_argument&) { threw_784 = true; }
+                expect(threw_784,
+                       "Qwen4 bf16p --kv-page-budget 784 fails against physical 784-byte/head layout");
+
+                bf16p_opts.kv_page_budget_mib = 785;
+                const LoadMemoryEstimate ok_785 =
+                    estimate_artifact_load(bf16p_opts, q4_d256_dir, generous);
+                expect(ok_785.fits, "Qwen4 bf16p --kv-page-budget 785 fits");
+                if (stream_on) {
+                    expect(ok_785.host.pinned_buffer_bytes == expected_bf16p_store,
+                           "Qwen4 streamed bf16p --kv-page-budget 785 charges physical 784.77 MiB store");
+                } else {
+                    expect(ok_785.devices[0].kv_cache_bytes == expected_bf16p_store,
+                           "Qwen4 unstreamed bf16p --kv-page-budget 785 charges physical 784.77 MiB store");
+                }
+            }
+        }
+    }
 }
 
 void test_exact_limit_and_one_byte_below() {
@@ -626,6 +928,513 @@ void test_v3_bindings_routed_expert_and_component_classification() {
                    with_file.host.elastic_ram_bytes == (2 * kGiB - 512 * kMiB) &&
                    with_file.host.elastic_pinned_bytes == (2 * kGiB - 512 * kMiB),
                "existing --prefix-cache-file reserves non-elastic host RAM for restored images");
+    }
+
+    // Review #1: Mistral 5 routed experts (text/layers/N/experts/w1, w2) move off GPU with
+    // --expert-residency host|disk while shared_experts/* stays GPU-resident and transfer banks
+    // are counted.
+    {
+        artifact::Directory m5_dir;
+        m5_dir.components["text"].config = {
+            {"architectures", nlohmann::json::array({"Mistral5ForCausalLM"})},
+            {"num_hidden_layers", 4},
+            {"hidden_size", 2048},
+            {"num_key_value_heads", 4},
+            {"head_dim", 128},
+        };
+        auto add_binding = [&](const std::string& name, std::uint64_t bytes) {
+            const std::size_t obj_idx = m5_dir.objects.size();
+            m5_dir.objects.push_back(artifact::TensorObject{.id = name + "_obj", .bytes = bytes});
+            artifact::Binding b;
+            b.parts.push_back(artifact::Part{.object = obj_idx});
+            m5_dir.bindings[name] = std::move(b);
+        };
+        add_binding("text/layers/0/shared_experts/w1/weight", 256 * kMiB);
+        add_binding("text/layers/0/shared_experts/w2/weight", 256 * kMiB);
+        add_binding("text/layers/0/experts/w1", 4 * kGiB);
+        add_binding("text/layers/0/experts/w2", 4 * kGiB);
+
+        EngineOptions base;
+        base.device          = 0;
+        base.max_context     = 4096;
+        base.max_concurrency = 1;
+
+        EngineOptions dev_opts    = base;
+        dev_opts.expert_residency = ExpertResidency::Device;
+        const LoadMemoryEstimate dev_est = estimate_artifact_load(dev_opts, m5_dir);
+
+        EngineOptions host_opts    = base;
+        host_opts.expert_residency = ExpertResidency::Host;
+        const LoadMemoryEstimate host_est = estimate_artifact_load(host_opts, m5_dir);
+
+        EngineOptions disk_opts    = base;
+        disk_opts.expert_residency = ExpertResidency::Disk;
+        const LoadMemoryEstimate disk_est = estimate_artifact_load(disk_opts, m5_dir);
+
+        expect(dev_est.devices[0].weights_bytes == (512 * kMiB + 8 * kGiB),
+               "Mistral 5 Device residency puts shared and routed experts on GPU");
+        expect(host_est.devices[0].weights_bytes == 512 * kMiB &&
+                   host_est.host.expert_bytes == 8 * kGiB &&
+                   host_est.devices[0].expert_cache_bytes > 0,
+               "Mistral 5 Host residency keeps shared experts on GPU, experts in host RAM, and "
+               "counts transfer banks");
+        expect(disk_est.devices[0].weights_bytes == 512 * kMiB &&
+                   disk_est.host.expert_bytes == 0 &&
+                   disk_est.devices[0].expert_cache_bytes > 0,
+               "Mistral 5 Disk residency keeps shared experts on GPU, 0 host experts, and counts "
+               "transfer banks");
+    }
+
+    // Review #2: --kv-page-budget works for Gemma 4, refuses sealed KV outside Inkling 2, and
+    // enforces Qwen4's two-sequence single-device limits.
+    {
+        artifact::Directory g4_dir;
+        g4_dir.components["text"].config = {
+            {"architectures", nlohmann::json::array({"Gemma4ForCausalLM"})},
+            {"num_hidden_layers", 30},
+            {"full_attention_interval", 6},
+            {"sliding_window", 1024},
+            {"hidden_size", 2048},
+            {"num_key_value_heads", 4},
+            {"head_dim", 256},
+        };
+        EngineOptions opts;
+        opts.device             = 0;
+        opts.max_context        = 8192;
+        opts.max_concurrency    = 4;
+        opts.kv_cache           = KvCacheStorage::Float16;
+        opts.kv_page_budget_mib = 512;
+        const LoadMemoryEstimate g4_pooled = estimate_artifact_load(opts, g4_dir);
+        expect(g4_pooled.devices[0].kv_cache_bytes > 512 * kMiB,
+               "Gemma 4 --kv-page-budget counts the pool plus sliding-window rings outside it");
+
+        EngineOptions sealed_opts = opts;
+        sealed_opts.kv_cache      = KvCacheStorage::SealedK4V4;
+        bool sealed_rejected      = false;
+        try {
+            (void)estimate_artifact_load(sealed_opts, g4_dir);
+        } catch (const std::invalid_argument&) { sealed_rejected = true; }
+        expect(sealed_rejected, "Gemma 4 rejects --kv-page-budget with sealed KV format");
+
+        artifact::Directory q4_dir;
+        q4_dir.components["text"].config = {
+            {"architectures", nlohmann::json::array({"Qwen4ExpForCausalLM"})},
+            {"num_hidden_layers", 16},
+            {"full_attention_interval", 4},
+            {"hidden_size", 2048},
+            {"num_key_value_heads", 2},
+            {"head_dim", 128},
+        };
+        EngineOptions q4_one_seq;
+        q4_one_seq.device             = 0;
+        q4_one_seq.max_context        = 4096;
+        q4_one_seq.max_concurrency    = 1;
+        q4_one_seq.kv_page_budget_mib = 256;
+        bool q4_one_seq_rejected      = false;
+        try {
+            (void)estimate_artifact_load(q4_one_seq, q4_dir);
+        } catch (const std::invalid_argument&) { q4_one_seq_rejected = true; }
+        expect(q4_one_seq_rejected, "Qwen4 rejects --kv-page-budget with fewer than 2 sequences");
+
+        EngineOptions q4_two_dev  = q4_one_seq;
+        q4_two_dev.max_concurrency = 2;
+        q4_two_dev.devices         = {0, 1};
+        bool q4_two_dev_rejected   = false;
+        try {
+            (void)estimate_artifact_load(q4_two_dev, q4_dir);
+        } catch (const std::invalid_argument&) { q4_two_dev_rejected = true; }
+        expect(q4_two_dev_rejected, "Qwen4 rejects --kv-page-budget on multiple devices");
+
+        EngineOptions q4_ok  = q4_one_seq;
+        q4_ok.max_concurrency = 2;
+        const LoadMemoryEstimate q4_pooled = estimate_artifact_load(q4_ok, q4_dir);
+        expect(q4_pooled.devices[0].kv_cache_bytes > 0,
+               "Qwen4 accepts --kv-page-budget with 2+ sequences on one device");
+    }
+
+    // Review #3: Muse Glimmer sizes 13 full-attention layers for full context and 39 sliding
+    // layers as fixed F16 rings (doubled with checkpoints).
+    {
+        artifact::Directory muse_dir;
+        muse_dir.components["text"].config = {
+            {"architectures", nlohmann::json::array({"MuseGlimmerForCausalLM"})},
+            {"num_hidden_layers", 52},
+            {"full_attention_interval", 4},
+            {"sliding_window", 2048},
+            {"hidden_size", 4096},
+            {"num_key_value_heads", 2},
+            {"head_dim", 128},
+        };
+        EngineOptions o32;
+        o32.device                = 0;
+        o32.max_context           = 32768;
+        o32.max_concurrency       = 1;
+        o32.kv_cache              = KvCacheStorage::Float16;
+        o32.context_cache.enabled = false;
+
+        EngineOptions o64 = o32;
+        o64.max_context   = 65536;
+
+        const LoadMemoryEstimate e32 = estimate_artifact_load(o32, muse_dir);
+        const LoadMemoryEstimate e64 = estimate_artifact_load(o64, muse_dir);
+        expect(e64.devices[0].kv_cache_bytes - e32.devices[0].kv_cache_bytes == 416 * kMiB,
+               "Muse Glimmer 32K -> 64K F16 delta is 416 MiB (13 full layers, fixed rings)");
+
+        EngineOptions o32_int8 = o32;
+        o32_int8.kv_cache      = KvCacheStorage::Int8Group64;
+        const LoadMemoryEstimate e32_int8 = estimate_artifact_load(o32_int8, muse_dir);
+        EngineOptions o32_ckpt = o32_int8;
+        o32_ckpt.context_cache.enabled = true;
+        const LoadMemoryEstimate e32_ckpt = estimate_artifact_load(o32_ckpt, muse_dir);
+        expect(e32_int8.devices[0].kv_cache_bytes < e32.devices[0].kv_cache_bytes &&
+                   e32_ckpt.devices[0].kv_cache_bytes > e32_int8.devices[0].kv_cache_bytes,
+               "Muse Glimmer quantized full layers shrink while F16 rings double with checkpoints");
+    }
+
+    // Review #7: Fixed --host-cache-mib does not deduct prefix-file restore floor from movable
+    // host-expert elasticity, whereas an automatic host cache does raise the minimum.
+    {
+        artifact::Directory moe_dir;
+        moe_dir.components["text"].config = {
+            {"architectures", nlohmann::json::array({"Gemma4ForCausalLM"})},
+            {"num_hidden_layers", 4},
+            {"hidden_size", 2048},
+            {"num_key_value_heads", 2},
+            {"head_dim", 128},
+        };
+        const std::size_t exp_idx = moe_dir.objects.size();
+        moe_dir.objects.push_back(artifact::TensorObject{.id = "exp_obj", .bytes = 8 * kGiB});
+        artifact::Binding exp_bind;
+        exp_bind.parts.push_back(artifact::Part{.object = exp_idx});
+        moe_dir.bindings["text/layers/0/moe/gate_up"] = std::move(exp_bind);
+
+        const std::filesystem::path cache_file =
+            std::filesystem::temp_directory_path() / "ninfer-review7-fixed-vs-auto.cache";
+        {
+            std::ofstream out(cache_file, std::ios::binary | std::ios::trunc);
+            const std::vector<char> payload(256 * kMiB, 0);
+            out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        }
+
+        EngineOptions fixed_opts;
+        fixed_opts.device                                = 0;
+        fixed_opts.max_context                           = 4096;
+        fixed_opts.max_concurrency                       = 1;
+        fixed_opts.expert_residency                      = ExpertResidency::Host;
+        fixed_opts.context_cache.enabled                 = true;
+        fixed_opts.context_cache.mode                    = ContextCacheMode::Legacy;
+        fixed_opts.context_cache.host_cache_budget_bytes = 4 * kGiB;
+        fixed_opts.context_cache.hybrid.persistent_file  = cache_file;
+
+        const LoadMemoryEstimate fixed_est = estimate_artifact_load(fixed_opts, moe_dir);
+        expect(fixed_est.host.elastic_ram_bytes == 8 * kGiB &&
+                   fixed_est.host.elastic_pinned_bytes == 8 * kGiB,
+               "fixed --host-cache-mib leaves 8 GiB host-expert elasticity intact");
+
+        EngineOptions auto_opts                        = fixed_opts;
+        auto_opts.context_cache.host_cache_budget_bytes = std::nullopt;
+        auto_opts.context_cache.host_cache_auto        = true;
+        auto_opts.context_cache.host_cache_max_bytes   = 4 * kGiB;
+        const LoadMemoryEstimate auto_est              = estimate_artifact_load(auto_opts, moe_dir);
+        std::filesystem::remove(cache_file);
+
+        expect(auto_est.host.elastic_ram_bytes == (8 * kGiB + 4 * kGiB - 256 * kMiB) &&
+                   auto_est.host.elastic_pinned_bytes == (8 * kGiB + 4 * kGiB - 256 * kMiB),
+               "automatic host cache deducts prefix-file floor only from cache elasticity");
+    }
+
+    // Review #9, #13, #14: Inkling 2 reads sliding_window_size and nested loop config, sizes 40
+    // window rings at 1,056 positions each, uses exact kv_row.h row sizes (140 B/head rk4v4,
+    // 264 B/head mxfp8) and round_up(max_context + 1, 256) position rounding, rejects F16, and
+    // caps oversized budgets at separate-cache size.
+    {
+        artifact::Directory ink_dir;
+        nlohmann::json layer_types = nlohmann::json::array();
+        for (int i = 0; i < 24; ++i) {
+            layer_types.push_back((i % 6 == 5) ? "full_attention" : "sliding_attention");
+        }
+        ink_dir.components["text"].config = {
+            {"architectures", nlohmann::json::array({"Inkling2ForCausalLM"})},
+            {"num_hidden_layers", 24},
+            {"layer_types", layer_types},
+            {"sliding_window_size", 1024},
+            {"loop", {{"core_start", 6}, {"core_end", 18}, {"num_passes", 3}, {"gate_rank", 16}}},
+            {"hidden_size", 2048},
+            {"num_key_value_heads", 8},
+            {"head_dim", 128},
+        };
+        EngineOptions opts;
+        opts.device                = 0;
+        opts.max_context           = 131072;
+        opts.max_concurrency       = 8;
+        opts.context_cache.enabled = true;
+        opts.kv_cache              = KvCacheStorage::RotatedLloyd4KeyInt4Value;
+
+        // 40 window visits * 8 sequences * 2 checkpoint copies * 1,056 slots * 4,096 B/pos
+        // = 2,768,240,640 bytes (2,640 MiB).
+        const std::uint64_t expected_rings = 40ULL * 8ULL * 2ULL * 1056ULL * 4096ULL;
+
+        opts.kv_page_budget_mib = 1122;
+        bool rk4v4_1122_rejected = false;
+        try {
+            (void)estimate_artifact_load(opts, ink_dir);
+        } catch (const std::invalid_argument&) { rk4v4_1122_rejected = true; }
+        expect(rk4v4_1122_rejected, "Inkling 2 rk4v4 rejects 1,122 MiB (needs 1,122.1875 MiB)");
+
+        opts.kv_page_budget_mib = 1123;
+        const LoadMemoryEstimate rk4v4_1123 = estimate_artifact_load(opts, ink_dir);
+        expect(rk4v4_1123.devices[0].kv_cache_bytes > expected_rings + 1122 * kMiB,
+               "Inkling 2 rk4v4 accepts 1,123 MiB and includes 1,056-slot sliding-window rings");
+
+        opts.kv_page_budget_mib = 1152;
+        const LoadMemoryEstimate rk4v4_1152 = estimate_artifact_load(opts, ink_dir);
+        expect(rk4v4_1152.devices[0].kv_cache_bytes > expected_rings + 1151 * kMiB,
+               "Inkling 2 accepts documented 1,152 MiB rk4v4 pool");
+
+        EngineOptions mxfp8_opts   = opts;
+        mxfp8_opts.kv_cache        = KvCacheStorage::Mxfp8;
+        mxfp8_opts.kv_page_budget_mib = 2116;
+        bool mxfp8_2116_rejected   = false;
+        try {
+            (void)estimate_artifact_load(mxfp8_opts, ink_dir);
+        } catch (const std::invalid_argument&) { mxfp8_2116_rejected = true; }
+        expect(mxfp8_2116_rejected, "Inkling 2 MXFP8 rejects 2,116 MiB (needs 2,116.125 MiB)");
+
+        mxfp8_opts.kv_page_budget_mib = 2117;
+        const LoadMemoryEstimate mxfp8_2117 = estimate_artifact_load(mxfp8_opts, ink_dir);
+        expect(mxfp8_2117.devices[0].kv_cache_bytes > expected_rings + 2116 * kMiB,
+               "Inkling 2 MXFP8 accepts 2,117 MiB");
+
+        // Review #16: sealed sk4v4 uses 142 B/head (needs 1,138.21875 MiB) plus edge stores outside
+        // the page pool.
+        EngineOptions sk4v4_opts      = opts;
+        sk4v4_opts.kv_cache           = KvCacheStorage::SealedK4V4;
+        sk4v4_opts.kv_page_budget_mib = 1138;
+        bool sk4v4_1138_rejected      = false;
+        try {
+            (void)estimate_artifact_load(sk4v4_opts, ink_dir);
+        } catch (const std::invalid_argument&) { sk4v4_1138_rejected = true; }
+        expect(sk4v4_1138_rejected, "Inkling 2 sk4v4 rejects 1,138 MiB (needs 1,138.21875 MiB)");
+
+        sk4v4_opts.kv_page_budget_mib = 1139;
+        const LoadMemoryEstimate sk4v4_1139 = estimate_artifact_load(sk4v4_opts, ink_dir);
+        expect(sk4v4_1139.devices[0].kv_cache_bytes > expected_rings + 1138 * kMiB,
+               "Inkling 2 sk4v4 accepts 1,139 MiB and counts edge stores outside the pool");
+
+        EngineOptions f16_opts = opts;
+        f16_opts.kv_cache      = KvCacheStorage::Float16;
+        bool f16_rejected      = false;
+        try {
+            (void)estimate_artifact_load(f16_opts, ink_dir);
+        } catch (const std::invalid_argument&) { f16_rejected = true; }
+        expect(f16_rejected, "Inkling 2 rejects unquantized F16 KV with --kv-page-budget");
+
+        EngineOptions unpooled_opts      = opts;
+        unpooled_opts.kv_page_budget_mib = 0;
+        const LoadMemoryEstimate sep_est = estimate_artifact_load(unpooled_opts, ink_dir);
+        EngineOptions huge_pool          = opts;
+        huge_pool.kv_page_budget_mib     = 16384;
+        const LoadMemoryEstimate cap_est = estimate_artifact_load(huge_pool, ink_dir);
+        expect(cap_est.devices[0].kv_cache_bytes == sep_est.devices[0].kv_cache_bytes,
+               "Inkling 2 caps --kv-page-budget at separate-cache capacity");
+    }
+
+    // Review #10: Qwen4 with an explicit --kv-page-budget does not shrink the pool through
+    // shared_streamed_kv or shared_sparse_kv fallbacks when streaming is off.
+    {
+        artifact::Directory q4_dir;
+        q4_dir.components["text"].config = {
+            {"architectures", nlohmann::json::array({"Qwen4ExpForCausalLM"})},
+            {"num_hidden_layers", 16},
+            {"full_attention_interval", 4},
+            {"hidden_size", 2048},
+            {"num_key_value_heads", 2},
+            {"head_dim", 128},
+        };
+        EngineOptions opts;
+        opts.device             = 0;
+        opts.max_context        = 65536;
+        opts.max_concurrency    = 8;
+        opts.kv_cache           = KvCacheStorage::Float16;
+        opts.kv_capacity        = KvCapacityPolicy::automatic();
+        opts.kv_page_budget_mib = 512;
+        opts.expert_residency   = ExpertResidency::Device;
+
+        const LoadMemoryEstimate unbudgeted = estimate_artifact_load(opts, q4_dir);
+        EngineMemoryBudget tight;
+        tight.devices.push_back(
+            {.device = 0, .budget_bytes = unbudgeted.devices[0].peak_bytes - 512 * kMiB});
+        const LoadMemoryEstimate bounded = estimate_artifact_load(opts, q4_dir, tight);
+        expect(!bounded.shared_streamed_kv && !bounded.shared_sparse_kv &&
+                   bounded.devices[0].kv_cache_bytes == unbudgeted.devices[0].kv_cache_bytes &&
+                   !bounded.fits,
+               "Qwen4 explicit --kv-page-budget cannot be shrunk to zero by automatic fallbacks");
+    }
+
+    // Review #11: Mistral 5 Nano (28 expert layers of 72) and Flash (36 of 92) size off-GPU
+    // transfer banks from the largest actual layer bank, not total_routed / num_hidden_layers.
+    {
+        auto check_mistral_banks = [&](const char* label, std::uint64_t total_layers,
+                                       std::uint64_t expert_layers, std::uint64_t bank_bytes) {
+            artifact::Directory dir;
+            dir.components["text"].config = {
+                {"architectures", nlohmann::json::array({"Mistral5ForCausalLM"})},
+                {"num_hidden_layers", total_layers},
+                {"hidden_size", 4096},
+                {"num_key_value_heads", 4},
+                {"head_dim", 128},
+            };
+            const std::uint64_t half_bank = bank_bytes / 2;
+            for (std::uint64_t i = 0; i < expert_layers; ++i) {
+                for (const char* suffix : {"/experts/w1", "/experts/w2"}) {
+                    const std::string name =
+                        "text/layers/" + std::to_string(i * 2) + suffix;
+                    const std::size_t idx = dir.objects.size();
+                    dir.objects.push_back(
+                        artifact::TensorObject{.id = name + "_obj", .bytes = half_bank});
+                    artifact::Binding b;
+                    b.parts.push_back(artifact::Part{.object = idx});
+                    dir.bindings[name] = std::move(b);
+                }
+            }
+            for (ExpertResidency res : {ExpertResidency::Host, ExpertResidency::Disk}) {
+                EngineOptions opts;
+                opts.device           = 0;
+                opts.max_context      = 4096;
+                opts.max_concurrency  = 1;
+                opts.expert_residency = res;
+                const LoadMemoryEstimate est = estimate_artifact_load(opts, dir);
+                expect(est.devices[0].expert_cache_bytes == 2 * bank_bytes, label);
+            }
+        };
+        check_mistral_banks("Mistral 5 Nano off-GPU transfer bank uses full 1,632 MiB layer bank",
+                            72, 28, 1632 * kMiB);
+        check_mistral_banks("Mistral 5 Flash off-GPU transfer bank uses full layer bank", 92, 36,
+                            2048 * kMiB);
+    }
+
+    // Review #12: Muse Glimmer applies 2 MiB KvPagePool per-row rounding (884 MiB for 65,536 F16
+    // tokens across 13 full layers) and only doubles rings when context_cache is enabled.
+    {
+        artifact::Directory muse_dir;
+        muse_dir.components["text"].config = {
+            {"architectures", nlohmann::json::array({"MuseGlimmerForCausalLM"})},
+            {"num_hidden_layers", 52},
+            {"full_attention_interval", 4},
+            {"sliding_window", 2048},
+            {"hidden_size", 4096},
+            {"num_key_value_heads", 2},
+            {"head_dim", 128},
+        };
+        EngineOptions opts;
+        opts.device             = 0;
+        opts.max_context        = 65536;
+        opts.max_concurrency    = 8;
+        opts.kv_cache           = KvCacheStorage::Float16;
+        opts.kv_page_budget_mib = 882;
+        bool rejected_882       = false;
+        try {
+            (void)estimate_artifact_load(opts, muse_dir);
+        } catch (const std::invalid_argument&) { rejected_882 = true; }
+        expect(rejected_882, "Muse Glimmer rejects 882 MiB pool (needs 884 MiB with 2 MiB pages)");
+
+        opts.kv_page_budget_mib = 884;
+        const LoadMemoryEstimate ok_884 = estimate_artifact_load(opts, muse_dir);
+        expect(ok_884.devices[0].kv_cache_bytes > 884 * kMiB,
+               "Muse Glimmer accepts 884 MiB pool with 2 MiB page rounding");
+
+        // Review #15: INT8 separate code + scale areas need 520 MiB on 1 GPU, and 2-GPU F16
+        // (1 head per GPU) needs 936 MiB total (468 MiB per GPU).
+        EngineOptions int8_opts;
+        int8_opts.device             = 0;
+        int8_opts.max_context        = 65536;
+        int8_opts.max_concurrency    = 1;
+        int8_opts.kv_cache           = KvCacheStorage::Int8Group64;
+        int8_opts.kv_page_budget_mib = 518;
+        bool int8_518_rejected       = false;
+        try {
+            (void)estimate_artifact_load(int8_opts, muse_dir);
+        } catch (const std::invalid_argument&) { int8_518_rejected = true; }
+        expect(int8_518_rejected, "Muse Glimmer INT8 rejects 518 MiB (needs 520 MiB with scales)");
+
+        int8_opts.kv_page_budget_mib = 520;
+        const LoadMemoryEstimate ok_520 = estimate_artifact_load(int8_opts, muse_dir);
+        expect(ok_520.devices[0].kv_cache_bytes > 520 * kMiB,
+               "Muse Glimmer INT8 accepts 520 MiB pool");
+
+        EngineOptions two_gpu        = opts;
+        two_gpu.devices              = {0, 1};
+        two_gpu.kv_page_budget_mib   = 934;
+        bool two_gpu_934_rejected    = false;
+        try {
+            (void)estimate_artifact_load(two_gpu, muse_dir);
+        } catch (const std::invalid_argument&) { two_gpu_934_rejected = true; }
+        expect(two_gpu_934_rejected,
+               "Muse Glimmer 2-GPU F16 rejects 934 MiB (needs 936 MiB = 468 MiB/GPU)");
+
+        two_gpu.kv_page_budget_mib = 936;
+        const LoadMemoryEstimate ok_936 = estimate_artifact_load(two_gpu, muse_dir);
+        expect(ok_936.devices.size() == 2 && ok_936.devices[0].kv_cache_bytes > 468 * kMiB,
+               "Muse Glimmer 2-GPU F16 accepts 936 MiB pool");
+
+        // Review #17: Uneven --tensor-split (0.75 / 0.25) still assigns equal KV bytes to each of
+        // the two KV-head GPUs, and a 3rd GPU past kv_heads=2 receives 0 KV bytes.
+        EngineOptions uneven_two = two_gpu;
+        uneven_two.max_concurrency = 1;
+        uneven_two.tensor_split    = {0.75, 0.25};
+        const LoadMemoryEstimate uneven_est = estimate_artifact_load(uneven_two, muse_dir);
+        expect(uneven_est.devices.size() == 2 &&
+                   uneven_est.devices[0].kv_cache_bytes == uneven_est.devices[1].kv_cache_bytes &&
+                   uneven_est.devices[1].kv_cache_bytes > 468 * kMiB,
+               "Muse Glimmer uneven tensor-split still assigns KV by actual per-rank KV heads");
+
+        EngineOptions three_gpu    = uneven_two;
+        three_gpu.devices          = {0, 1, 2};
+        three_gpu.tensor_split     = {0.5, 0.3, 0.2};
+        const LoadMemoryEstimate three_est = estimate_artifact_load(three_gpu, muse_dir);
+        expect(three_est.devices.size() == 3 &&
+                   three_est.devices[0].kv_cache_bytes == three_est.devices[1].kv_cache_bytes &&
+                   three_est.devices[2].kv_cache_bytes == 0,
+               "Muse Glimmer 3rd GPU past kv_heads=2 receives 0 KV bytes");
+
+        // Review #18: Muse sums area pages per sequence before taking the max across sequences
+        // (4 INT8 sequences at 68,608 tokens need 22 pages * 13 layers * 2 MiB = 572 MiB).
+        EngineOptions seq4_int8;
+        seq4_int8.device             = 0;
+        seq4_int8.max_context        = 68608;
+        seq4_int8.max_concurrency    = 4;
+        seq4_int8.kv_cache           = KvCacheStorage::Int8Group64;
+        seq4_int8.kv_page_budget_mib = 570;
+        bool seq4_570_rejected       = false;
+        try {
+            (void)estimate_artifact_load(seq4_int8, muse_dir);
+        } catch (const std::invalid_argument&) { seq4_570_rejected = true; }
+        expect(seq4_570_rejected, "Muse Glimmer 4-seq INT8 at 68,608 tokens rejects 570 MiB");
+
+        seq4_int8.kv_page_budget_mib = 572;
+        const LoadMemoryEstimate ok_572 = estimate_artifact_load(seq4_int8, muse_dir);
+        expect(ok_572.devices[0].kv_cache_bytes > 572 * kMiB,
+               "Muse Glimmer 4-seq INT8 at 68,608 tokens accepts 572 MiB");
+
+        EngineOptions no_cache_struct;
+        no_cache_struct.device                = 0;
+        no_cache_struct.max_context           = 4096;
+        no_cache_struct.max_concurrency       = 1;
+        no_cache_struct.kv_cache              = KvCacheStorage::Float16;
+        no_cache_struct.context_cache.enabled = false;
+        no_cache_struct.structured_output     = true;
+        EngineOptions no_cache_plain          = no_cache_struct;
+        no_cache_plain.structured_output      = false;
+        EngineOptions with_cache              = no_cache_plain;
+        with_cache.context_cache.enabled      = true;
+
+        const LoadMemoryEstimate e_plain  = estimate_artifact_load(no_cache_plain, muse_dir);
+        const LoadMemoryEstimate e_struct = estimate_artifact_load(no_cache_struct, muse_dir);
+        const LoadMemoryEstimate e_cache  = estimate_artifact_load(with_cache, muse_dir);
+        expect(e_struct.devices[0].kv_cache_bytes == e_plain.devices[0].kv_cache_bytes &&
+                   e_cache.devices[0].kv_cache_bytes > e_plain.devices[0].kv_cache_bytes,
+               "Muse Glimmer doubles rings only when context_cache is enabled, not for "
+               "--no-prefix-reuse --structured-output");
     }
 }
 

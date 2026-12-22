@@ -1882,8 +1882,19 @@ LoadMemoryEstimate Engine::estimate_load(EngineOptions options,
         !runtime::is_qwen4_exp_artifact(resolved.artifact_path)) {
         throw std::invalid_argument("--spec dmtp requires Qwen4-35B-A3B");
     }
-    if (resolved.kv_page_budget_mib && !runtime::is_inkling2_artifact(resolved.artifact_path)) {
-        throw std::invalid_argument("--kv-page-budget requires Inkling 2");
+    if (resolved.kv_page_budget_mib && !own_family_artifact(resolved.artifact_path)) {
+        throw std::invalid_argument(
+            "--kv-page-budget pools the KV of the families with a core of their own; "
+            "Qwen3.5-family models size their paged KV with --kv-capacity");
+    }
+    if (resolved.kv_page_budget_mib && kv_storage_sealed(resolved.kv_cache) &&
+        !runtime::is_inkling2_artifact(resolved.artifact_path)) {
+        throw std::invalid_argument(
+            "--kv-page-budget: a sealed KV cache keeps pages of its own (--kv-dtype)");
+    }
+    if (resolved.qsa_indexer_dtype != QsaIndexerDtype::Fp32 &&
+        !runtime::is_qwen4_exp_artifact(resolved.artifact_path)) {
+        throw std::invalid_argument("--qsa-indexer-dtype requires Qwen4/Flash-Next");
     }
     if (resolved.vision_adaptive_video &&
         (!resolved.enable_vision || !runtime::is_qwen4_exp_artifact(resolved.artifact_path))) {
