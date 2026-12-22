@@ -21,6 +21,9 @@
 // and at a snapshot) must continue as the sequence they were taken from.
 //
 //   NINFER_QWEN4_EXP_ARTIFACT  the model's .ninfer (required; skips without it)
+//   NINFER_QWEN4_EXP_ADA_FP8   set: admit the FP8 A8 routes on an sm_89 rank (--ada-fp8's load
+//                              policy); unset, an FP8 artifact's stored A8 permissions demote to
+//                              their A16 routes, which is the other path the load gate guards
 //   NINFER_QWEN4_EXP_FACTS     0: weights that know no facts (a synthetic checkpoint); every
 //                              check but the expected facts runs
 //   NINFER_QWEN4_EXP_DRAFTS    MTP drafts a round (default 3; 0 skips the speculative check)
@@ -35,16 +38,20 @@
 //                                   executor's prompt_step(), as the Engine feeds it: with host
 //                                   or disk experts on one device, spans of up to eight chunks,
 //                                   sixteen in an executor of one sequence
+//   NINFER_TEST_KV             the KV format, a --kv-dtype name (default bf16)
 //   NINFER_QWEN4_EXP_EXPERT_CACHE_MIB  host or disk experts: the device expert cache (default: what
 //                                      the devices have free)
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/device_buffer.h"
+#include "core/sealed_kv.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen4_exp/executor.h"
 #include "models/qwen4_exp/model.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_profile.h"
+#include "../real_test_env.h"
+#include "runtime/engine/model_instance.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -738,6 +745,151 @@ void decode_speculative(Executor& executor, const Model& model,
     }
 }
 
+// One pass of several sequences that take several tokens each: a verification and a decode step
+// leave in every column the logits a decode step of that token alone leaves. Where the executor
+// keeps a decode step's bits in no more than a decode call's columns, differences are reported
+// only.
+int check_joint_columns(const Model& model, DeviceContext& device, ExecutorOptions options,
+                        const std::vector<Prompt>& prompts, std::uint32_t rows) {
+    options.sequences     = rows;
+    options.lookup_tokens = std::max(options.lookup_tokens, 7U);
+    options.widen_lookup  = true;
+    if (rows > 8) {
+        // A card of 24 GB holds twelve states only with short contexts and their snapshots aside.
+        options.host_snapshots = true;
+        options.max_context    = 1024;
+    }
+    Executor executor(model, device, options);
+    if (executor.speculative_rows() < rows) { return 0; }
+    const bool exact = executor.exact_columns() > 8;
+    std::vector<std::uint32_t> batch(rows);
+    std::iota(batch.begin(), batch.end(), 0U);
+    std::vector<std::uint32_t> verified, kept, decoded;
+    if (rows == 4) {
+        verified = exact ? std::vector<std::uint32_t>{16, 1, 32, 15}
+                         : std::vector<std::uint32_t>{3, 1, 2, 2};
+        kept     = exact ? std::vector<std::uint32_t>{9, 1, 32, 4}
+                         : std::vector<std::uint32_t>{2, 1, 2, 1};
+        decoded =
+            exact ? std::vector<std::uint32_t>{5, 1, 8, 3} : std::vector<std::uint32_t>{1, 3, 1, 2};
+    } else {
+        // Two or three tokens a row, within 32 columns at twelve rows.
+        for (const std::uint32_t s : batch) {
+            verified.push_back(2 + (s % 4 == 3));
+            kept.push_back(1 + s % 2);
+            decoded.push_back(1 + (s % 3 == 0));
+        }
+    }
+    const auto vocabulary = static_cast<std::size_t>(model.config().vocab_size);
+    // Each sequence alone, a token a step: what it feeds and the logits after every token.
+    std::vector<SequenceSnapshot> start(rows);
+    std::vector<std::vector<int>> fed(rows);
+    std::vector<std::vector<std::vector<__nv_bfloat16>>> alone(rows);
+    for (const std::uint32_t s : batch) {
+        executor.reset(s);
+        std::vector<__nv_bfloat16> logits(vocabulary);
+        // The last prompt is the long one.
+        int token = prefill(
+            executor, model, s,
+            prompts[rows == 4 && s == 2 ? prompts.size() - 1 : s % (prompts.size() - 1)].text,
+            logits);
+        executor.snapshot(s, start[s]);
+        for (std::uint32_t i = 0; i < kept[s] + decoded[s] + 2 || i < verified[s]; ++i) {
+            fed[s].push_back(token);
+            executor.decode(std::span(&s, 1), std::span<const int>(&token, 1));
+            read_logits(executor, logits);
+            alone[s].push_back(logits);
+            token = argmax(logits, model.resources().public_token_count);
+        }
+        executor.restore(s, start[s]);
+    }
+    std::vector<std::uint32_t> at(rows, 0);
+    const auto compare = [&](const std::vector<std::uint32_t>& widths, const char* what,
+                             bool passes_shown = true) {
+        std::vector<__nv_bfloat16> logits;
+        const auto total =
+            static_cast<std::uint32_t>(std::accumulate(widths.begin(), widths.end(), 0U));
+        const ninfer::Tensor all = executor.logits(total);
+        const auto physical      = static_cast<std::size_t>(all.ne[0]);
+        logits.resize(physical * total);
+        if (cudaStreamSynchronize(executor.head_stream()) != cudaSuccess ||
+            cudaMemcpy(logits.data(), all.data, logits.size() * sizeof(__nv_bfloat16),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+            throw std::runtime_error("reading the logits failed");
+        }
+        std::size_t column = 0, differ = 0;
+        for (std::uint32_t s = 0; s < rows; ++s) {
+            for (std::uint32_t i = 0; i < widths[s]; ++i, ++column) {
+                differ += std::memcmp(logits.data() + column * physical, alone[s][at[s] + i].data(),
+                                      vocabulary * sizeof(__nv_bfloat16)) != 0;
+            }
+        }
+        const bool same = differ == 0;
+        if (same && !passes_shown) { return 0; }
+        std::cout << (same    ? "OK   "
+                      : exact ? "FAIL "
+                              : "DIFF ")
+                  << what << " of " << total << " columns of " << rows
+                  << " sequences versus their steps alone: " << differ << " columns differ\n";
+        return same || !exact ? 0 : 1;
+    };
+    const auto tokens = [&](const std::vector<std::uint32_t>& widths) {
+        std::vector<int> out;
+        for (std::uint32_t s = 0; s < rows; ++s) {
+            out.insert(out.end(), fed[s].begin() + at[s], fed[s].begin() + at[s] + widths[s]);
+        }
+        return out;
+    };
+    const auto advance = [&](const std::vector<std::uint32_t>& widths) {
+        for (std::uint32_t s = 0; s < rows; ++s) { at[s] += widths[s]; }
+    };
+    int failures = 0;
+    executor.verify(batch, tokens(verified), verified, true);
+    failures += compare(verified, "a verification");
+    executor.commit(batch, kept);
+    advance(kept);
+    executor.decode(batch, tokens(decoded), decoded);
+    failures += compare(decoded, "a decode step");
+    advance(decoded);
+    const std::vector<std::uint32_t> one(rows, 1);
+    executor.decode(batch, tokens(one));
+    failures += compare(one, "the decode step after them");
+    if (rows == 4) {
+        // A run of one sequence, as a request whose reasoning closes feeds it, alone and beside
+        // the rounds of the others, and the steps after it.
+        const std::uint32_t long_run = 2, count = exact ? 24 : 3, beside = exact ? 3 : 1;
+        const auto restart = [&] {
+            for (const std::uint32_t s : batch) { executor.restore(s, start[s]); }
+            std::fill(at.begin(), at.end(), 0U);
+        };
+        const auto steps = [&](const char* what) {
+            const std::uint32_t from = at[long_run];
+            int differ               = 0;
+            for (; differ == 0 && at[long_run] < fed[long_run].size(); ++at[long_run]) {
+                executor.decode(std::span(&long_run, 1),
+                                std::span(&fed[long_run][at[long_run]], 1));
+                differ = compare({0, 0, 1, 0}, what, false);
+            }
+            std::cout << "     " << at[long_run] - from << " steps " << what << '\n';
+            failures += differ;
+        };
+        restart();
+        executor.decode(std::span(&long_run, 1), std::span(fed[long_run]).first(count),
+                        std::span(&count, 1));
+        failures += compare({0, 0, count, 0}, "a run of one sequence");
+        at[long_run] += count;
+        steps("after the run");
+        restart();
+        const std::vector<std::uint32_t> joint{beside, 1, count, beside};
+        executor.verify(batch, tokens(joint), joint, true);
+        failures += compare(joint, "a run beside the others' drafts");
+        executor.commit(batch, joint);
+        advance(joint);
+        steps("after that run");
+    }
+    return failures;
+}
+
 // Check expected facts, fixed-profile repeats and snapshot continuation. Report plain/MTP and
 // batch-composition differences without treating another arithmetic profile as an exact oracle.
 int check_speculative(const Model& model, DeviceContext& device, ExecutorOptions options,
@@ -1061,6 +1213,8 @@ int run(const char* artifact_path) {
     const auto start   = Clock::now();
     const auto devices = device_list();
     DeviceContext device{std::span<const int>(devices)};
+    // The card's measured routes, as the Engine installs them: some widths change kernels by them.
+    runtime::install_device_route_profile_for(EngineOptions{}, device);
     const artifact::Reader reader(artifact_path);
     LoadOptions load;
     load.artifact       = artifact_path;
@@ -1078,6 +1232,11 @@ int run(const char* artifact_path) {
     const std::uint32_t dflash2_drafts =
         dflash2_env != nullptr ? static_cast<std::uint32_t>(std::stoul(dflash2_env)) : 7;
     load.dflash2 = dflash2_drafts > 0 && reader.directory().components.contains("dflash2");
+    const char* ada_env = std::getenv("NINFER_QWEN4_EXP_ADA_FP8");
+    load.ada_fp8 = ada_env != nullptr && ada_env[0] != '\0';
+    std::cout << (load.ada_fp8 ? "FP8 A8 routes admitted on sm_89 ranks (--ada-fp8)"
+                               : "FP8 A8 permissions demote to A16 (no --ada-fp8)")
+              << '\n';
     auto model = load_model(reader, load, device);
     device.synchronize();
     const auto loaded = Clock::now();
@@ -1090,6 +1249,7 @@ int run(const char* artifact_path) {
 
     ExecutorOptions options;
     options.max_context   = 8192;
+    options.kv_cache      = test::kv_from_env();
     const char* chunk     = std::getenv("NINFER_QWEN4_EXP_PREFILL_CHUNK");
     options.prefill_chunk = chunk != nullptr ? static_cast<std::uint32_t>(std::stoul(chunk)) : 512;
     if (const char* cache = std::getenv("NINFER_QWEN4_EXP_EXPERT_CACHE_MIB")) {
@@ -1171,6 +1331,11 @@ int run(const char* artifact_path) {
         failures += check_prompt_cut(*model, device, speculative, "MTP");
         failures += check_kv_only(*model, device, speculative, "MTP");
         failures += check_speculative(*model, device, speculative, prompts, replayed);
+        failures += check_joint_columns(*model, device, speculative, prompts, 4);
+        speculative.kv_cache = KvCacheStorage::Int8Group64;
+        failures += check_joint_columns(*model, device, speculative, prompts, 4);
+        speculative.kv_cache = options.kv_cache;
+        failures += check_joint_columns(*model, device, speculative, prompts, 12);
     } else {
         std::cout << "speculative decoding: not checked (no MTP block, or no drafts)\n";
     }
@@ -1206,10 +1371,6 @@ int run(const char* artifact_path) {
         // device pool a streamed layer, one store of the context of fewer sequences, and both. The
         // tokens are those of their own state, three sequences decoding in turn and batched, and
         // a restore.
-        ExecutorOptions own = options;
-        own.sequences       = 3;
-        own.kv_resident     = 2048;
-        const auto alone    = generate(*model, device, own, prompts, failures);
         const auto check    = [&](ExecutorOptions shared, const char* what,
                                const std::vector<std::vector<int>>& expected) {
             std::cout << what << ":\n";
@@ -1222,14 +1383,21 @@ int run(const char* artifact_path) {
             }
             failures += check_batch_and_snapshot(*model, device, shared);
         };
-        ExecutorOptions pool    = own;
-        pool.kv_resident_shared = true;
-        check(pool, "streamed KV, one shared pool", alone);
-        ExecutorOptions store  = own;
-        store.context_capacity = own.max_context;
-        check(store, "streamed KV, one shared context store", alone);
-        store.kv_resident_shared = true;
-        check(store, "streamed KV, one shared pool and context store", alone);
+        // A sealed KV cache does not stream.
+        if (!kv_storage_sealed(options.kv_cache)) {
+            ExecutorOptions own     = options;
+            own.sequences           = 3;
+            own.kv_resident         = 2048;
+            const auto alone        = generate(*model, device, own, prompts, failures);
+            ExecutorOptions pool    = own;
+            pool.kv_resident_shared = true;
+            check(pool, "streamed KV, one shared pool", alone);
+            ExecutorOptions store  = own;
+            store.context_capacity = own.max_context;
+            check(store, "streamed KV, one shared context store", alone);
+            store.kv_resident_shared = true;
+            check(store, "streamed KV, one shared pool and context store", alone);
+        }
         ExecutorOptions resident  = options;
         resident.sequences        = 3;
         const auto device_kv      = generate(*model, device, resident, prompts, failures);

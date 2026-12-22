@@ -31,6 +31,7 @@ enum class PrefillTail : std::uint8_t;
 enum class LoopKvCache : std::uint8_t;
 enum class LoopCdReference : std::uint8_t;
 enum class LoopCdMode : std::uint8_t;
+enum class LoopScope : std::uint8_t;
 struct LoopDepthOptions;
 
 // ninfer/kv_cache_storage.h
@@ -68,7 +69,11 @@ struct HybridExpertOptions;
 struct NgramTableOptions;
 struct DeviceMemoryCeiling;
 struct EngineMemoryBudget;
+enum class QsaIndexerDtype : std::uint8_t;
 struct EngineOptions;
+enum class ArtifactKind : std::uint8_t;
+enum class ArtifactTableKind : std::uint8_t;
+struct ArtifactInspection;
 struct DeviceMemoryEstimate;
 struct HostMemoryEstimate;
 struct TransitionMemoryEstimate;

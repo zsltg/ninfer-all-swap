@@ -4,9 +4,13 @@
 // allocations for transfers and for kernels that read them in place.
 
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <stdexcept>
 
 namespace ninfer {
+
+class HostPages;
 
 // CUDA refused to pin host memory for want of it (cudaErrorMemoryAllocation from cudaHostAlloc).
 // The refusal leaves no error behind for later checks of the thread's last CUDA error, so a caller
@@ -15,6 +19,9 @@ class HostMemoryExhausted : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
+
+// The bytes this process holds in PinnedHostBuffers and HostMemoryRegistrations now.
+[[nodiscard]] std::uint64_t pinned_host_bytes() noexcept;
 
 class PinnedHostBuffer {
 public:
@@ -30,8 +37,11 @@ public:
     std::size_t size() const noexcept;
 
 private:
+    void release() noexcept;
+
     void* data_       = nullptr;
     std::size_t size_ = 0;
+    std::unique_ptr<HostPages> pages_; // set when the buffer pinned through HostPages
 };
 
 // Registers an existing host allocation without moving its bytes. The allocation must outlive
@@ -46,7 +56,8 @@ public:
     HostMemoryRegistration& operator=(const HostMemoryRegistration&) = delete;
 
 private:
-    void* data_ = nullptr;
+    void* data_        = nullptr;
+    std::size_t bytes_ = 0;
 };
 
 } // namespace ninfer

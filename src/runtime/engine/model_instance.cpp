@@ -26,6 +26,7 @@
 #include "models/qwen3_5/measurement.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/pinned_block.h"
+#include "runtime/engine/weight_values.h"
 #include "runtime/contract/rope_scaling.h"
 
 #include <algorithm>
@@ -254,7 +255,12 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
                (options.loop_depth.cd_omega ? std::to_string(*options.loop_depth.cd_omega)
                                             : std::string("auto")) +
                "," + std::to_string(static_cast<int>(options.loop_depth.cd_reference)) + "," +
-               std::to_string(static_cast<int>(options.loop_depth.cd_mode));
+               std::to_string(static_cast<int>(options.loop_depth.cd_mode)) + "," +
+               (options.loop_depth.halt_threshold
+                    ? std::to_string(*options.loop_depth.halt_threshold)
+                    : std::string("auto")) +
+               (options.loop_depth.early_exit ? ",exit" : "") +
+               (options.loop_depth.scope == LoopScope::Thinking ? ",think" : "");
     }
     return out;
 }
@@ -669,8 +675,8 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
     const std::filesystem::path path = options.device_profile_path.empty()
                                            ? default_device_profile_path()
                                            : options.device_profile_path;
-    const std::string& route_catalog =
-        calibration::calibration_route_catalog_digest(ops::device_tier(device));
+    const std::string& route_catalog = calibration::calibration_route_catalog_digest(
+        ops::device_tier(device), props.major * 10 + props.minor);
     std::optional<ops::DeviceRouteProfile> profile;
     if (!calibrate) {
         try {
@@ -849,7 +855,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
     const auto retained_reader =
-        std::make_shared<artifact::Reader>(options.artifact_path, overlays);
+        std::make_shared<artifact::Reader>(options.artifact_path, overlays, weight_values(options));
     const artifact::Reader& reader = *retained_reader;
     inspect.complete();
     // An automatic draft head is the artifact's optimized proposal head when it stores one: it
@@ -957,7 +963,9 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             artifact::MaterializeOptions{
                 .suspendable       = options.suspend.enabled,
                 .retained_reader   = options.suspend.enabled ? retained_reader : nullptr,
-                .files_after_bytes = options.hybrid_experts.host_bytes});
+                .files_after_bytes  = options.hybrid_experts.host_bytes,
+                .later_pins_bytes   = models::expert_pinning(options).later_pins_bytes,
+                .locked_after_bytes = options.hybrid_experts.locked_bytes});
         device.synchronize();
         // An automatic Host budget is sized now that the weights are in place, from what the host
         // still has; the media caches grow after startup, so they are reserved too.
@@ -1246,11 +1254,15 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         if (options.kv_host_tier.automatic) {
             // Pinned host memory left once the hybrid cache's Host tier and the media caches
             // have theirs, less the headroom every pinned allocation keeps.
-            const std::optional<std::uint64_t> available = available_host_memory_bytes();
+            std::optional<std::uint64_t> available = available_host_memory_bytes();
             if (!available) {
                 throw std::runtime_error(
                     "--kv-host-mib auto needs the host's available memory, which this platform "
                     "does not report; give the tier in MiB");
+            }
+            // Windows and WSL2 charge the tier to every GPU's shared memory segment.
+            if (const auto pinnable = pinnable_host_memory_bytes(device)) {
+                available = std::min(*available, *pinnable);
             }
             std::uint64_t taken = artifact::kPinnedHeadroomBytes +
                                   options.context_cache.host_cache_budget_bytes.value_or(0) +
@@ -1324,14 +1336,11 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         // The routing profile given, else the one recorded on this family's release.
         models::qwen3_5::execution::NativeExpertProfile profile;
         const auto widths = models::qwen3_5::execution::NativeExpertRuntime::widths(*instance->model);
-        if (!options.hybrid_experts.routing_profile.empty()) {
-            profile.counts = models::read_expert_profile(options.hybrid_experts.routing_profile,
-                                                         instance->model->info().artifact_id, widths);
-        } else {
-            profile.counts = models::builtin_expert_profile("qwen3.5-moe", widths);
-        }
+        profile.counts = models::expert_profile(options.hybrid_experts.routing_profile,
+                                                instance->model->info().base_artifact_id, "qwen3.5-moe",
+                                                widths, instance->model->info().expert_counts);
         profile.record   = options.hybrid_experts.record_profile;
-        profile.artifact = instance->model->info().artifact_id;
+        profile.artifact = instance->model->info().base_artifact_id;
         experts          = std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
             *instance->model, device, reserved, effective_expert_cache, std::move(profile),
             models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
@@ -1390,7 +1399,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     instance->program = models::qwen3_5::create_program(
         instance->parameters, std::move(sequence), device, options.startup_observer,
-        std::move(experts), instance->steering.get());
+        std::move(experts), instance->steering.get(),
+        {instance->frontend.vision_embedding_cache(), options});
     if (const std::string routes = instance->program->tensor_parallel_routes(); !routes.empty()) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "%s",
                            routes.c_str());
@@ -1432,8 +1442,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     const auto& stats = instance->model->storage_stats();
     if (stats.files_bytes > 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "host experts: %.0f MiB pinned, %.0f MiB read from the artifact's files%s",
-                           double(stats.pinned_bytes) / 1048576, double(stats.files_bytes) / 1048576,
+                           "host experts: %.0f MiB pinned, %.0f MiB outside the pinned block%s",
+                           double(stats.pinned_or_files_bytes) / 1048576, double(stats.files_bytes) / 1048576,
                            pinned_block_end_note(stats).c_str());
     }
     LoadSummary summary;

@@ -101,6 +101,14 @@ struct ParsedToolCallOutput {
 build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool enabled,
                                 std::string_view forced_tool_name = {});
 
+// The declared tool a generated name means. Models trained on namespaced functions write
+// `functions.bash`, `bash.bash` or `bash.exec` for a declared `bash`: a name no tool declares is the
+// one declared tool whose name is what precedes its first dot or follows its last one. A declared
+// name, and a name that fits no tool or several, comes back as it is. The result views `name` or
+// `contract`.
+[[nodiscard]] std::string_view declared_tool_name(std::string_view name,
+                                                  const ToolCallOutputContract& contract);
+
 // A call whose arguments came as untyped text, (name, value) pairs in order (Qwen's syntax and
 // Flint's), with each value read by its declared parameter's types; a mismatch or an undeclared
 // parameter is counted in `diagnostics` and kept.
@@ -131,6 +139,15 @@ forced_tool(const ToolCallOutputContract& contract);
 // structural-tag format. A strict tool's schema that strict arguments cannot honor (unsupported,
 // or uniqueItems, which only the final-response path enforces) throws std::invalid_argument.
 [[nodiscard]] std::string tool_call_text_format(const ToolCallOutputContract& contract);
+
+// For a constrained response that starts in thinking. A model can open a call without closing its
+// thinking: the call then ends the thinking. The first format is the thinking up to its close
+// marker or `call`, the family's call opener (empty without tools); the second a whole response
+// whose thinking ends at a call: that text, then nothing but `calls`, the family's
+// *_structured_tool_call_format.
+[[nodiscard]] std::string open_reasoning_format(std::string_view close, std::string_view call);
+[[nodiscard]] std::string calls_ending_reasoning_format(const std::string& reasoning,
+                                                        const std::string& calls);
 
 // `code` is the Markdown code state of the text before `text`: a marker inside code is skipped.
 [[nodiscard]] ParsedToolCallOutput

@@ -12,12 +12,12 @@
 #include "models/expert_profile.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/processor.h"
+#include "models/qwen3_5/program/vision_embedding_key.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/logprob_topk.h"
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
-#include "ninfer/ops/target_logprobs.h"
 #include "runtime/contract/draft_sampling.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/grammar_masks.h"
@@ -28,14 +28,20 @@
 #include "runtime/engine/context_image_store.h"
 #include "runtime/engine/session_slots.h"
 #include "runtime/engine/diagnostics.h"
+#include "runtime/engine/numerical_failure.h"
 #include "runtime/engine/worker_fault.h"
 #include "runtime/engine/worker_recovery.h"
 #include "runtime/engine/effective_thinking_budget.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/host_memory.h"
+#include "runtime/engine/kv_page_pool.h"
+#include "runtime/engine/shared_context.h"
 #include "runtime/engine/pinned_block.h"
+#include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/prompt_scores.h"
+#include "runtime/engine/weight_values.h"
 #include "text/structured_output.h"
 
 #include <cuda_bf16.h>
@@ -192,7 +198,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                                     "over several with --tensor-parallel");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path);
+    const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
     inspect.complete();
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
@@ -209,7 +215,9 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                                      .assistant = mtp,
                                      .vision    = vision,
                                      .experts   = options.expert_residency,
-                                     .expert_host_bytes = options.hybrid_experts.host_bytes};
+                                     .expert_host_bytes = options.hybrid_experts.host_bytes,
+                                     .expert_locked_bytes = options.hybrid_experts.locked_bytes,
+                                     .expert_pinning = models::expert_pinning(options)};
     if (dspine) { load.dspine = speculative.draft_model; }
     if (dflash) { load.dflash = spec; }
     // Expert parallelism: the routed experts divided over the devices, everything else on the
@@ -225,8 +233,9 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
             const auto config = models::gemma4::parse_text_config(
                 reader.directory().component("text").config);
             const std::vector<std::size_t> widths(config.num_hidden_layers, std::size_t(config.num_experts));
-            load.expert_counts = models::placement_profile(hybrid.routing_profile,
-                                                           reader.artifact_id(), "gemma4", widths);
+            load.expert_counts =
+                models::placement_profile(hybrid.routing_profile, reader.base_artifact_id(), "gemma4",
+                                          widths, reader.directory().expert_counts);
         }
     }
     auto model = models::gemma4::load_model(reader, load, device, &options.startup_observer);
@@ -267,6 +276,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     executor.lookup_tokens = lookup_drafts;
     executor.dspine        = block;
     executor.kv_cache      = options.kv_cache;
+    executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.expert_cache_bytes =
         options.expert_cache_bytes
             ? options.expert_cache_bytes
@@ -290,12 +300,9 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     if (options.expert_residency != ExpertResidency::Device) {
         const std::vector<std::size_t> widths(model->expert_banks().size(),
                                               std::size_t(model->config().num_experts));
-        if (!hybrid.routing_profile.empty()) {
-            executor.expert_profile = models::read_expert_profile(hybrid.routing_profile,
-                                                                  model->info().artifact_id, widths);
-        } else {
-            executor.expert_profile = models::builtin_expert_profile("gemma4", widths);
-        }
+        executor.expert_profile =
+            models::expert_profile(hybrid.routing_profile, model->info().base_artifact_id, "gemma4",
+                                   widths, model->info().expert_counts);
     }
     // Causal scoring keeps no context between requests.
     executor.checkpoints   = options.context_cache.enabled &&
@@ -311,15 +318,31 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     // their prompt steps are spans of several chunks run block by block (Executor::prompt_step),
     // each chunk computing the bits it would alone. A device without room for that chunk's
     // workspace (a 16 GB card) takes the widest of 1024 and 512 that fits.
-    for (const std::uint32_t chunk : {2048u, 1024u, 512u}) {
-        executor.prefill_chunk = chunk;
-        try {
-            instance->executor =
-                std::make_unique<models::gemma4::Executor>(*model, device, executor);
-            break;
-        } catch (const models::gemma4::InsufficientMemory&) {
-            if (chunk == 512) { throw; }
+    // Where the sequences' growing value planes do not all reach max_context even at the narrowest
+    // chunk, they share the room there is (ExecutorOptions::share_context): a request waits for the
+    // rows of its prompt and output. Drafts the Engine chose go first (Engine::construct); a KV page
+    // pool (--kv-page-budget) takes the place of the growing caches.
+    const bool chosen_drafts =
+        options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
+    std::string unshared;
+    for (executor.share_context = false;; executor.share_context = true) {
+        for (const std::uint32_t chunk : {2048u, 1024u, 512u}) {
+            executor.prefill_chunk = chunk;
+            try {
+                instance->executor =
+                    std::make_unique<models::gemma4::Executor>(*model, device, executor);
+                break;
+            } catch (const models::gemma4::InsufficientMemory& error) {
+                if (chunk != 512) { continue; }
+                if (executor.share_context || chosen_drafts || executor.sequences < 2 ||
+                    model->expert_banks().empty() || executor.expert_cache_bytes ||
+                    executor.kv_page_budget_bytes) {
+                    throw;
+                }
+                unshared = error.what();
+            }
         }
+        if (instance->executor) { break; }
     }
     if (vision == models::gemma4::VisionPlacement::Host) {
         instance->cpu_vision = std::make_unique<models::gemma4::CpuVisionTower>(*model);
@@ -348,6 +371,14 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                            ? " at most, growing with the sequences beside an elastic expert cache"
                            : "",
                        double(instance->executor->memory().workspace_bytes) / 1048576.0);
+    if (instance->executor->shared_bytes()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "Gemma 4: %u sequences of %u positions do not fit (%s); they share the "
+                           "full-attention caches of %u positions, and a request waits for the "
+                           "rows of its prompt and output",
+                           executor.sequences, executor.max_context, unshared.c_str(),
+                           instance->executor->shared_positions());
+    }
     if (model->expert_parallel()) {
         publish_diagnostic(
             options.diagnostic_observer, DiagnosticLevel::Info,
@@ -370,12 +401,14 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
             double(memory.pinned_bytes) / 1048576, double(model->expert_pinned_bytes()) / 1048576,
             double(model->expert_file_bytes()) / 1048576, pinned_end.c_str());
         const auto cpu = instance->executor->expert_cpu_description();
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
             "Gemma 4: missing experts %s; cache seeded %s",
             cpu.empty() ? "copied to the GPU"
-                        : ("split between copies and " + cpu + (hybrid.dma_share
-                               ? " (fixed share)" : " (by measured speeds)")).c_str(),
-            executor.expert_profile ? (hybrid.routing_profile.empty() ? "from the built-in profile"
+                        : ("split between copies and " + cpu +
+                           (hybrid.dma_share ? " (fixed share)" : " (by measured speeds)"))
+                              .c_str(),
+            executor.expert_profile ? (hybrid.routing_profile.empty() ? "from the model profile"
                                                                       : "from --expert-profile")
                                     : "by the first requests");
     }
@@ -523,6 +556,10 @@ struct Gemma4Core::Request {
     GenerationResult result;
     std::string content, reasoning;
     std::vector<TokenLogprob> content_logprobs;
+    // ExecutionOptions::prompt_logprobs: the prompt tokens' records, filled step by step as
+    // the prompt runs (score_prompt).
+    bool scores_prompt = false;
+    std::vector<TokenLogprob> prompt_logprobs;
 
     std::uint32_t anchor_at = 0;
     bool reusable           = true;
@@ -650,6 +687,7 @@ struct Gemma4Core::Impl {
     const std::chrono::milliseconds pending_timeout;
     const std::uint32_t domain;
     const bool structured_output;
+    const models::qwen3_5::VisionEmbeddings encoded_media;
     const bool reuse_prefixes;
     const std::uint32_t drafts;       // the drafter's drafts a round; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
@@ -728,6 +766,8 @@ struct Gemma4Core::Impl {
     DeviceBuffer readout_ids, readout_values;
     std::unique_ptr<PinnedHostBuffer> host_readout;
     std::unique_ptr<PinnedHostBuffer> host_mask, host_sample, host_logprobs;
+    // EngineOptions::prompt_logprobs: a scored prompt's steps, a column per token.
+    std::optional<runtime::PromptScores> prompt_scores;
     std::unique_ptr<WorkspaceArena> sample_workspace;
     // A speculative round's acceptance, a row per verified sequence: its drafts, the verification's
     // greedy targets, the live draft count and the tokens fed before the round, and the licensed
@@ -745,6 +785,7 @@ struct Gemma4Core::Impl {
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
+          encoded_media(i.frontend.vision_embedding_cache(), options),
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
@@ -754,8 +795,7 @@ struct Gemma4Core::Impl {
                  options.speculative.backend == SpeculativeBackend::DSpark),
           backend(options.speculative.backend),
           draft_floor(options.speculative.draft_min_p.value_or(0.0F)),
-          diagnostics(options.diagnostic_observer),
-          slots(i.executor->options().sequences),
+          diagnostics(options.diagnostic_observer), slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
@@ -840,6 +880,11 @@ struct Gemma4Core::Impl {
         const std::int32_t enabled = 1;
         CUDA_CHECK(ninfer::copy_and_wait(logprob_flag.p, &enabled, sizeof(enabled),
                                          cudaMemcpyHostToDevice));
+        if (options.prompt_logprobs) {
+            prompt_scores.emplace(std::min(models::gemma4::Executor::kMaxLogitRows,
+                                           i.executor->options().prefill_chunk),
+                                  static_cast<std::int32_t>(domain));
+        }
         bf16_neg_mask = DeviceBuffer(sizeof(std::uint16_t));
         const std::uint16_t kBf16NegLarge = 0xC600U;
         CUDA_CHECK(ninfer::copy_and_wait(bf16_neg_mask.p, &kBf16NegLarge, sizeof(kBf16NegLarge),
@@ -1183,17 +1228,13 @@ struct Gemma4Core::Impl {
     // its prompt wrong or resumed from a wrong prefix, and no later logits have vouched for the
     // images it stored on the way: every stored prefix of its prompt goes, so the same prompt
     // computes again. Later the prompt's logits were finite, and its images stay.
-    [[noreturn]] void throw_numerical_failure(const Request& r) {
-        const std::string where =
-            r.generated.empty() ? std::string("at the end of the prompt")
-                                : "after " + std::to_string(r.generated.size()) + " generated tokens";
+    [[noreturn]] void throw_numerical_failure(const Request& r, TokenId token) {
         if (r.generated.empty()) { drop_stored_prefixes(r); }
-        publish_diagnostic(diagnostics, DiagnosticLevel::Error,
-                           "request %llu: non-finite logits or a token outside the vocabulary %s - "
-                           "ending the request",
-                           static_cast<unsigned long long>(r.id), where.c_str());
-        throw RequestError(RequestErrorKind::NumericalFailure,
-                           "the model produced non-finite logits " + where);
+        const auto index = r.branch_results.size();
+        const bool reading = r.branches && index < r.branches->size();
+        const auto prompt = r.prompt_tokens.size() + (reading ? (*r.branches)[index].tokens.size() : 0);
+        fail_sample(diagnostics, r.id, token == ops::kSamplerNonFiniteToken, r.generated.size(),
+                    numerical_prompt_context(prompt, r.reused, r.reuse_path, reading ? index + 1 : 0));
     }
 
     void fail(const std::shared_ptr<Request>& request, std::exception_ptr error) {
@@ -1201,6 +1242,7 @@ struct Gemma4Core::Impl {
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
             slot.request = nullptr;
+            if (instance.executor->paged_kv()) { instance.executor->reset(request->slot); }
             slot.fed.clear();
             slot.anchor.clear();
             slot.media.clear();
@@ -1420,7 +1462,19 @@ struct Gemma4Core::Impl {
     // false when the store no longer holds it.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                        const std::vector<MediaMark>& media) {
+        auto& executor = *instance.executor;
+        const auto n   = static_cast<std::uint32_t>(tokens.size());
+        if (!context_fits(s, n)) {
+            throw std::invalid_argument(std::string(executor.paged_kv()
+                                                        ? "the KV page pool"
+                                                        : "the shared attention caches") +
+                                        " has no room for the session beside the running requests");
+        }
+        hold_context(s, n);
         if (!restore_stored(s, tokens, media)) { return false; }
+        if (executor.paged_kv()) {
+            executor.trim_pages(s, static_cast<std::uint32_t>(tokens.size()));
+        }
         Slot& slot = slots[s];
         slot.fed   = tokens;
         slot.media = media;
@@ -1434,6 +1488,45 @@ struct Gemma4Core::Impl {
     void clear_session(std::uint32_t s) {
         instance.executor->reset(s);
         forget(slots[s]);
+    }
+
+    // Idle sequence `s` gives its KV pages back, what it holds going to the store first.
+    void release(std::uint32_t s) {
+        if (reuse_prefixes) { retire(s); }
+        clear_session(s);
+    }
+
+    // The positions request `r` can write (runtime/engine/kv_page_pool.h).
+    [[nodiscard]] std::uint32_t grant(const Request& r) const {
+        return runtime::kv_page_grant(static_cast<std::uint32_t>(r.prompt_tokens.size()),
+                                      r.options.execution.requested_output_tokens, max_context,
+                                      verify_drafts);
+    }
+
+    // The sequences may share their attention caches' room: the pages of a KV page pool
+    // (--kv-page-budget, runtime/engine/kv_page_pool.h), or the full blocks' growing value planes
+    // beside an elastic expert cache (Executor::shared_bytes, runtime/engine/shared_context.h). A
+    // request holds the rows of its grant while it runs, and an idle sequence keeps its rows until a
+    // grant needs them. Whether sequence `s` can hold `positions` beside the running requests'
+    // grants, the idle sequences giving theirs back; always true where nothing is shared.
+    [[nodiscard]] bool context_fits(std::uint32_t s, std::uint32_t positions) const {
+        const auto& executor = *instance.executor;
+        if (executor.paged_kv()) { return runtime::kv_pages_fit(executor, slots, s, positions); }
+        return runtime::shared_context_fits(executor, slots, s, positions,
+                                            [&](const Request& q) { return grant(q); });
+    }
+
+    // Gives sequence `s` room for its first `positions` positions, taking it from the idle
+    // sequences, the least recently used first: what each holds goes to the store before its rows.
+    void hold_context(std::uint32_t s, std::uint32_t positions) {
+        auto& executor  = *instance.executor;
+        const auto give = [&](std::uint32_t i) { release(i); };
+        if (executor.paged_kv()) {
+            runtime::grant_kv_pages(executor, slots, s, positions, give);
+            return;
+        }
+        runtime::hold_shared_context(executor, slots, s, positions,
+                                     [&](const Request& q) { return grant(q); }, give);
     }
 
     static void forget(Slot& slot) {
@@ -1480,6 +1573,10 @@ struct Gemma4Core::Impl {
                     }
                 }
                 if (!best) { return moved; }
+                if (Clock::now() <= pending.front()->deadline &&
+                    !context_fits(*best, grant(*pending.front()))) {
+                    return moved;
+                }
                 request = std::move(pending.front());
                 pending.pop_front();
                 moved = true;
@@ -1507,6 +1604,7 @@ struct Gemma4Core::Impl {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                "prepared prompt exceeds Engine max_context");
         }
+        hold_context(s, grant(r));
         r.admitted           = Clock::now();
         // Resume from the sequence's live state when the prompt continues it, else from its
         // checkpoint at the end of its last prompt when the prompt continues that, else from the
@@ -1561,12 +1659,15 @@ struct Gemma4Core::Impl {
         }
         if (reused == 0) {
             if (reuse_prefixes) { retire(s); }
-            executor.reset(s);
+            executor.reset(s, /*keep_pages=*/executor.paged_kv());
             slot.fed.clear();
             slot.anchor.clear();
             slot.media.clear();
             slot.anchor_media.clear();
         }
+        // retire() and restore_stored() have read the former prefix: what the grant does not
+        // cover goes back.
+        if (executor.paged_kv()) { executor.trim_pages(s, grant(r)); }
         slot.request    = request;
         slot.last_used  = ++use_clock;
         slot.disposable = r.disposable;
@@ -1650,6 +1751,8 @@ struct Gemma4Core::Impl {
             return static_cast<std::uint32_t>(
                 std::min<std::size_t>(left, instance.executor->options().prefill_chunk));
         }
+        // A scored prompt keeps no state on the way, and each of its steps' columns is a record.
+        if (r.scores_prompt) { return std::min(prompt_scores->columns(), prompt_n - r.prefilled); }
         std::uint32_t until = prefill_state_at(r);
         const std::uint32_t chunk = instance.executor->options().prefill_chunk;
         std::uint32_t step        = instance.executor->prompt_step();
@@ -1668,33 +1771,45 @@ struct Gemma4Core::Impl {
     }
 
     // The media units of prompt tokens [begin, end), item by item, consecutive units of an item
-    // together; each lies whole in the range. With the CPU tower their soft tokens are computed
-    // here, into `host`, which must outlive the forward pass.
-    std::vector<models::gemma4::ChunkMedia> chunk_media(Request& r, std::uint32_t begin,
-                                                        std::uint32_t end,
-                                                        std::vector<std::vector<std::uint16_t>>& host) {
+    // together; each lies whole in the range. A unit whose soft tokens the cache holds carries
+    // them; the CPU tower computes the others' here. `host` keeps both and must outlive the forward
+    // pass.
+    std::vector<models::gemma4::ChunkMedia>
+    chunk_media(Request& r, std::uint32_t begin, std::uint32_t end,
+                std::vector<runtime::VisionEmbeddingLease>& host) {
         std::vector<models::gemma4::ChunkMedia> out;
         if (r.media.empty()) { return out; }
         const auto& data = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
         const auto& vc   = *instance.model->vision_config();
         const std::size_t features = vc.patch_features();
+        const std::size_t hidden   = instance.model->config().hidden_size;
         for (std::size_t i = 0; i < data.vision_items.size(); ++i) {
             const auto& item  = data.vision_items[i];
             const int gw = item.grid.width, gh = item.grid.height;
-            const std::size_t per_unit = std::size_t(gw) * gh;
-            const auto patches         = data.media_payloads.at(i)->span();
+            const std::size_t unit_values = std::size_t(gw) * gh * features;
+            const auto& payload           = *data.media_payloads.at(i);
             std::optional<models::gemma4::ChunkMedia> run;
             std::size_t first_unit = 0;
             const auto flush = [&] {
                 if (!run) { return; }
                 const std::size_t units = run->rows.size();
-                run->patches = patches.subspan(first_unit * per_unit * features,
-                                               units * per_unit * features);
+                run->patches =
+                    payload.span().subspan(first_unit * unit_values, units * unit_values);
                 if (instance.cpu_vision) {
-                    const auto start = Clock::now();
-                    host.push_back(instance.cpu_vision->encode(run->patches, int(units), gw, gh));
+                    const auto start  = Clock::now();
+                    const auto tokens = std::make_shared<const std::vector<std::uint16_t>>(
+                        instance.cpu_vision->encode(run->patches, int(units), gw, gh));
                     r.vision_seconds += seconds(start, Clock::now());
-                    run->embeddings = host.back();
+                    const std::size_t each = tokens->size() / units;
+                    for (std::size_t u = 0; encoded_media.cache && u < units; ++u) {
+                        if (run->keys[u].elements() != each) { continue; }
+                        encoded_media.cache->capture(
+                            run->keys[u], [&](std::span<std::uint16_t> unit) {
+                                std::copy_n(tokens->data() + u * each, each, unit.data());
+                            });
+                    }
+                    host.push_back({{tokens, tokens->data()}, tokens->size()});
+                    run->embeddings = host.back().span();
                     run->patches    = {};
                 }
                 out.push_back(std::move(*run));
@@ -1710,13 +1825,26 @@ struct Gemma4Core::Impl {
                     flush();
                     continue;
                 }
+                const auto row = static_cast<std::uint32_t>(span.begin - begin);
+                const runtime::VisionEmbeddingKey key =
+                    encoded_media.key(item, payload, unit * unit_values, span.count, hidden);
+                if (key.elements() != 0) {
+                    if (auto kept = encoded_media.cache->lookup(key)) {
+                        flush();
+                        out.push_back(
+                            {.grid_w = gw, .grid_h = gh, .embeddings = kept.span(), .rows = {row}});
+                        host.push_back(std::move(kept));
+                        continue;
+                    }
+                }
                 if (!run) {
                     run.emplace();
                     run->grid_w = gw;
                     run->grid_h = gh;
                     first_unit  = unit;
                 }
-                run->rows.push_back(static_cast<std::uint32_t>(span.begin - begin));
+                run->rows.push_back(row);
+                run->keys.push_back(key);
             }
             flush();
         }
@@ -1893,7 +2021,8 @@ struct Gemma4Core::Impl {
             if (token < 0 || std::uint32_t(token) >= domain) {
                 // Non-finite logits (the sampler's marker) or an id outside the vocabulary: the
                 // row's request ends where it takes the token (throw_numerical_failure).
-                out[b] = ops::kSamplerNonFiniteToken;
+                // Keep invalid IDs distinct from the sampler's non-finite marker.
+                out[b] = token == ops::kSamplerNonFiniteToken ? token : kInvalidSampleId;
                 continue;
             }
             out[b] = token;
@@ -1936,7 +2065,7 @@ struct Gemma4Core::Impl {
     // --expert-profile-out: every route since warm-up, rewritten at each request boundary.
     void save_expert_profile() {
         if (instance.record_profile.empty()) { return; }
-        models::write_expert_profile(instance.record_profile, instance.model->info().artifact_id,
+        models::write_expert_profile(instance.record_profile, instance.model->info().base_artifact_id,
                                      instance.executor->expert_totals());
     }
 
@@ -1952,6 +2081,7 @@ struct Gemma4Core::Impl {
             result.reasoning        = std::move(r.reasoning);
             result.content_logprobs = std::move(r.content_logprobs);
         }
+        result.prompt_logprobs = std::move(r.prompt_logprobs);
         const auto now = Clock::now();
         if (r.first_token == Clock::time_point{}) { r.first_token = r.last_token = now; }
         if (r.prefill_end == Clock::time_point{}) { r.prefill_end = now; }
@@ -1979,6 +2109,10 @@ struct Gemma4Core::Impl {
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
         Slot& held = slots.at(r.slot);
         if (reuse_prefixes && !r.reusable) { forget(held); }
+        if (instance.executor->paged_kv()) {
+            instance.executor->trim_pages(
+                r.slot, static_cast<std::uint32_t>(std::max(held.fed.size(), held.anchor.size())));
+        }
         held.request = nullptr;
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {
@@ -2070,21 +2204,57 @@ struct Gemma4Core::Impl {
         auto& executor      = *instance.executor;
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         const auto chunk    = std::span<const TokenId>(r.prompt_tokens).subspan(r.prefilled, n);
-        std::vector<std::vector<std::uint16_t>> host_embeddings;
+        if (r.scores_prompt) {
+            // Every token of a scored prompt's step leaves its logits; the last one's at the
+            // prompt's end draw the first token as an ordinary prompt's single column does.
+            executor.forward(r.slot, chunk, n);
+            NINFER_CUDA_STAGE("prefill");
+            score_prompt(r, n);
+            end_prefill(request, n, n - 1, n);
+            return;
+        }
+        std::vector<runtime::VisionEmbeddingLease> host_embeddings;
         const auto media = chunk_media(r, r.prefilled, r.prefilled + n, host_embeddings);
         // A chunk before the prompt's end leaves no logits: its last block only writes its keys
         // and values.
         executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U, media,
-                         prefill_state_at(r));
-        if (!media.empty() && !instance.cpu_vision) {
+                         prefill_state_at(r), encoded_media.cache);
+        NINFER_CUDA_STAGE("prefill");
+        if (std::any_of(media.begin(), media.end(),
+                        [](const auto& item) { return item.embeddings.empty(); })) {
             r.vision_seconds += executor.last_media_seconds();
         }
         end_prefill(request, n, 0, 1);
     }
 
-    // A prompt without branches or media, whose step may share a pass with other prompts'.
+    // The records of the prompt tokens that the `n` logits columns of a scored prompt's step
+    // predict, before end_prefill() counts the step: column j predicts token r.prefilled + j + 1
+    // (PromptScores). The last column of the prompt's last step predicts the first generated
+    // token, which finish_prompt() draws.
+    void score_prompt(Request& r, std::uint32_t n) {
+        auto& executor             = *instance.executor;
+        const std::size_t prompt_n = r.prompt_tokens.size();
+        std::vector<runtime::RawTokenLogprob> raw;
+        if (r.prefilled == 0) {
+            r.prompt_logprobs.reserve(prompt_n);
+            raw.push_back(runtime::PromptScores::first(r.prompt_tokens.front()));
+        }
+        if (const std::size_t scored = std::min<std::size_t>(n, prompt_n - r.prefilled - 1)) {
+            prompt_scores->read(executor.logits(n),
+                                std::span<const TokenId>(r.prompt_tokens)
+                                    .subspan(r.prefilled + 1, scored),
+                                executor.head_stream(), raw);
+            executor.check_experts();
+        }
+        for (const runtime::RawTokenLogprob& record : raw) {
+            r.prompt_logprobs.push_back(instance.frontend.token_logprob(record));
+        }
+    }
+
+    // A prompt without branches or media, whose step may share a pass with other prompts'. A
+    // scored prompt runs alone: its steps keep a column per token.
     [[nodiscard]] static bool plain_prompt(const Request& r) {
-        return !r.branches && r.media.empty();
+        return !r.branches && r.media.empty() && !r.scores_prompt;
     }
 
     // A prompt step of `lead` that also takes the steps of other plain prompts that are prefilling,
@@ -2096,7 +2266,7 @@ struct Gemma4Core::Impl {
     // prompt that could start from the prefix a packed prompt is about to store waits for it.
     void shared_prefill_step(const std::shared_ptr<Request>& lead) {
         auto& executor = *instance.executor;
-        if (!executor.shares_prompt_passes() || !plain_prompt(*lead)) {
+        if (!plain_prompt(*lead)) {
             prefill_step(lead);
             return;
         }
@@ -2289,6 +2459,7 @@ struct Gemma4Core::Impl {
         const std::uint32_t n = prefill_step_tokens(r);
         const auto chunk      = std::span<const TokenId>(branch.tokens).subspan(r.branch_fed, n);
         executor.forward(r.slot, chunk, r.branch_fed + n < branch.tokens.size() ? 0U : 1U);
+        NINFER_CUDA_STAGE("prefill");
         slot.fed.insert(slot.fed.end(), chunk.begin(), chunk.end());
         r.branch_fed += n;
         r.progress = Clock::now();
@@ -2299,6 +2470,7 @@ struct Gemma4Core::Impl {
         runtime::RawTokenLogprob record;
         sample(std::span(&row, 1), ops::kSamplePurposePrefill, std::span(&token, 1),
                std::span(&record, 1));
+        if (token < 0) { throw_numerical_failure(r, token); }
         if (r.branch_results.empty()) {
             r.branch_token  = token;
             r.branch_record = record;
@@ -2349,7 +2521,7 @@ struct Gemma4Core::Impl {
                 logits.slice(1, static_cast<std::int32_t>(at), static_cast<std::int32_t>(n));
             sample(rows, ops::kSamplePurposePrefill, sampled, records, &source);
             for (std::size_t k = 0; k < n; ++k) {
-                if (sampled[k] < 0) { throw_numerical_failure(r); }
+                if (sampled[k] < 0) { throw_numerical_failure(r, sampled[k]); }
                 if (r.branch_results.empty()) {
                     r.branch_token  = sampled[k];
                     r.branch_record = records[k];
@@ -2389,6 +2561,11 @@ struct Gemma4Core::Impl {
         r.prefill_end = Clock::now();
         count_prefill(r, prompt_n - r.reused, r.prefill_end);
         const auto& exec = r.options.execution;
+        if (exec.requested_output_tokens == 0) {
+            // A scored prompt asked for nothing more (ExecutionOptions::prompt_logprobs).
+            finish(request, FinishReason::OutputLimit);
+            return;
+        }
         const std::uint32_t capacity =
             effective_output_capacity(exec.requested_output_tokens, max_context, prompt_n);
         r.budget.emplace(capacity, exec.requested_output_tokens <= capacity
@@ -2448,7 +2625,7 @@ struct Gemma4Core::Impl {
     // finishes the request or queues what its next decode step feeds.
     void accept(const std::shared_ptr<Request>& request, TokenId token,
                 const runtime::RawTokenLogprob* logprob, const Draws& draws) {
-        if (token < 0) { throw_numerical_failure(*request); }
+        if (token < 0) { throw_numerical_failure(*request, token); }
         (void)accept(request, std::span<const TokenId>(&token, 1),
                      logprob != nullptr ? std::span<const runtime::RawTokenLogprob>(logprob, 1)
                                         : std::span<const runtime::RawTokenLogprob>{},
@@ -2709,6 +2886,7 @@ struct Gemma4Core::Impl {
         // plain steps of that many requests commit tokens faster than rounds.
         const bool batch_gated = deferred.empty() && alone.empty() && batch.empty() &&
                                  speculative.size() == decoding;
+        if (batch_gated && decoding == 1) { batch_gate.lone(speculative.front()->id); }
         if (batch_gated && !batch_gate.speculates(decoding)) {
             batch.insert(batch.end(), speculative.begin(), speculative.end());
             speculative.clear();
@@ -2729,6 +2907,7 @@ struct Gemma4Core::Impl {
             Request& r = *request;
             if (r.constrained && !r.mask) { schedule_mask(r); }
             instance.executor->forward(r.slot, r.feed, 1);
+            NINFER_CUDA_STAGE("decode");
             Slot& slot = slots[r.slot];
             slot.fed.insert(slot.fed.end(), r.feed.begin(), r.feed.end());
             r.position += static_cast<std::uint32_t>(r.feed.size());
@@ -2822,6 +3001,7 @@ struct Gemma4Core::Impl {
             if (request->constrained && !request->mask) { schedule_mask(*request); }
         }
         executor.decode(sequences, tokens);
+        NINFER_CUDA_STAGE("decode");
         // A grammar row whose mask is still being computed keeps its logits for later; the decode
         // step itself did not wait for the mask.
         const Tensor logits = executor.logits(static_cast<std::uint32_t>(batch.size()));
@@ -2950,7 +3130,15 @@ struct Gemma4Core::Impl {
             std::vector<std::uint32_t> lengths(mtp_sequences.size(), steps);
             if (dspine) {
                 std::vector<float> confidence(mtp_drafts.size());
-                executor.draft(mtp_sequences, mtp_anchors, steps, mtp_drafts, confidence);
+                // A DSpark drafter draws a Gumbel row's drafts under the same keys; without one
+                // every row drafts greedily.
+                const bool gumbel = std::any_of(
+                    mtp_configs.begin(), mtp_configs.end(),
+                    [](const ops::SamplingConfig& c) { return c.draw == ops::kSampleDrawGumbel; });
+                executor.draft(mtp_sequences, mtp_anchors, steps, mtp_drafts, confidence,
+                               gumbel ? std::span<const ops::SamplingConfig>(mtp_configs)
+                                      : std::span<const ops::SamplingConfig>{});
+                NINFER_CUDA_STAGE("draft");
                 for (std::size_t m = 0; m < lengths.size(); ++m) {
                     for (std::uint32_t i = 0; i < steps; ++i) {
                         const float p = confidence[m * steps + i];
@@ -2965,6 +3153,7 @@ struct Gemma4Core::Impl {
             } else {
                 executor.draft(mtp_sequences, mtp_anchors, mtp_drafts, steps, mtp_configs,
                                mtp_lengths, lengths);
+                NINFER_CUDA_STAGE("draft");
             }
             for (std::size_t j = 0, m = 0; j < b; ++j) {
                 if (looked_up[j]) { continue; }
@@ -3030,6 +3219,7 @@ struct Gemma4Core::Impl {
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
         executor.verify(sequences, tokens, widths);
+        NINFER_CUDA_STAGE("verify.target");
 
         const cudaStream_t stream = executor.head_stream();
         std::vector<SampleRow> rows;
@@ -3158,6 +3348,7 @@ struct Gemma4Core::Impl {
             cudaMemcpyAsync(host + b * w, spec_counts.p, b * 4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(host + b * w + b, spec_accepted.p, b * 4, cudaMemcpyDeviceToHost,
                                    stream));
+        NINFER_CUDA_STAGE("verify.sample");
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         instance.executor->check_experts();
 
@@ -3176,11 +3367,12 @@ struct Gemma4Core::Impl {
             }
             // Non-finite logits (the sampler's marker) or an id outside the vocabulary in the run:
             // this request ends, the round's other rows commit.
-            if (std::any_of(run, run + licensed_n, [&](std::int32_t token) {
-                    return token < 0 || std::uint32_t(token) >= domain;
-                })) {
+            const auto bad = std::find_if(run, run + licensed_n, [&](std::int32_t token) {
+                return token < 0 || std::uint32_t(token) >= domain;
+            });
+            if (bad != run + licensed_n) {
                 try {
-                    throw_numerical_failure(r);
+                    throw_numerical_failure(r, *bad);
                 } catch (...) { fail(request, std::current_exception()); }
                 failed[j] = 1;
                 continue;
@@ -3252,6 +3444,7 @@ struct Gemma4Core::Impl {
             }
         }
         executor.commit(sequences, kept);
+        NINFER_CUDA_STAGE("commit");
         // The controller measures rounds of the assistant's drafts only: a lookup changes the
         // round's width. The plan prices the rows verified, whatever proposed them.
         if (mtp_controller) {
@@ -3300,46 +3493,22 @@ struct Gemma4Core::Impl {
             ++first_target;
         }
         tokens.insert(tokens.end(), window.begin(), window.end());
-        const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
-        const std::uint32_t chunk = std::min<std::uint32_t>(
-            executor.options().prefill_chunk, models::gemma4::Executor::kMaxLogitRows);
         executor.reset(0);
         slots[0].fed.clear();
         slots[0].anchor.clear();
         slots[0].media.clear();
         slots[0].anchor_media.clear();
-        std::vector<float> out;
-        out.reserve(n - first_target);
-        for (std::uint32_t at = 0; at + 1 < n; at += chunk) {
-            const std::uint32_t count = std::min(chunk, n - 1 - at);
-            // A chunk before the first target only extends the context.
-            executor.forward(0, std::span<const TokenId>(tokens).subspan(at, count),
-                             first_target > at + count ? 0U : count);
-            const std::uint32_t first_row = first_target > at + 1 ? first_target - at - 1 : 0;
-            if (first_row >= count) { continue; }
-            const std::uint32_t rows = count - first_row;
-            std::vector<std::int32_t> targets(rows);
-            for (std::uint32_t i = 0; i < rows; ++i) {
-                targets[i] = tokens[at + 1 + first_row + i];
-            }
-            const cudaStream_t stream = executor.head_stream();
-            CUDA_CHECK(cudaMemcpyAsync(score_targets.p, targets.data(), rows * 4,
-                                       cudaMemcpyHostToDevice, stream));
-            const Tensor all = executor.logits(count);
-            const Tensor logits(static_cast<__nv_bfloat16*>(all.data) +
-                                    std::size_t(first_row) * all.ne[0],
-                                DType::BF16, {all.ne[0], static_cast<std::int32_t>(rows)});
-            const Tensor target_ids(score_targets.p, DType::I32, {static_cast<std::int32_t>(rows)});
-            Tensor result(score_out.p, DType::FP32, {static_cast<std::int32_t>(rows)});
-            ops::target_logprobs(logits, target_ids, static_cast<std::int32_t>(domain), result,
-                                 stream);
-            std::vector<float> host(rows);
-            CUDA_CHECK(cudaMemcpyAsync(host.data(), score_out.p, rows * 4, cudaMemcpyDeviceToHost,
-                                       stream));
-            CUDA_CHECK(ninfer::wait_for_stream(stream));
-            instance.executor->check_experts();
-            out.insert(out.end(), host.begin(), host.end());
+        if (const auto n = static_cast<std::uint32_t>(tokens.size()); !context_fits(0, n)) {
+            throw std::invalid_argument(std::string("score: ") +
+                                        (executor.paged_kv() ? "the KV page pool"
+                                                             : "the shared attention caches") +
+                                        " cannot hold the window beside the running requests");
+        } else {
+            hold_context(0, n);
         }
+        std::vector<float> out = score_window(executor, tokens, first_target,
+                                              static_cast<std::int32_t>(domain), score_targets,
+                                              score_out);
         save_expert_profile();
         return out;
     }
@@ -3465,6 +3634,11 @@ std::uint32_t Gemma4Core::erase_slot(std::uint32_t slot, const std::string& expe
     });
 }
 
+void Gemma4Core::clear_context_cache() {
+    impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv,
+                             [&] { runtime::clear_context_cache(*impl_); });
+}
+
 std::vector<SlotState> Gemma4Core::slot_states() const {
     std::lock_guard lock(impl_->stats_mutex);
     std::vector<SlotState> states = impl_->session.published;
@@ -3542,7 +3716,13 @@ Gemma4Core::make_request(GroupMember& member, std::optional<std::uint32_t>& budg
         }
         std::sort(request->media.begin(), request->media.end(),
                   [](const MediaMark& a, const MediaMark& b) { return a.begin < b.begin; });
-        request->reusable   = options.execution.allow_prefix_reuse && identity.reusable;
+        request->scores_prompt = options.execution.prompt_logprobs;
+        if (request->scores_prompt && (data.has_media() || options.execution.branches)) {
+            throw std::invalid_argument("prompt_logprobs scores text prompts without branches");
+        }
+        // A scored prompt computes every position and leaves nothing in the context cache.
+        request->reusable   = options.execution.allow_prefix_reuse && identity.reusable &&
+                              !request->scores_prompt;
         request->disposable = data.tap_hints.disposable;
         request->anchor_at  = prompt_n;
         if (identity.rewrite_checkpoint &&
@@ -3714,6 +3894,11 @@ MemorySummary Gemma4Core::memory_summary() const {
     out.device      = impl_->device.rank(0).device;
     out.max_context = impl_->max_context;
     out.kv_capacity = device_kv_capacity(*impl_);
+    if (const auto memory = impl_->instance.executor->memory(); memory.kv_pages != 0) {
+        out.kv_capacity = std::min(out.kv_capacity, memory.kv_page_positions);
+        out.kv_capacity_page_groups     = memory.kv_pages;
+        out.kv_capacity_max_page_groups = memory.kv_pages;
+    }
     out.kv_cache    = impl_->instance.executor->options().kv_cache;
     out.host_kv_capacity_bytes   = impl_->store.host_budget();
     out.host_cache_refused_bytes = impl_->host_refused;
@@ -3737,20 +3922,6 @@ MemorySummary Gemma4Core::memory_summary() const {
         memory.dspine_bytes;
     out.available_after_weights_bytes = impl_->instance.free_after_weights;
     out.available_after_startup_bytes = impl_->instance.free_after_startup;
-    if (impl_->device.size() > 1) {
-        out.devices.reserve(impl_->device.size());
-        out.devices.push_back({.device             = out.device,
-                               .weights            = out.weights,
-                               .sequence           = out.sequence,
-                               .workspace          = out.workspace,
-                               .expert_cache_bytes = out.expert_cache_bytes});
-        for (std::size_t r = 1; r < impl_->device.size(); ++r) {
-            const std::uint64_t rw =
-                r < stats.device_capacity_by_rank.size() ? stats.device_capacity_by_rank[r] : 0;
-            out.devices.push_back({.device  = impl_->device.rank(r).device,
-                                   .weights = arena(rw)});
-        }
-    }
     if (impl_->instance.vision_budget > 0) {
         const auto placement = impl_->instance.model->vision_placement();
         VisionWorkspaceMemorySummary vision{
@@ -3766,6 +3937,20 @@ MemorySummary Gemma4Core::memory_summary() const {
             vision.pinned_weight_bytes   = stats.pinned_bytes - impl_->instance.model->expert_pinned_bytes();
         }
         out.vision_workspace = vision;
+    }
+    if (impl_->device.size() > 1) {
+        out.devices.reserve(impl_->device.size());
+        out.devices.push_back({.device             = out.device,
+                               .weights            = out.weights,
+                               .sequence           = out.sequence,
+                               .workspace          = out.workspace,
+                               .expert_cache_bytes = out.expert_cache_bytes});
+        for (std::size_t r = 1; r < impl_->device.size(); ++r) {
+            const std::uint64_t rw =
+                r < stats.device_capacity_by_rank.size() ? stats.device_capacity_by_rank[r] : 0;
+            out.devices.push_back({.device  = impl_->device.rank(r).device,
+                                   .weights = arena(rw)});
+        }
     }
     return out;
 }

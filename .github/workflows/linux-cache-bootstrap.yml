@@ -55,4 +55,5 @@ jobs:
       archs: ${{ matrix.archs }}
       runner: ${{ needs.inputs.outputs.runner }}
       jobs: ${{ fromJSON(needs.inputs.outputs.jobs) }}
+      upload_package: false
     secrets: inherit

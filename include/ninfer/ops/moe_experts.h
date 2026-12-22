@@ -270,13 +270,15 @@ void moe_experts_gguf_combine(std::span<const Tensor> parts, Tensor& y, cudaStre
  * (device-resident shared banks past eight tokens). Allocations stay in the caller's workspace
  * scope until the sum is read. Given `side`, a call of up to eight tokens runs there and returns
  * side->join, recorded after its work, for the caller to wait on before it reads the sum; otherwise
- * it returns nullptr.
+ * it returns nullptr. A call of more than eight tokens may take `plane` FP32 [hidden, tokens] in
+ * place of `fixed`: e_shared(m) stays there without `shared`, for a sum that weights it.
  */
 [[nodiscard]] cudaEvent_t moe_experts_gguf_shared(const Tensor& m, const Tensor& shared,
                                                   const GgufMoeWeights& banks,
                                                   WorkspaceArena& workspace,
                                                   unsigned long long* fixed, cudaStream_t stream,
-                                                  const GgufMoeSide* side = nullptr);
+                                                  const GgufMoeSide* side = nullptr,
+                                                  float* plane            = nullptr);
 [[nodiscard]] std::size_t moe_experts_gguf_shared_workspace_bytes(std::int32_t tokens);
 
 /**
@@ -381,7 +383,9 @@ struct GgufLatentStage {
     std::int32_t tokens          = 0;
     std::int32_t top             = 0;
     std::int32_t pairs           = 0;    // routed pairs: tokens * top
-    unsigned long long* fixed    = nullptr; // [tokens][2560]
+    unsigned long long* fixed    = nullptr; // [tokens][2560]; null where U's rows join in one sum
+    const float* shared_plane    = nullptr; // [tokens][2560]: that sum's shared expert, unweighted
+    const float* shared_weights  = nullptr; // [tokens]
     unsigned long long* latent   = nullptr; // S [tokens * groups][width]
     float* encoded               = nullptr; // xl [tokens * groups][width]
     std::int32_t* sources        = nullptr; // [pairs]: the xl column of each pair, or -1
@@ -425,15 +429,19 @@ void moe_latent_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& weig
 
 /**
  * One native expert projection bank. `experts` is a caller-owned device array of prepared
- * Weight operands, all in `format`: BF16 or Q2/Q4/Q5/Q6/Q8 row-split weights. The operands
+ * Weight operands, all in `format`: BF16, row-scaled FP8 or Q2/Q4/Q5/Q6/Q8 row-split weights. The operands
  * retain their actual code/high/scale planes and layout; no selected-weight repack is needed.
  * `integer_a8` selects private group-32 activation quantization and signed-byte dot products;
- * BF16 banks take A16 only. Preparation validates the represented shapes and storage.
+ * BF16 banks take A16 only. A row-scaled E4M3 bank defaults to the E4M3-activation A8 route;
+ * `e4m3_a16` instead runs it on the A16 route -- the codes widen exactly to BF16 in the fragment
+ * load and the row scale folds into the FP32 accumulator, so the activations stay BF16 and the
+ * stored plane stays one byte a code. Preparation validates the represented shapes and storage.
  */
 struct NativeExpertTable {
     QType format = QType::BF16;
     const Weight* experts = nullptr;
     bool integer_a8 = false;
+    bool e4m3_a16 = false;
 };
 
 struct NativeMoeWeights {
@@ -443,7 +451,7 @@ struct NativeMoeWeights {
 };
 
 [[nodiscard]] Weight prepare_native_expert(const WeightInput& input, std::int32_t rows,
-                                           std::int32_t columns, bool integer_a8);
+                                           std::int32_t columns, bool use_a8);
 [[nodiscard]] std::size_t moe_experts_native_workspace_bytes(std::int32_t tokens, std::int32_t top = 10);
 
 /**

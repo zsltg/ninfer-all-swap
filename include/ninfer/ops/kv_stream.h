@@ -56,7 +56,7 @@ struct KvStreamMap {
     std::int32_t* slot_ref   = nullptr; // [slots] the clock's reference bit
     std::int32_t* copy_block = nullptr; // [slots + 8] a resolve's copies: block
     std::int32_t* copy_slot  = nullptr; // [slots + 8] and its slot
-    std::int32_t* control    = nullptr; // epoch, hand, copies, overflow, then u64 counters
+    std::int32_t* control    = nullptr; // epoch, hand, copies, overflow, u64 counters, the limit
     std::int32_t** tables    = nullptr; // [owners] every owner's table (device pointers)
     std::int32_t blocks = 0, slots = 0;
     std::int32_t owner = 0, owners = 1; // this map's owner of the pool, and how many share it
@@ -86,8 +86,13 @@ struct KvStreamMap {
 
 // Every block evicted, every slot free, the counters zero. Capturable. On a shared pool: the
 // owner's blocks only (its table and the slots that hold its blocks); the clock, the stamps and
-// the counters stay.
-void kv_stream_reset(const KvStreamMap& map, cudaStream_t stream);
+// the counters stay. `limit` as kv_stream_limit, which a reset otherwise lifts.
+void kv_stream_reset(const KvStreamMap& map, cudaStream_t stream, std::int32_t limit = 0);
+// A pool of one owner whose backing grows with its sequence: the resolves after it take only the
+// first `limit` slots (0: every one), which must hold every block of the sequence's positions, so
+// that no call runs out of slots. A limit below an earlier one needs a reset in between.
+// Capturable.
+void kv_stream_limit(const KvStreamMap& map, std::int32_t limit, cudaStream_t stream);
 // A shared pool: every slot free and the counters zero; the owners' tables stay as they are.
 void kv_stream_reset_shared(const KvStreamMap& map, cudaStream_t stream);
 
@@ -98,8 +103,9 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
                        const Tensor& selected, const Tensor& counts, const PagedKVLayerView& host,
                        const PagedKVLayerView& pool, cudaStream_t stream);
 
-// Evicts the resident blocks among [first_block, end_block).
-void kv_stream_evict(const KvStreamMap& map, std::int32_t first_block, std::int32_t end_block,
+// Evicts the resident blocks of the `tokens` positions from the device I32 word
+// `first_position` (first / 4 .. (first + tokens - 1) / 4). Capturable.
+void kv_stream_evict(const KvStreamMap& map, const Tensor& first_position, std::int32_t tokens,
                      cudaStream_t stream);
 
 // Whether the current device prefers the page copy for this history and query count.

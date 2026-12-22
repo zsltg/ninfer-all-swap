@@ -7,6 +7,7 @@
 #include "runtime/engine/memory_budget.h"
 #include "serve/console_log.h"
 #include "serve/model_registry.h"
+#include "serve/request_capacity.h"
 #include "serve/structured_output.h"
 #include "serve/translate.h"
 
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstddef>
 #include <filesystem>
 #include <iterator>
@@ -27,15 +29,6 @@
 
 namespace ninfer::serve {
 
-struct RequestCapacity {
-    explicit RequestCapacity(std::size_t limit) : maximum(limit) {}
-
-    std::mutex mutex;
-    std::size_t active = 0;
-    std::size_t peak   = 0;
-    const std::size_t maximum;
-};
-
 struct RequestLifetime {
     RequestLifetime(std::shared_ptr<RequestCapacity> owner,
                     std::chrono::steady_clock::time_point begin,
@@ -43,8 +36,8 @@ struct RequestLifetime {
         : capacity(std::move(owner)), started(begin), deadline(limit) {}
 
     ~RequestLifetime() {
-        std::lock_guard lock(capacity->mutex);
-        --capacity->active;
+        capacity->release(
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
     }
 
     std::shared_ptr<RequestCapacity> capacity;
@@ -309,6 +302,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.max_context              = options.max_context;
     engine_options.kv_capacity              = options.kv_capacity;
     engine_options.kv_page_budget_mib         = options.kv_page_budget_mib;
+    engine_options.qsa_indexer_dtype          = options.qsa_indexer_dtype;
     engine_options.max_concurrency          = options.max_concurrency;
     engine_options.max_concurrency_auto     = options.max_concurrency_auto;
     engine_options.max_pending_requests     = options.max_pending_requests;
@@ -333,6 +327,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.vision_adaptive_video         = options.vision_adaptive_video;
     engine_options.cuda_graph_mode          = options.cuda_graph_mode;
     engine_options.gpu_clock_floor_mhz      = options.gpu_clock_floor_mhz;
+    engine_options.memory_plan              = options.memory_plan;
     engine_options.lm_head_q4               = options.lm_head_q4;
     engine_options.lm_head_q6               = options.lm_head_q6;
     engine_options.embedding_q4             = options.embedding_q4;
@@ -345,6 +340,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.rope_scaling_factor           = options.rope_scaling_factor;
     engine_options.rope_scaling_original_context = options.rope_scaling_original_context;
     engine_options.structured_output        = options.structured_output;
+    engine_options.prompt_logprobs          = options.prompt_logprobs;
     engine_options.concurrent_prefill       = options.concurrent_prefill;
     engine_options.recover_invariant_failures = options.recover_invariant_failures;
     engine_options.thinking_budget_message  = options.thinking_budget_message;
@@ -360,6 +356,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.nvfp4_w4a8_int           = options.nvfp4_w4a8_int;
     engine_options.nvfp4_w4a16              = options.nvfp4_w4a16;
     engine_options.prefill_cublas           = options.prefill_cublas;
+    engine_options.fast_prefill             = options.fast_prefill;
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
     engine_options.speculative              = options.speculative;
     engine_options.gumbel_sampling          = options.gumbel_sampling;
@@ -394,6 +391,10 @@ GenerationService::GenerationService(
     ServeOptions options, StartupObserver startup_observer, DiagnosticObserver diagnostic_observer,
     std::function<void(const ninfer::SlotAutoSaveEvent&)> auto_save_listener)
     : options_(std::move(options)) {
+    if (const char* trace = std::getenv("NINFER_PREFIX_DEBUG");
+        trace && std::string_view(trace) == "1") {
+        prefix_trace_ = std::make_unique<PrefixTrace>();
+    }
     // Inline ECC on GDDR6X GeForce cards reserves ~6.25% of VRAM for checksums and taxes
     // memory bandwidth on every access. Decode is bandwidth-bound, so an ECC-enabled card
     // silently loses a large share of its published throughput and KV capacity while looking
@@ -466,15 +467,9 @@ void GenerationService::refuse_family_options() const {
     }
 }
 
-std::size_t GenerationService::admitted_requests() const {
-    std::lock_guard lock(request_capacity_->mutex);
-    return request_capacity_->active;
-}
+std::size_t GenerationService::admitted_requests() const { return request_capacity_->active(); }
 
-std::size_t GenerationService::peak_admitted_requests() const {
-    std::lock_guard lock(request_capacity_->mutex);
-    return request_capacity_->peak;
-}
+std::size_t GenerationService::peak_admitted_requests() const { return request_capacity_->peak(); }
 
 std::shared_ptr<RequestLifetime>
 GenerationService::acquire_request_lifetime(DeadlinePolicy deadline_policy) const {
@@ -486,23 +481,20 @@ GenerationService::acquire_lifetime(const std::shared_ptr<RequestCapacity>& capa
                                     DeadlinePolicy deadline_policy,
                                     const char* full_message) const {
     const auto started = Clock::now();
-    {
-        std::lock_guard lock(capacity->mutex);
-        if (capacity->active >= capacity->maximum) {
-            throw_request_error(ninfer::RequestError(RequestErrorKind::Overloaded, full_message));
-        }
-        ++capacity->active;
-        capacity->peak = std::max(capacity->peak, capacity->active);
+    if (!capacity->acquire()) {
+        ApiError error = request_error_to_api_error(
+            ninfer::RequestError(RequestErrorKind::Overloaded, full_message));
+        error.retry_after_seconds = capacity->retry_after_seconds();
+        throw ApiException(std::move(error));
     }
+    const Clock::time_point deadline =
+        deadline_policy == DeadlinePolicy::UnboundedStartup
+            ? Clock::time_point::max()
+            : started + std::chrono::milliseconds(options_.pending_timeout_ms);
     try {
-        const Clock::time_point deadline =
-            deadline_policy == DeadlinePolicy::UnboundedStartup
-                ? Clock::time_point::max()
-                : started + std::chrono::milliseconds(options_.pending_timeout_ms);
         return std::make_shared<RequestLifetime>(capacity, started, deadline);
     } catch (...) {
-        std::lock_guard lock(capacity->mutex);
-        --capacity->active;
+        capacity->release(0);
         throw;
     }
 }
@@ -515,6 +507,10 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
     std::vector<StagedRequest> one;
     one.push_back(stage(request, consumer_mode, observation, std::move(is_cancelled),
                         std::move(context_cache)));
+    if (prefix_trace_) {
+        const auto ids = one.front().submission.prompt.token_ids();
+        one.front().prepared.trace_prompt.assign(ids.begin(), ids.end());
+    }
     return std::move(submit_group(std::move(one)).front());
 }
 
@@ -778,6 +774,9 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
                 protocol_allows_engine_automatic;
             input.context_cache.allow_engine_prefix_grid =
                 input.context_cache.allow_engine_prefix_grid || options_.auto_prefix_grid;
+            // A request outside the cache takes the tokenizer's tokens, whatever ran before it.
+            input.context_cache.keep_sampled_tokens =
+                cache_participation == CacheParticipation::ReadWrite;
             if (options_.derive_session_keys && !input.context_cache.session_key &&
                 cache_participation == CacheParticipation::ReadWrite) {
                 input.context_cache.session_key = derived_session_key(request);
@@ -806,6 +805,7 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
             request_options.execution.thinking.budget = request.thinking_budget
                                                             ? request.thinking_budget
                                                             : options_.default_thinking_budget;
+            request_options.execution.thinking.answer_reserve = options_.thinking_answer_reserve;
             request_options.execution.thinking.loop = options_.reasoning_loop;
             prepared.thinking_budget                = request_options.execution.thinking.budget;
         }
@@ -815,6 +815,7 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
                 request_options.execution.thinking.answer_now->mark_answering();
             }
             request_options.execution.thinking.budget.reset();
+            request_options.execution.thinking.answer_reserve = 0;
             prepared.thinking_budget.reset();
             prepared.effective_thinking_budget.reset();
         }
@@ -964,13 +965,14 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
         }
     }
     GenerationOutcome outcome;
-    outcome.tokens              = result.generated_token_ids;
+    outcome.tokens              = std::move(result.generated_token_ids);
     outcome.text                = std::move(result.content);
     outcome.reasoning           = std::move(result.reasoning);
     outcome.content_logprobs    = std::move(result.content_logprobs);
+    outcome.prompt_logprobs     = std::move(result.prompt_logprobs);
     outcome.branches            = std::move(result.branches);
     outcome.prompt_tokens       = static_cast<int>(result.prompt.prompt_tokens);
-    outcome.completion_tokens   = static_cast<int>(result.generated_token_ids.size());
+    outcome.completion_tokens   = static_cast<int>(outcome.tokens.size());
     outcome.reasoning_tokens    = static_cast<int>(result.reasoning_tokens);
     outcome.thinking            = result.thinking;
     outcome.bad_words           = result.bad_words;
@@ -1031,6 +1033,12 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     // consumes them anyway.
     if (!prepared.parallel_tool_calls && outcome.tool_calls.size() > 1) {
         outcome.tool_calls.resize(1);
+    }
+    if (!prepared.trace_prompt.empty()) {
+        const auto line = prefix_trace_->complete(std::move(prepared.trace_prompt), outcome.tokens,
+                                                  result.reused_prompt_tokens,
+                                                  prepared.preparation.sampled_tokens);
+        if (!line.empty()) { write_console_log(ConsoleLogLevel::Info, line); }
     }
     return outcome;
 }
@@ -1108,7 +1116,7 @@ MemoryControllerHooks make_router_memory_hooks() {
 
         int previous_device = -1;
         const bool had_device = cudaGetDevice(&previous_device) == cudaSuccess;
-        std::optional<std::uint64_t> min_pinned;
+        std::vector<ninfer::SharedVideoMemory> shared_adapters;
 
         for (const int dev : devices) {
             cudaDeviceProp props{};
@@ -1135,12 +1143,14 @@ MemoryControllerHooks make_router_memory_hooks() {
             sample.device_free_bytes[dev] = ninfer::runtime::effective_device_free_bytes(
                 free_bytes, local_budget, local_usage);
 
-            if (const auto pinnable = ninfer::pinnable_host_memory_bytes(props.luid)) {
-                min_pinned = min_pinned ? std::min(*min_pinned, *pinnable) : *pinnable;
+            if (const auto shared = ninfer::shared_video_memory_bytes(props.luid)) {
+                shared_adapters.push_back(*shared);
             }
         }
         if (had_device && previous_device >= 0) { (void)cudaSetDevice(previous_device); }
-        sample.host_pinned_free_bytes = min_pinned;
+        if (!shared_adapters.empty()) {
+            sample.host_pinned_free_bytes = ninfer::shared_pin_room(shared_adapters, 0);
+        }
         return sample;
     };
     hooks.estimator = [](const ModelDefinition& definition,

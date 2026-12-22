@@ -9,8 +9,8 @@
 //
 // The calls cover single decode steps against a pool of one query's minimum (every step evicts),
 // verification widths up to 16 with rejected positions rewritten by the next call, wide prompt
-// calls followed by kv_stream_evict, and single steps replayed from a captured graph whose
-// position, inputs and selections change between replays.
+// calls followed by kv_stream_evict, and single steps and KV-only calls replayed from captured
+// graphs whose position, inputs and selections change between replays.
 #include "core/arena.h"
 #include "core/device_buffer.h"
 #include "core/device_launch.h"
@@ -343,11 +343,17 @@ public:
     // A wide call: both caches take its positions; the pool drops the blocks it wrote.
     void wide(int t, cudaStream_t stream) {
         append(t, stream);
+        kv_only(t, stream);
+        position_ += t;
+    }
+
+    // The launches of a call that only appends (a prompt chunk, the MTP cells of a drafted round)
+    // after append(): they read its position on the device, so a captured graph replays them at
+    // any position.
+    void kv_only(int t, cudaStream_t stream) {
         append_kernels(t, layer_.host_view, stream);
         append_kernels(t, layer_.resident_view, stream);
-        ops::kv_stream_evict(layer_.map, position_ / kBlock, (position_ + t - 1) / kBlock + 1,
-                             stream);
-        position_ += t;
+        ops::kv_stream_evict(layer_.map, Tensor(in_.first.p, DType::I32, {1}), t, stream);
     }
 
     void advance(int t) { position_ += t; }
@@ -366,6 +372,7 @@ struct Plan {
     int length, slots, prompt, steps;
     std::vector<int> widths;
     bool rewrites = false, wide_calls = false, graph = false;
+    bool kv_graph = false; // every 13th call appends 4 positions only, replayed from a graph
 };
 
 int run(KvCacheStorage storage, const Plan& plan, std::uint32_t seed, int heads = 2,
@@ -386,12 +393,30 @@ int run(KvCacheStorage storage, const Plan& plan, std::uint32_t seed, int heads 
     }
     failures += layer.check(base + " after the prompt", stream);
 
-    cudaGraphExec_t graph = nullptr;
+    cudaGraphExec_t graph = nullptr, kv_graph = nullptr;
     int calls             = 0;
     for (int step = 0; step < plan.steps && failures == 0; ++step) {
         if (plan.wide_calls && step % 17 == 16) {
             sequence.wide(40, stream);
             failures += layer.check(base + " after a wide call", stream);
+            continue;
+        }
+        if (plan.kv_graph && step % 13 == 12) {
+            constexpr int kCells = 4;
+            sequence.append(kCells, stream);
+            if (kv_graph == nullptr) {
+                cudaGraph_t captured = nullptr;
+                CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                sequence.kv_only(kCells, stream);
+                CUDA_CHECK(cudaStreamEndCapture(stream, &captured));
+                CUDA_CHECK(cudaGraphInstantiate(&kv_graph, captured, 0));
+                CUDA_CHECK(cudaGraphDestroy(captured));
+            }
+            CUDA_CHECK(cudaGraphLaunch(kv_graph, stream));
+            sequence.advance(kCells);
+            failures += layer.check(base + " after a replayed KV-only call at p=" +
+                                        std::to_string(sequence.position()),
+                                    stream);
             continue;
         }
         const int t = plan.widths[std::size_t(random()) % plan.widths.size()];
@@ -421,6 +446,7 @@ int run(KvCacheStorage storage, const Plan& plan, std::uint32_t seed, int heads 
         sequence.advance(kept);
     }
     if (graph != nullptr) { CUDA_CHECK(cudaGraphExecDestroy(graph)); }
+    if (kv_graph != nullptr) { CUDA_CHECK(cudaGraphExecDestroy(kv_graph)); }
     failures += layer.check(base + " at the end", stream);
     const ops::KvStreamCounters counters = ops::kv_stream_counters(layer.map, stream);
     if (counters.overflow || counters.calls != std::uint64_t(calls) || counters.copies == 0 ||
@@ -607,6 +633,64 @@ int run_shared(KvCacheStorage storage, std::uint32_t seed, int owners, int slots
     return failures;
 }
 
+// A pool whose backing grows with its sequence: the resolves take the first `limit` slots, raised
+// before the calls that need more, also after a reset that keeps the limit.
+int run_limited(KvCacheStorage storage, std::uint32_t seed) {
+    constexpr int kLength = 8192, kSteps = 120;
+    Layer layer(storage, kLength, kLength / kBlock);
+    Sequence sequence(layer, seed, 64);
+    std::mt19937 random(seed ^ 0x1b873593u);
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    const std::string base = std::string("kv_stream limited ") + storage_name(storage);
+    int failures = 0, limit = 0;
+    const auto raise = [&](int end) {
+        const int need = (end + kBlock - 1) / kBlock;
+        if (need <= limit) { return; }
+        limit = std::min(need + 16, layer.slots);
+        ops::kv_stream_limit(layer.map, limit, stream);
+    };
+    const auto within = [&](const std::string& label) {
+        const int wrong  = layer.check(label, stream);
+        const auto table = from_device<std::int32_t>(layer.map.table, std::size_t(layer.blocks));
+        const int last   = *std::max_element(table.begin(), table.end());
+        if (last >= limit) {
+            std::cerr << label << ": slot " << last << " lies past the limit " << limit << '\n';
+            return wrong + 1;
+        }
+        return wrong;
+    };
+    for (int step = 0; step < kSteps && failures == 0; ++step) {
+        if (step % 4 == 3) {
+            sequence.wide(64, stream);
+            continue;
+        }
+        if (step == kSteps / 2) { ops::kv_stream_reset(layer.map, stream, limit); }
+        const int t = 1 + int(random() % 3u); // the pool holds the blocks of three queries
+        raise(sequence.position() + t);
+        sequence.append(t, stream);
+        sequence.select(t, stream);
+        sequence.streamed(t, stream);
+        const std::string label =
+            base + " step " + std::to_string(step) + " limit=" + std::to_string(limit);
+        failures += sequence.compare(t, label, stream) + within(label);
+        sequence.advance(t);
+    }
+    const ops::KvStreamCounters counters = ops::kv_stream_counters(layer.map, stream);
+    if (counters.overflow || counters.copies == 0 || limit >= layer.slots) {
+        std::cerr << base << ": overflow=" << counters.overflow << " copies=" << counters.copies
+                  << " limit=" << limit << " of " << layer.slots << '\n';
+        ++failures;
+    }
+    // A reset without a limit gives every slot back.
+    ops::kv_stream_reset(layer.map, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::cout << base << ": " << counters.copies << " copies, limit " << limit << " of "
+              << layer.slots << '\n';
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -623,6 +707,9 @@ int main() {
         {"wide", 26000, ops::kv_stream_minimum_slots(16), 21000, 120, {1, 5, 9, 16}, true, true},
         // Single steps replayed from one captured graph.
         {"graph", 20000, ops::kv_stream_minimum_slots(1), 9000, 120, {1}, false, false, true},
+        // Single steps and KV-only calls, each replayed from its own captured graph.
+        {"graph-kv", 20000, ops::kv_stream_minimum_slots(4), 9000, 120, {1}, false, false, true,
+         true},
     };
     int failures = 0;
     std::uint32_t seed = 7300;
@@ -634,6 +721,7 @@ int main() {
             failures += run_selective_stage(storage, seed, tokens);
         }
         for (const Plan& plan : plans) { failures += run(storage, plan, seed++); }
+        failures += run_limited(storage, seed++);
     }
     // TP2's target attention has one KV head on either rank, while the
     // head rank also runs the unsharded MTP block. A3B uses groups of 8,
