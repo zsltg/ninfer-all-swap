@@ -3817,6 +3817,101 @@ void g2_models_cache_dir_and_prefix_cache_rules() {
                "hybrid-only cache model skips --models-cache-dir injection");
     }
 
+    // Review #6 & #8: estimate cache key tracks --prefix-cache-file creation, growth, and removal
+    // while keeping plan() read-only. Seed and refresh stored estimates via load/unload so every
+    // transition verifies cache hits when unchanged and invalidation when the file changes.
+    {
+        const std::filesystem::path pcache = root / "dynamic.pcache";
+        int estimator_calls                = 0;
+        std::uint64_t last_estimated_ram   = 0;
+        ModelDefinition def                = model("pcache-model");
+        def.options.artifact_path          = root / "dummy.ninfer";
+        { std::ofstream(def.options.artifact_path) << "x"; }
+        def.options.context_cache.hybrid.persistent_file = pcache;
+
+        SimMemory mem;
+        mem.free_vram[0] = 24 * kGiB;
+        mem.free_ram     = 32 * kGiB;
+        Journal journal;
+        const auto current_ram_for_pcache = [&]() -> std::uint64_t {
+            std::error_code ec;
+            const auto sz = std::filesystem::file_size(pcache, ec);
+            if (ec) { return 2 * kGiB; }
+            if (sz <= 1024) { return 4 * kGiB; }
+            return 7 * kGiB;
+        };
+        RegistryPolicy policy;
+        policy.models_max   = 0;
+        policy.memory_aware = true;
+        ModelRegistry reg(
+            {std::move(def)}, policy,
+            [&](const ModelDefinition& d) {
+                SimModelSpec spec{
+                    .device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = current_ram_for_pcache()};
+                return std::make_unique<SimService>(d.id, spec, mem, journal);
+            },
+            true,
+            {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+             .estimator = [&](const ModelDefinition& d,
+                              std::optional<ninfer::EngineMemoryBudget> budget) {
+                 ++estimator_calls;
+                 last_estimated_ram = current_ram_for_pcache();
+                 const std::map<std::string, SimModelSpec> dyn_specs{
+                     {"pcache-model",
+                      {.device     = 0,
+                       .vram_bytes = 4 * kGiB,
+                       .ram_bytes  = last_estimated_ram}},
+                 };
+                 return sim_estimator(dyn_specs)(d, std::move(budget));
+             }});
+
+        // Seed the cached estimate via load + unload (absent pcache -> 2 GiB RAM).
+        { auto lease = reg.acquire("pcache-model"); }
+        reg.unload("pcache-model");
+        const int seeded_calls = estimator_calls;
+        expect(seeded_calls >= 1, "load seeds estimate cache for absent --prefix-cache-file");
+
+        const AdmissionPlanPreview p_absent = reg.plan("pcache-model");
+        expect(estimator_calls == seeded_calls && p_absent.fits &&
+                   p_absent.remaining_ram_bytes.has_value() &&
+                   *p_absent.remaining_ram_bytes == (32 * kGiB - 3 * kGiB - 2 * kGiB),
+               "unchanged absent --prefix-cache-file hits cached estimate in plan()");
+
+        // Creating the file invalidates the cached estimate and reflects 4 GiB RAM.
+        { std::ofstream(pcache, std::ios::binary) << std::string(1024, 'a'); }
+        const AdmissionPlanPreview p_created = reg.plan("pcache-model");
+        expect(estimator_calls == seeded_calls + 1 && p_created.fits &&
+                   p_created.remaining_ram_bytes.has_value() &&
+                   *p_created.remaining_ram_bytes == (32 * kGiB - 3 * kGiB - 4 * kGiB),
+               "creating --prefix-cache-file invalidates cached estimate in plan()");
+
+        // Refresh stored estimate for the 1 KiB file, then grow it to 4 KiB (7 GiB RAM).
+        { auto lease = reg.acquire("pcache-model"); }
+        reg.unload("pcache-model");
+        const int after_create_calls = estimator_calls;
+        const AdmissionPlanPreview p_created_hit = reg.plan("pcache-model");
+        expect(estimator_calls == after_create_calls && p_created_hit.fits &&
+                   *p_created_hit.remaining_ram_bytes == (32 * kGiB - 3 * kGiB - 4 * kGiB),
+               "unchanged 1 KiB --prefix-cache-file hits refreshed estimate cache");
+
+        { std::ofstream(pcache, std::ios::binary | std::ios::trunc) << std::string(4096, 'b'); }
+        const AdmissionPlanPreview p_grown = reg.plan("pcache-model");
+        expect(estimator_calls == after_create_calls + 1 && p_grown.fits &&
+                   p_grown.remaining_ram_bytes.has_value() &&
+                   *p_grown.remaining_ram_bytes == (32 * kGiB - 3 * kGiB - 7 * kGiB),
+               "growing --prefix-cache-file invalidates cached estimate (not just existence)");
+
+        // Refresh stored estimate for the 4 KiB file, then remove it (back to 2 GiB RAM).
+        { auto lease = reg.acquire("pcache-model"); }
+        reg.unload("pcache-model");
+        const int after_grow_calls = estimator_calls;
+        std::filesystem::remove(pcache);
+        const AdmissionPlanPreview p_removed = reg.plan("pcache-model");
+        expect(estimator_calls == after_grow_calls + 1 && p_removed.fits &&
+                   last_estimated_ram == 2 * kGiB,
+               "removing --prefix-cache-file invalidates cached estimate in plan()");
+    }
+
     std::filesystem::remove_all(root);
 }
 

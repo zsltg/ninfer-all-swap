@@ -439,15 +439,14 @@ GenerationService::GenerationService(
 }
 
 void GenerationService::refuse_family_options() const {
-    // Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Flash-Next (also dense Qwen4) keep
-    // context caches of their own, with a prefix cache file and session slots but not the hybrid
-    // prefix cache. Those options would start and do nothing.
+    // Own-core families (Gemma 4, Flint, Mistral 5, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash,
+    // Inkling 2 and Flash-Next / dense Qwen4) run with Legacy context cache, supporting a prefix
+    // cache file and session slots but not hybrid-only cache options.
     const std::string architecture = engine_->load_summary().architecture;
+    const bool qwen35_core =
+        architecture == "Qwen3_5ForCausalLM" || architecture == "Qwen3_5MoeForCausalLM";
     const bool own_cache =
-        architecture == "Gemma4ForCausalLM" || architecture == "FlintForCausalLM" ||
-        architecture == "DeepseekV41ForCausalLM" || architecture == "HYV4FlashForCausalLM" ||
-        architecture == "Inkling2ForCausalLM" || architecture == "Qwen4ExpForCausalLM" ||
-        architecture == "Qwen4ForCausalLM";
+        !qwen35_core && engine_->options().context_cache.mode == ninfer::ContextCacheMode::Legacy;
     const bool own_cache_file = own_cache && options_.hybrid_cache_flag == "--prefix-cache-file";
     if (!own_cache && !options_.catalog_cache_flag.empty()) {
         throw std::invalid_argument(options_.hybrid_cache_flag +

@@ -362,10 +362,21 @@ int main(int argc, char** argv) {
                  std::_Exit(130);
              }});
     const StopEvents stop_events(stop_control);
+    // `--model-suspend auto` of a single-model server resolves here, before both `--memory-plan`
+    // and normal startup (a router's registry resolves each model's own).
+    const auto resolve_auto_suspend = [](ninfer::serve::ServeOptions& model_options) {
+        if (model_options.suspend_mode != ninfer::serve::ModelSuspendMode::Auto) { return; }
+        model_options.suspend.enabled = ninfer::Engine::supports_suspend(
+            ninfer::serve::make_engine_options(model_options));
+        model_options.suspend_mode = model_options.suspend.enabled
+                                         ? ninfer::serve::ModelSuspendMode::Enabled
+                                         : ninfer::serve::ModelSuspendMode::Disabled;
+    };
     if (!options.router() && ninfer::ActionEngine::accepts(options.artifact_path)) {
         return serve_actions(options, logger, startup_log, operational_log, stop_control);
     }
     if (options.memory_plan) {
+        resolve_auto_suspend(options);
         logger->info("build {} ({})", options.build_version, options.build_toolchain);
         try {
             const auto started = std::chrono::steady_clock::now();
@@ -458,16 +469,6 @@ int main(int argc, char** argv) {
             return service;
         };
 
-        // `--model-suspend auto` of a single-model server resolves here, after the artifact is
-        // resolved (a router's registry resolves each model's own).
-        const auto resolve_auto_suspend = [](ninfer::serve::ServeOptions& model_options) {
-            if (model_options.suspend_mode != ninfer::serve::ModelSuspendMode::Auto) { return; }
-            model_options.suspend.enabled = ninfer::Engine::supports_suspend(
-                ninfer::serve::make_engine_options(model_options));
-            model_options.suspend_mode = model_options.suspend.enabled
-                                             ? ninfer::serve::ModelSuspendMode::Enabled
-                                             : ninfer::serve::ModelSuspendMode::Disabled;
-        };
         std::vector<ninfer::serve::ModelDefinition> definitions;
         std::unique_ptr<ninfer::serve::GenerationService> first;
         if (!options.router()) {

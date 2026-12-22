@@ -3791,6 +3791,7 @@ std::string ModelRegistry::compute_estimate_cache_key(const ModelDefinition& def
     };
     add_file(def.options.artifact_path);
     add_file(def.options.ngram_table.path);
+    add_file(def.options.context_cache.hybrid.persistent_file);
     key << "dev=" << def.options.device << ";ctx=" << def.options.max_context
         << ";conc=" << def.options.max_concurrency
         << ";exp=" << static_cast<int>(def.options.expert_residency)
