@@ -7,7 +7,8 @@ import { parse } from 'parse5'
 export function checkLinks({ outDir, site: { base } }) {
   const root = new URL(base, 'https://docs.local')
   const files = new Set(readdirSync(outDir, { recursive: true }).map(path => path.split(sep).join('/')))
-  const published = new URL(base, 'https://iamwavecut.github.io')
+  const published = new URL(base, 'https://zsltg.github.io')
+  const upstreamBase = '/ninfer-all/'
   const pages = new Map()
   const links = []
 
@@ -37,8 +38,11 @@ export function checkLinks({ outDir, site: { base } }) {
     ...readdirSync('../scripts').filter(file => /\.(bat|sh|txt)$/.test(file)).map(file => 'scripts/' + file)]
   for (const file of sources) {
     const text = readFileSync('../' + file, 'utf8')
-    for (const [value] of text.matchAll(/https:\/\/iamwavecut\.github\.io\/ninfer-all\/[\w./#-]*/g)) {
+    for (const [value] of text.matchAll(/https:\/\/(?:zsltg\.github\.io\/ninfer-all-swap|iamwavecut\.github\.io\/ninfer-all)\/[\w./#-]*/g)) {
       const url = new URL(value.replace(/\.$/, ''))
+      if (url.pathname.startsWith(upstreamBase)) {
+        url.pathname = root.pathname + url.pathname.slice(upstreamBase.length)
+      }
       url.host = root.host
       links.push({ file, value, url })
     }

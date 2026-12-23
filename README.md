@@ -17,7 +17,7 @@ Upstream [NInfer-all](https://github.com/iamwavecut/ninfer-all#readme) is a C++ 
 
 The recording below shows `ninfer-serve` running in router mode on a 24 GB GPU with 64 GB or more of host RAM (top pane: `ninfer-serve` logs, bottom pane: client requests). `qwen3.8-27b` suspends to host RAM when `gemma-4-26b-a4b` loads, and requesting `qwen3.8-27b` again evicts `gemma-4-26b-a4b` and wakes `qwen3.8-27b` from host RAM. See [scripts/demo/README.md](scripts/demo/README.md) to re-record it.
 
-<p align="center"><img src="docs/assets/demo-cross-family-swap.svg" width="100%" alt="ninfer-serve router swapping qwen3.8-27b (suspend and wake) and gemma-4-26b-a4b (evict and load) on a 24 GB GPU"></p>
+<p align="center"><img src="./docs/assets/demo-cross-family-swap.svg" width="100%" alt="ninfer-serve router swapping qwen3.8-27b (suspend and wake) and gemma-4-26b-a4b (evict and load) on a 24 GB GPU"></p>
 
 ## What this fork adds
 

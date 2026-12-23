@@ -6,9 +6,10 @@ import { defineConfig } from 'vitepress'
 import { sidebar } from './navigation.mjs'
 import { checkLinks } from '../check.mjs'
 
-const repository = 'https://github.com/iamwavecut/ninfer-all'
-const base = '/ninfer-all/'
-const published = 'https://iamwavecut.github.io' + base
+const repository = 'https://github.com/zsltg/ninfer-all-swap'
+const base = '/ninfer-all-swap/'
+const published = 'https://zsltg.github.io' + base
+const upstreamPublished = 'https://iamwavecut.github.io/ninfer-all/'
 
 // Let VitePress handle page links, including its normal dead-link check.
 // Source files outside the book must exist in the checkout before we link to GitHub.
@@ -18,12 +19,15 @@ function repositoryLinks(md) {
     const link = tokens[index]
     let href = link.attrGet('href')
     // GitHub, release archives and copied Markdown open Pages. The site uses its own router.
-    if (href?.startsWith(published)) {
+    for (const prefix of [published, upstreamPublished]) {
+      if (!href?.startsWith(prefix)) continue
       const url = new URL(href)
-      const route = '/' + url.pathname.slice(base.length)
+      const route = '/' + url.pathname.slice(new URL(prefix).pathname.length)
+      if (prefix === upstreamPublished && route === '/' && url.hash) break
       href = (route === '/docs/config-calculator.html' ? route
         : route.endsWith('/') ? route + 'index.md' : route.replace(/\.html$/, '.md')) + url.search + url.hash
       link.attrSet('href', href)
+      break
     }
     if (href && !/^(?:#|[a-z][\w+.-]*:|\/\/)/i.test(href)) {
       const url = new URL(href, `https://docs.local/${env.relativePath}`)
@@ -65,9 +69,9 @@ function diagrams(md) {
 }
 
 export default defineConfig({
-  title: 'NInfer-all',
+  title: 'NInfer-all-swap',
   lang: 'en-US',
-  description: 'Run language models on NVIDIA GPUs with NInfer-all.',
+  description: 'Memory-aware multi-model routing and swapping for NInfer-all on NVIDIA GPUs.',
   base,
   buildEnd: checkLinks,
   transformPageData(page) {
@@ -88,10 +92,10 @@ export default defineConfig({
     outline: [2, 3],
     nav: [
       { text: 'Guides', link: '/docs/' },
+      { text: 'Router', link: '/docs/routing' },
       { text: 'Models', link: '/docs/models' },
       { text: 'API', link: '/docs/serving' },
-      { text: 'Changelog', link: '/changelog' },
-      { text: 'Sponsor', link: 'https://github.com/sponsors/iamwavecut' }
+      { text: 'Changelog', link: '/changelog' }
     ],
     socialLinks: [{ icon: 'github', link: repository }],
     sidebar

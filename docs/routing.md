@@ -35,7 +35,7 @@ the same process.
 - `--models-preset FILE` is an INI file in llama.cpp's preset format. `[*]` holds options for every
   model. Every other section names a model with `model = PATH` (or `artifact`), `alias = a, b` for
   extra names, `load-on-startup = true`, and any serve option without leading dashes, as in a
-  [launch configuration file](cli.md#launch-configuration-files): `kv-capacity = 65536`, a switch
+  [launch configuration file](configuration.md#launch-configuration-files): `kv-capacity = 65536`, a switch
   `model-suspend = true` or `false`, and every other word (`device-profile = off`) as the option
   value. A section named after a model in `--models-dir` configures that model and needs no path.
   Comments start with `;` or `#`.
@@ -81,7 +81,7 @@ the same process.
   second Ctrl+C can abandon any in-progress router prefix-cache saves.
 - Each model receives its configuration in layers, lowest first: `[*]`, the model section, the
   router `--config` files, then the router command line. A later layer overrides an earlier one by
-  the rules of [launch configuration files](cli.md#launch-configuration-files). Each model runs
+  the rules of [launch configuration files](configuration.md#launch-configuration-files). Each model runs
   with the same configuration as a single-model server started with those arguments, except that
   the router owns the host, port, API key, and memory admission budget.
 
@@ -119,7 +119,7 @@ queue time and excludes eviction and load or wake time for that attempt.
 To make room, the router evicts only models that release a resource the incoming model lacks, in
 strict least-recently-used order. If host RAM or pinnable memory is short, the router unloads
 eligible sleeping models before evicting loaded models. If GPU VRAM is short, an idle loaded model
-goes to sleep only when it was started with [`--model-suspend`](#model-suspend) and host memory can
+goes to sleep only when it was started with [`--model-suspend`](server-endpoints.md#model-suspend) and host memory can
 hold both its snapshot and the incoming model load. Otherwise the router unloads it. If suspension
 fails for a reason other than a settling request, the router unloads the idle model instead. When
 the router evicts a sleeping model, it saves host-resident prefix caches (hybrid caches on Qwen3.5
@@ -146,7 +146,7 @@ asleep until you explicitly resume or unload it, and names that held model in an
 does not keep it awake. Once the router selects an idle model for eviction, it stops accepting new
 observations and waits for existing readers before releasing the service.
 A model whose Engine fails Engine-wide is unloaded and loads again on its next request
-(see [Stop the server](#stop-the-server)).
+(see [Stop the server](serving.md#stop-the-server)).
 
 On an RTX 3090 with Ternary Bonsai 2 27B and Qwen3.8-27B in the catalog (`--models-max 1
 --max-concurrency 8`), eight clients sent Bonsai 512-token requests one after another and a ninth
@@ -157,7 +157,7 @@ sent during the switch waited for Qwen's answer and Bonsai's load (8.8 s).
 
 | Method and path | Behavior |
 |---|---|
-| `GET /models` | every catalog model: `status.value` (`unloaded`, `loading`, `loaded`, `sleeping`, `unloading`), `status.args` (its serve arguments), `status.held` while the model stays out of memory until you load or resume it, `status.loading_phase` and `status.loading_progress` while it loads, `status.draining` while a loaded model takes no new requests to make way for another, `status.memory` (structured per-GPU, host RAM, and pinned byte views under `minimum`, `preferred`, `load_peak`, `wake_peak`, `effective`, `guaranteed`, `suspended.predicted`, `suspended.observed`, plus `blocked.resource` and `blocked.missing_bytes` when admission was blocked), `status.last_load_ms`, `status.last_evict_ms`, `status.last_eviction_reason` (`vram`, `ram`, `pinned_memory`, `count_limit`, `idle`, `manual`, `oom_recovery`), `status.failed` and `status.error` after a failed load, `aliases`, and `path`. A loaded or sleeping model adds the fields of [`GET /v1/models`](#models) |
+| `GET /models` | every catalog model: `status.value` (`unloaded`, `loading`, `loaded`, `sleeping`, `unloading`), `status.args` (its serve arguments), `status.held` while the model stays out of memory until you load or resume it, `status.loading_phase` and `status.loading_progress` while it loads, `status.draining` while a loaded model takes no new requests to make way for another, `status.memory` (structured per-GPU, host RAM, and pinned byte views under `minimum`, `preferred`, `load_peak`, `wake_peak`, `effective`, `guaranteed`, `suspended.predicted`, `suspended.observed`, plus `blocked.resource` and `blocked.missing_bytes` when admission was blocked), `status.last_load_ms`, `status.last_evict_ms`, `status.last_eviction_reason` (`vram`, `ram`, `pinned_memory`, `count_limit`, `idle`, `manual`, `oom_recovery`), `status.failed` and `status.error` after a failed load, `aliases`, and `path`. A loaded or sleeping model adds the fields of [`GET /v1/models`](server-endpoints.md#models) |
 | `POST /models/load` | `{"model": "<id>"}`: load the model, or wake it when it sleeps |
 | `POST /models/unload` | `{"model": "<id>"}`: unload it once its requests have finished. `{"model": "<id>", "wait": false}` does not wait: it answers `409` with the outcome `busy`, `loading`, or `unloading` instead. `{"all": true}` releases every model (see below) |
 | `POST /models/sleep` | `{"model": "<id>"}`: NInfer's addition, put an idle model to sleep; `409 model_busy` while it has requests. `"auto_resume": false` holds the model. When the model cannot suspend, host RAM cannot hold its snapshot, or the suspension fails, the router unloads the model instead, so the request always frees GPU memory. `{"all": true}` releases every model (see below) |

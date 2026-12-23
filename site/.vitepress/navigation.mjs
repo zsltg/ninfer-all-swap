@@ -52,6 +52,7 @@ export const sidebar = [
   group('Operate a server', [
     ['Startup flags', 'server-options'],
     ['Routing and replicas', 'routing'],
+    ['Swap demo recording', '/scripts/demo/'],
     ['Drafts and vision', 'server-drafting'],
     ['Request scheduling', 'scheduling'],
     ['Context cache', 'context-cache'],
@@ -181,6 +182,7 @@ export const sidebar = [
     ['Operational logging', 'maintainer/logging'],
     ['Release process', 'maintainer/release-process'],
     ['Contributors', '/CONTRIBUTORS'],
+    ['Security', '/SECURITY'],
     ['Changelog', '/changelog']
   ])
 ]

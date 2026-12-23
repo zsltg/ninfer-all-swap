@@ -75,7 +75,9 @@ jobs:
           fi
           grep -E '^Checked |^build complete in ' "$log" || tail -n 2 "$log"
       - uses: actions/upload-pages-artifact@v4
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+        if: >-
+          github.event_name != 'pull_request' && github.ref == 'refs/heads/master' &&
+          vars.ENABLE_DOCS_PAGES == 'true'
         env:
           # Send GNU tar's verbose file list to its index file. Keep stderr for errors.
           TAR_OPTIONS: --index-file=/dev/null
@@ -89,7 +91,8 @@ jobs:
     needs: build
     if: >-
       !cancelled() && needs.build.result == 'success' &&
-      github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/master' &&
+      vars.ENABLE_DOCS_PAGES == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
