@@ -1,6 +1,7 @@
 # NInfer-all-swap
 
 [![CI](https://img.shields.io/github/actions/workflow/status/zsltg/ninfer-all-swap/master.yml?branch=master&label=CI)](https://github.com/zsltg/ninfer-all-swap/actions/workflows/master.yml)
+[![Release](https://img.shields.io/github/v/release/zsltg/ninfer-all-swap)](https://github.com/zsltg/ninfer-all-swap/releases)
 [![Based on NInfer-all](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zsltg/ninfer-all-swap/badges/upstream.json)](https://github.com/iamwavecut/ninfer-all/commits/master)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20(WDDM)-informational)](docs/serving.md#several-models-router)
 [![CUDA](https://img.shields.io/badge/CUDA-12.8%2B%20%7C%2013.x-76B900)](docs/build-linux.md)

@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Discussions
+    url: https://github.com/zsltg/ninfer-all-swap/discussions
+    about: Ask questions, share router.ini presets, and compare swap timings.
+  - name: Security problem
+    url: https://github.com/zsltg/ninfer-all-swap/security/advisories/new
+    about: Report a vulnerability privately. Do not open a public issue.
+  - name: Upstream NInfer-all
+    url: https://github.com/iamwavecut/ninfer-all/issues
+    about: Report single-model engine, kernel, or converter bugs that are not specific to this fork.

@@ -1,0 +1,23 @@
+name: Feature request
+description: Propose a router, memory management, suspension, or telemetry change for this fork.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+      description: Describe the multi-model serving workflow or limit you hit today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the CLI flag, HTTP API, or router behavior you want.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Hardware and models (optional)
+      description: GPU, VRAM, RAM, and the model families you run together.

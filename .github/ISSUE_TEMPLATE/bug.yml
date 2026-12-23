@@ -1,0 +1,50 @@
+name: Bug report
+description: ninfer-serve router, memory admission, model suspension, or fork build fails or gives a wrong result.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Remove API keys, tokens, and private host names before you submit.
+        If you found a security problem, use the private report link in SECURITY.md instead of a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: Build or release
+      description: Release tag (for example `2026-12-23.1`) or commit hash from `git rev-parse --short HEAD`.
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, VRAM, RAM, and OS
+      description: For example `RTX 3090 (24 GB VRAM), 64 GB RAM, Ubuntu 24.04, CUDA 13.4` or `Windows 11 WDDM`.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and preset
+      description: The `ninfer-serve` command and the relevant `router.ini` sections.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+      description: Error message, HTTP status, or unexpected eviction or swap behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Router logs and GET /models output (optional)
+      description: Paste `router |` log lines and the relevant `GET /models` JSON if available.
+      render: text
