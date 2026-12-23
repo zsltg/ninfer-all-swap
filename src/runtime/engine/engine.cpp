@@ -91,13 +91,14 @@ EngineOptions with_family_context_cache(EngineOptions options) {
         option = "--graft";
     } else if (options.slot_auto_save.enabled) {
         option = "--auto-save-evicted";
-    } else if (options.suspend.enabled) {
+    } else if (options.suspend.enabled && !runtime::is_gemma4_artifact(options.artifact_path) &&
+               !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
         option = "--model-suspend";
     }
     if (option != nullptr) {
         throw std::invalid_argument(std::string(option) +
                                     " applies to Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM "
-                                    "artifacts");
+                                    "artifacts (and Gemma 4 / Qwen4 for --model-suspend)");
     }
     options.context_cache.mode = ContextCacheMode::Legacy;
     if (!options.context_cache.host_cache_sharing) {
@@ -1469,7 +1470,9 @@ public:
             [](auto& state) {
                 using CoreState = std::remove_cvref_t<decltype(state)>;
                 if constexpr (std::is_same_v<CoreState, std::unique_ptr<GenerationCore>> ||
-                              std::is_same_v<CoreState, std::unique_ptr<HybridGenerationCore>>) {
+                              std::is_same_v<CoreState, std::unique_ptr<HybridGenerationCore>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<runtime::Gemma4Core>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<runtime::Qwen4ExpCore>>) {
                     state->stop_for_eviction();
                 } else if constexpr (!std::is_same_v<CoreState, std::monostate>) {
                     state->stop();
@@ -1866,9 +1869,13 @@ bool Engine::supports_suspend(const EngineOptions& options) {
     if (options.wddm_evictable_budget || options.artifact_path.empty()) { return false; }
     try {
         const ArtifactInspection inspection = inspect_artifact(options.artifact_path);
-        if (inspection.kind != ArtifactKind::TextModel ||
-            (inspection.architecture != "Qwen3_5ForCausalLM" &&
-             inspection.architecture != "Qwen3_5MoeForCausalLM")) {
+        const bool supported_family =
+            inspection.architecture == "Qwen3_5ForCausalLM" ||
+            inspection.architecture == "Qwen3_5MoeForCausalLM" ||
+            inspection.architecture == "Gemma4ForCausalLM" ||
+            inspection.architecture == "Qwen4ExpForCausalLM" ||
+            inspection.architecture == "Qwen4ForCausalLM";
+        if (inspection.kind != ArtifactKind::TextModel || !supported_family) {
             return false;
         }
     } catch (const std::exception&) { return false; }
@@ -2557,7 +2564,9 @@ ResidencyStatus Engine::suspend(std::optional<bool> auto_resume) {
         [&](auto& core) -> ResidencyStatus {
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
-                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>>) {
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<runtime::Gemma4Core>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<runtime::Qwen4ExpCore>>) {
                 return core->suspend(auto_resume);
             } else {
                 throw std::invalid_argument("model suspend applies to Generation Engines");
@@ -2573,7 +2582,9 @@ ResidencyStatus Engine::resume() {
         [&](auto& core) -> ResidencyStatus {
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
-                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>>) {
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<runtime::Gemma4Core>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<runtime::Qwen4ExpCore>>) {
                 return core->resume();
             } else {
                 throw std::invalid_argument("model suspend applies to Generation Engines");
@@ -2588,7 +2599,9 @@ ResidencyStatus Engine::residency() const {
         [&](const auto& core) -> ResidencyStatus {
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
-                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>>) {
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<runtime::Gemma4Core>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<runtime::Qwen4ExpCore>>) {
                 return core->residency();
             } else {
                 return ResidencyStatus{};

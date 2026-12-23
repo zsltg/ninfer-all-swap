@@ -619,6 +619,38 @@ void test_qwen4_fallback_sequence() {
                 }
             }
         }
+
+        // G3: Gemma 4 and Qwen4 support native VMM suspend (releasing all device steady bytes and
+        // snapping device weights to host RAM only under SuspendWeightSource::Host).
+        for (const std::string_view arch :
+             {std::string_view("Gemma4ForCausalLM"), std::string_view("Qwen4ExpForCausalLM"),
+              std::string_view("Qwen4ForCausalLM")}) {
+            const auto dir =
+                make_directory(std::string(arch), /*text_bytes=*/4 * kGiB, /*expert_bytes=*/0);
+            EngineOptions susp_opts;
+            susp_opts.device               = 0;
+            susp_opts.max_concurrency      = 1;
+            susp_opts.max_context          = 8192;
+            susp_opts.suspend.enabled      = true;
+            susp_opts.suspend.weights      = SuspendWeightSource::Host;
+            susp_opts.suspend.snapshot_memory = SuspendSnapshotMemory::Pageable;
+            const LoadMemoryEstimate host_susp = estimate_artifact_load(susp_opts, dir, generous);
+            expect(host_susp.suspend_supported &&
+                       host_susp.devices[0].suspend_release_bytes ==
+                           host_susp.devices[0].steady_bytes &&
+                       host_susp.devices[0].suspend_retained_bytes == 0 &&
+                       host_susp.host.suspend_additional_ram_bytes == 4 * kGiB &&
+                       host_susp.host.suspend_reserved_bytes == 0,
+                   "Gemma 4 / Qwen4 host-weight suspend releases full GPU steady bytes and budgets weight copy");
+
+            susp_opts.suspend.weights = SuspendWeightSource::Artifact;
+            const LoadMemoryEstimate art_susp = estimate_artifact_load(susp_opts, dir, generous);
+            expect(art_susp.suspend_supported &&
+                       art_susp.devices[0].suspend_release_bytes ==
+                           art_susp.devices[0].steady_bytes &&
+                       art_susp.host.suspend_additional_ram_bytes == 0,
+                   "Gemma 4 / Qwen4 artifact-weight suspend requires zero additional host RAM");
+        }
     }
 }
 

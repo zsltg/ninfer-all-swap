@@ -1015,9 +1015,11 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
                                           std::optional<EngineMemoryBudget> budget,
                                           bool devices_support_vmm) {
     LoadMemoryEstimate out;
-    out.architecture      = read_architecture(directory);
-    out.suspend_supported = is_qwen35_core(out.architecture) &&
-                            resolved_options.suspend.enabled &&
+    out.architecture = read_architecture(directory);
+    const bool suspend_capable =
+        is_qwen35_core(out.architecture) || out.architecture == "Gemma4ForCausalLM" ||
+        is_qwen4_family(out.architecture);
+    out.suspend_supported = suspend_capable && resolved_options.suspend.enabled &&
                             !resolved_options.wddm_evictable_budget && devices_support_vmm;
     if (budget) { resolved_options.memory_budget = budget; }
     out.resolved_options = std::move(resolved_options);
@@ -1424,17 +1426,28 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
                        : 0ULL;
             dev.peak_bytes = sat_add(dev.steady_bytes, dev.transient_peak_bytes);
             if (out.suspend_supported) {
-                dev.suspend_release_bytes =
-                    sat_add(dev.weights_bytes,
-                            sat_add(dev.kv_cache_bytes,
-                                    sat_add(dev.recurrent_state_bytes, dev.expert_cache_bytes)));
-                dev.suspend_retained_bytes = dev.steady_bytes > dev.suspend_release_bytes
-                                                 ? dev.steady_bytes - dev.suspend_release_bytes
-                                                 : 0ULL;
-                suspend_state = sat_add(suspend_state,
-                                        sat_add(dev.kv_cache_bytes, dev.recurrent_state_bytes));
-                if (options.suspend.weights == SuspendWeightSource::Host) {
-                    suspend_state = sat_add(suspend_state, dev.weights_bytes);
+                if (is_qwen35_core(out.architecture)) {
+                    dev.suspend_release_bytes =
+                        sat_add(dev.weights_bytes,
+                                sat_add(dev.kv_cache_bytes,
+                                        sat_add(dev.recurrent_state_bytes, dev.expert_cache_bytes)));
+                    dev.suspend_retained_bytes = dev.steady_bytes > dev.suspend_release_bytes
+                                                     ? dev.steady_bytes - dev.suspend_release_bytes
+                                                     : 0ULL;
+                    suspend_state = sat_add(suspend_state,
+                                            sat_add(dev.kv_cache_bytes, dev.recurrent_state_bytes));
+                    if (options.suspend.weights == SuspendWeightSource::Host) {
+                        suspend_state = sat_add(suspend_state, dev.weights_bytes);
+                    }
+                } else {
+                    // Gemma 4 and Qwen4 release the executor and VMM weight arenas on suspend;
+                    // prefix state lives in host ContextImageStore, so host snapshot holds only
+                    // weights when SuspendWeightSource::Host is selected.
+                    dev.suspend_release_bytes  = dev.steady_bytes;
+                    dev.suspend_retained_bytes = 0ULL;
+                    if (options.suspend.weights == SuspendWeightSource::Host) {
+                        suspend_state = sat_add(suspend_state, dev.weights_bytes);
+                    }
                 }
             } else {
                 dev.suspend_release_bytes  = 0;
