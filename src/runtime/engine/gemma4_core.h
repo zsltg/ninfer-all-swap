@@ -51,6 +51,8 @@ struct Gemma4Instance {
     std::uint32_t capacity = 0;
     std::size_t free_after_weights = 0;
     std::size_t free_after_startup = 0;
+    // Resolved executor options kept for model suspend resume.
+    models::gemma4::ExecutorOptions executor_options;
     // --expert-profile-out: the routing profile written at request boundaries.
     std::filesystem::path record_profile;
 };
@@ -100,6 +102,11 @@ public:
     Gemma4Core& operator=(const Gemma4Core&) = delete;
 
     void stop() noexcept;
+    void stop_for_eviction() noexcept;
+
+    ResidencyStatus suspend(std::optional<bool> auto_resume);
+    ResidencyStatus resume();
+    [[nodiscard]] ResidencyStatus residency() const;
 
     // Session slots (session_slots.h): slot i is sequence i. Each runs between the worker's steps.
     [[nodiscard]] SessionSlotRecord save_slot(std::uint32_t slot,

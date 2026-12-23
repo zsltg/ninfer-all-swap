@@ -5,6 +5,7 @@
 #include "artifact/reader.h"
 #include "core/arena.h"
 #include "core/device_buffer.h"
+#include "core/device_snapshot.h"
 #include "core/device_wait.h"
 #include "core/host_memory.h"
 #include "core/host_pages.h"
@@ -252,7 +253,9 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     // artifact's (artifact::Reader).
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
-    const artifact::Reader reader(options.artifact_path, overlays, weight_values(options));
+    const auto retained_reader =
+        std::make_shared<artifact::Reader>(options.artifact_path, overlays, weight_values(options));
+    const artifact::Reader& reader = *retained_reader;
     const auto text = models::qwen4_exp::parse_text_config(reader.directory(), options.loop_depth);
     // Qwen3.8-Flash-Next, Qwen4-35B-A3B or dense Qwen4, in messages.
     const std::string family = models::qwen4_exp::family_name(text);
@@ -483,9 +486,11 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         proposal && models::proposal_reads_head(reader,
                                                 dflash2 ? "dflash2/final_hidden" : "mtp/final_hidden",
                                                 models::ProposalRowCheck::Every);
-    load.dflash2      = dflash2;
-    load.loop_depth   = options.loop_depth;
-    load.ada_fp8      = options.ada_fp8;
+    load.dflash2         = dflash2;
+    load.loop_depth      = options.loop_depth;
+    load.ada_fp8         = options.ada_fp8;
+    load.suspendable     = options.suspend.enabled;
+    load.retained_reader = options.suspend.enabled ? retained_reader : nullptr;
     if (dmtp) { load.dmtp = speculative.draft_model; }
     if (dspine) { load.dspine = speculative.draft_model; }
     // Tensor parallelism: every layer's mixer heads, routed experts and shared expert (dense Qwen4:
@@ -904,7 +909,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         }
         // With --expert-cache-mib auto, what startup left free beyond a margin becomes expert
         // slots; an explicit size or multi-model routing keeps the planned ceiling.
-        if (!options.expert_cache_bytes && !multi_model_auto_experts) {
+        instance->auto_grow_expert_cache = !options.expert_cache_bytes && !multi_model_auto_experts;
+        if (instance->auto_grow_expert_cache) {
             instance->executor->grow_expert_cache(kGrowthMargin);
         }
         instance->executor->add_history_span(kHistorySpanMargin);
@@ -912,6 +918,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     }
     instance->free_after_weights = free_after_weights;
     instance->free_after_startup = free_bytes();
+    instance->executor_options   = executor;
     std::string table_place      = has_ple ? "off" : "not used (no PLE layers)";
     if (!table.disabled && has_ple) {
         const std::string file = table.path.empty() ? "the artifact" : "its table artifact";
@@ -1382,10 +1389,23 @@ struct Qwen4ExpCore::Impl {
     std::size_t outstanding = 0;
     bool stopping           = false;
     bool failed             = false;
+    bool suspended          = false;
+    bool auto_resume        = true;
     std::uint64_t next_id   = 1;
+
+    const ModelSuspendOptions suspend_options;
+    std::optional<DeviceSnapshot> weight_snapshot;
+    std::uint64_t suspend_count              = 0;
+    std::uint64_t resume_count               = 0;
+    std::uint64_t last_executor_device_bytes = 0;
+    std::optional<ResidencyTransition> last_suspend;
+    std::optional<ResidencyTransition> last_resume;
+    std::string last_suspend_error;
 
     mutable std::mutex stats_mutex;
     RuntimeStats stats;
+    ResidencyStatus published_residency;
+    MemorySummary published_memory_summary;
 
     // Worker-owned.
     std::vector<Slot> slots; // by executor sequence
@@ -1492,7 +1512,10 @@ struct Qwen4ExpCore::Impl {
                                 options.expert_residency == ExpertResidency::Device
                             ? 8
                             : 0),
-          diagnostics(options.diagnostic_observer), slots(i.executor->options().sequences),
+          diagnostics(options.diagnostic_observer),
+          auto_resume(options.suspend.auto_resume),
+          suspend_options(options.suspend),
+          slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
@@ -1608,14 +1631,14 @@ struct Qwen4ExpCore::Impl {
                       budget / 4, 2 * Store::page_rounded(i.executor->image_bytes(max_context)))
                 : 0;
             const std::string profile = profile_name(options);
-            auto* executor            = i.executor.get();
             store.configure(
                 context_image_store_options(cache, budget, reserve, profile, device,
-                                            [executor](std::uint32_t position) {
-                                                return executor->image_stable_bytes(position);
+                                            [this](std::uint32_t position) {
+                                                return instance.executor->image_stable_bytes(
+                                                    position);
                                             }),
                 profile,
-                [executor](std::uint32_t position) { return executor->image_bytes(position); },
+                [this](std::uint32_t position) { return instance.executor->image_bytes(position); },
                 {});
             lineages.resize(slots.size());
             host_refused = store.pin_reserve();
@@ -1630,6 +1653,19 @@ struct Qwen4ExpCore::Impl {
         }
         i.executor->set_span_progress(
             [this](std::uint32_t done, std::uint32_t layers) { count_span(done, layers); });
+        if (suspend_options.enabled && instance.model->weights_suspendable() &&
+            suspend_options.weights == SuspendWeightSource::Host) {
+            const auto mem = suspend_options.snapshot_memory == SuspendSnapshotMemory::Pinned
+                                 ? DeviceSnapshot::Memory::Pinned
+                                 : DeviceSnapshot::Memory::Pageable;
+            const std::size_t pinned_cap =
+                mem == DeviceSnapshot::Memory::Pinned
+                    ? static_cast<std::size_t>(instance.model->weight_backing_bytes())
+                    : 0;
+            weight_snapshot.emplace(mem, pinned_cap);
+        }
+        publish_memory_summary();
+        publish_residency();
         worker = std::thread([this, pin_images_ahead] {
             const DeviceWaitWatch watched(device, "Qwen4-family worker");
             device.bind_to_current_thread();
@@ -1810,7 +1846,7 @@ struct Qwen4ExpCore::Impl {
                 const auto ready = [&] {
                     return stopping || !pending.empty() || any_active() || session.tasks.pending();
                 };
-                if (!ready() && pin_images_ahead && store.pins_ahead() &&
+                if (!ready() && !suspended && pin_images_ahead && store.pins_ahead() &&
                     !queue_cv.wait_for(lock, kPinAheadGrace, ready)) {
                     lock.unlock();
                     store.pin_ahead();
@@ -1833,6 +1869,35 @@ struct Qwen4ExpCore::Impl {
                     return;
                 }
                 session.tasks.run_queued(lock);
+                if (suspended) {
+                    if (pending.empty()) { continue; }
+                    if (!auto_resume) {
+                        auto waiting = std::move(pending);
+                        pending.clear();
+                        lock.unlock();
+                        const auto unavailable = std::make_exception_ptr(RequestError(
+                            RequestErrorKind::Unavailable, "model is suspended"));
+                        for (auto& item : waiting) { complete(item, unavailable); }
+                        publish_stats();
+                        continue;
+                    }
+                    lock.unlock();
+                    try {
+                        resume_on_worker();
+                    } catch (const std::exception& error) {
+                        std::deque<std::shared_ptr<Request>> waiting;
+                        {
+                            std::lock_guard qlock(queue_mutex);
+                            waiting = std::move(pending);
+                            pending.clear();
+                        }
+                        const auto unavailable = std::make_exception_ptr(
+                            RequestError(RequestErrorKind::Unavailable, error.what()));
+                        for (auto& item : waiting) { complete(item, unavailable); }
+                        publish_stats();
+                        continue;
+                    }
+                }
             }
             bool worked = true;
             try {
@@ -1896,9 +1961,264 @@ struct Qwen4ExpCore::Impl {
         stats.waiting_requests = static_cast<std::uint32_t>(pending.size());
     }
 
+    void publish_memory_summary() {
+        if (!instance.executor) { return; }
+        const auto& model_stats = instance.model->storage_stats();
+        const auto memory       = instance.executor->memory();
+        const auto arena        = [](std::uint64_t bytes) {
+            return ArenaMemorySummary{bytes, bytes, bytes};
+        };
+        const auto* drafter                 = instance.model->dspine();
+        const auto* dmtp                    = instance.model->dmtp();
+        const std::uint64_t drafter_weights = dmtp      ? dmtp->backing.stats().device_capacity_bytes
+                                              : drafter ? drafter->device_bytes()
+                                                        : 0U;
+        std::vector<DeviceMemorySummary> devices;
+        std::uint64_t total_exec_bytes = 0;
+        for (std::size_t r = 0; r < device.size(); ++r) {
+            const auto& rank = memory.ranks.at(r);
+            const std::uint64_t rank_weights =
+                (r < model_stats.device_capacity_by_rank.size()
+                     ? model_stats.device_capacity_by_rank[r]
+                     : 0) +
+                (r == 0 ? drafter_weights : 0U);
+            total_exec_bytes +=
+                rank.state_bytes + rank.workspace_bytes + rank.expert_cache_bytes;
+            devices.push_back({.device             = device.rank(r).device,
+                               .weights            = arena(rank_weights),
+                               .sequence           = arena(rank.state_bytes),
+                               .workspace          = arena(rank.workspace_bytes),
+                               .expert_cache_bytes = rank.expert_cache_bytes});
+        }
+        last_executor_device_bytes = total_exec_bytes;
+        MemorySummary out;
+        out.device      = devices.front().device;
+        out.max_context = max_context;
+        out.kv_capacity =
+            instance.executor->shared_context()
+                ? instance.executor->context_pages() * std::uint32_t(kPagedKVPageSize)
+                : device_kv_capacity(*this);
+        out.kv_cache                      = instance.executor->options().kv_cache;
+        out.host_kv_capacity_bytes        = store.host_budget();
+        out.host_cache_refused_bytes      = host_refused;
+        out.weights                       = devices.front().weights;
+        out.sequence                      = devices.front().sequence;
+        out.workspace                     = devices.front().workspace;
+        out.expert_cache_bytes            = memory.expert_cache_bytes;
+        out.kv_payload_bytes              = memory.kv_bytes;
+        out.runtime_reservation_bytes     = memory.state_bytes + memory.workspace_bytes;
+        out.available_after_weights_bytes = instance.free_after_weights;
+        out.available_after_startup_bytes = instance.free_after_startup;
+        out.host_ngram_bytes              = instance.executor->ngram_resident_bytes();
+        if (devices.size() > 1) { out.devices = std::move(devices); }
+        std::lock_guard lock(stats_mutex);
+        out.host_kv_occupied_bytes = stats.host_kv_occupied_bytes;
+        published_memory_summary   = std::move(out);
+    }
+
+    void publish_residency() {
+        const bool enabled = suspend_options.enabled && instance.model->weights_suspendable();
+        ResidencyStatus status;
+        status.enabled = enabled;
+        {
+            std::lock_guard qlock(queue_mutex);
+            status.state       = suspended ? ModelResidency::Suspended : ModelResidency::Resident;
+            status.auto_resume = auto_resume;
+        }
+        status.releasable_device_bytes =
+            enabled ? instance.model->weight_backing_bytes() + last_executor_device_bytes : 0;
+        status.host_snapshot_bytes = weight_snapshot ? weight_snapshot->bytes() : 0;
+        status.host_reserved_bytes =
+            (weight_snapshot && suspend_options.snapshot_memory == SuspendSnapshotMemory::Pinned)
+                ? weight_snapshot->host_capacity_bytes()
+                : 0;
+        status.suspend_count = suspend_count;
+        status.resume_count  = resume_count;
+        status.last_suspend  = last_suspend;
+        status.last_resume   = last_resume;
+        status.last_error    = last_suspend_error;
+        std::lock_guard lock(stats_mutex);
+        published_residency = std::move(status);
+    }
+
+    static std::vector<DeviceSnapshot::Range>
+    weight_ranges(const std::vector<artifact::MaterializedArtifact::RankArena>& arenas) {
+        std::vector<DeviceSnapshot::Range> out;
+        out.reserve(arenas.size());
+        for (const auto& arena : arenas) {
+            out.push_back({arena.rank, arena.span.data, arena.span.bytes});
+        }
+        return out;
+    }
+
+    void rebuild_executor_and_snapshots() {
+        instance.executor = std::make_unique<models::qwen4_exp::Executor>(
+            *instance.model, device, instance.executor_options);
+        instance.executor->warm_up();
+        for (auto& slot : slots) {
+            instance.executor->size_snapshot(slot.snapshot);
+            if (holds_ready) { instance.executor->size_snapshot(slot.hold); }
+        }
+        if (instance.auto_grow_expert_cache) {
+            instance.executor->grow_expert_cache(kGrowthMargin);
+        }
+        instance.executor->add_history_span(kHistorySpanMargin);
+        instance.executor->set_span_progress(
+            [this](std::uint32_t done, std::uint32_t layers) { count_span(done, layers); });
+    }
+
+    void suspend_on_worker(std::optional<bool> requested_auto_resume) {
+        if (!suspend_options.enabled || !instance.model->weights_suspendable()) {
+            throw std::invalid_argument("model suspend is not enabled for this Engine");
+        }
+        {
+            std::lock_guard lock(queue_mutex);
+            if (suspended) {
+                auto_resume = requested_auto_resume.value_or(suspend_options.auto_resume);
+                publish_residency();
+                return;
+            }
+            if (!pending.empty() || any_active() || outstanding > 0) {
+                throw RequestError(RequestErrorKind::Overloaded,
+                                   "model suspend requires an idle engine");
+            }
+        }
+        const auto start = Clock::now();
+        for (std::uint32_t s = 0; s < slots.size(); ++s) {
+            retire(s);
+            forget(slots[s]);
+            slots[s].snapshot = {};
+            slots[s].hold     = {};
+            if (s < lineages.size()) { lineages[s] = {}; }
+        }
+        device.synchronize();
+        ResidencyTransition transition;
+        instance.executor.reset();
+        try {
+            if (weight_snapshot) {
+                const auto ranges = weight_ranges(instance.model->device_weight_arenas());
+                const auto wstats = weight_snapshot->capture(device, ranges);
+                transition.weight_bytes   = wstats.bytes;
+                transition.weight_seconds = wstats.seconds;
+            }
+            instance.model->release_device_weights();
+        } catch (...) {
+            if (weight_snapshot) { weight_snapshot->clear(); }
+            try {
+                if (!instance.model->weights_resident()) {
+                    instance.model->restore_device_weight_backing(device);
+                    (void)instance.model->reload_device_weights(device);
+                }
+                rebuild_executor_and_snapshots();
+                publish_memory_summary();
+            } catch (...) {}
+            throw;
+        }
+        transition.seconds =
+            std::chrono::duration<double>(Clock::now() - start).count();
+        {
+            std::lock_guard lock(queue_mutex);
+            suspended   = true;
+            auto_resume = requested_auto_resume.value_or(suspend_options.auto_resume);
+        }
+        ++suspend_count;
+        last_suspend = transition;
+        publish_residency();
+        publish_stats();
+    }
+
+    void resume_on_worker() {
+        if (!suspend_options.enabled || !instance.model->weights_suspendable()) {
+            throw std::invalid_argument("model suspend is not enabled for this Engine");
+        }
+        {
+            std::lock_guard lock(queue_mutex);
+            if (!suspended) { return; }
+        }
+        const auto start = Clock::now();
+        ResidencyTransition transition;
+        try {
+            instance.model->restore_device_weight_backing(device);
+            if (weight_snapshot && !weight_snapshot->empty()) {
+                const auto wstats         = weight_snapshot->restore(device);
+                transition.weight_bytes   = wstats.bytes;
+                transition.weight_seconds = wstats.seconds;
+            } else {
+                const auto reload              = instance.model->reload_device_weights(device);
+                transition.weight_bytes        = reload.h2d_bytes;
+                transition.weight_seconds      = reload.upload_seconds;
+                transition.artifact_read_bytes = reload.read_bytes;
+            }
+            rebuild_executor_and_snapshots();
+        } catch (const std::exception& error) {
+            for (auto& slot : slots) {
+                slot.snapshot = {};
+                slot.hold     = {};
+            }
+            instance.executor.reset();
+            try {
+                instance.model->release_device_weights();
+            } catch (...) {}
+            last_suspend_error = error.what();
+            publish_residency();
+            throw;
+        } catch (...) {
+            for (auto& slot : slots) {
+                slot.snapshot = {};
+                slot.hold     = {};
+            }
+            instance.executor.reset();
+            try {
+                instance.model->release_device_weights();
+            } catch (...) {}
+            last_suspend_error = "model resume failed";
+            publish_residency();
+            throw;
+        }
+        if (weight_snapshot) { weight_snapshot->clear(); }
+        transition.seconds =
+            std::chrono::duration<double>(Clock::now() - start).count();
+        {
+            std::lock_guard lock(queue_mutex);
+            suspended = false;
+        }
+        ++resume_count;
+        last_resume = transition;
+        last_suspend_error.clear();
+        publish_memory_summary();
+        publish_residency();
+        publish_stats();
+    }
+
+    void ensure_resident_on_worker() {
+        bool need_resume = false;
+        bool allow_auto  = false;
+        {
+            std::lock_guard lock(queue_mutex);
+            need_resume = suspended;
+            allow_auto  = auto_resume;
+        }
+        if (!need_resume) { return; }
+        if (!allow_auto) {
+            throw RequestError(RequestErrorKind::Unavailable, "model is suspended");
+        }
+        resume_on_worker();
+    }
+
     // Every request gauge, from the worker, which owns the slots and the executor.
     void publish_stats() {
         publish_slot_states(*this);
+        if (!instance.executor) {
+            std::lock_guard lock(queue_mutex);
+            std::lock_guard stats_lock(stats_mutex);
+            stats.waiting_requests          = static_cast<std::uint32_t>(pending.size());
+            stats.running_requests          = 0;
+            stats.prefilling_requests       = 0;
+            stats.decode_ready_requests     = 0;
+            stats.device_kv_occupied_tokens = 0;
+            stats.shared_kv_tokens          = 0;
+            return;
+        }
         const NgramTableStats ngram = instance.executor->ngram_stats();
         const auto cache            = instance.executor->expert_cache_stats();
         const ExpertResidencyStats experts{.routes               = cache.routes,
@@ -1959,7 +2279,9 @@ struct Qwen4ExpCore::Impl {
             return;
         }
         try {
-            for (std::uint32_t s = 0; s < slots.size(); ++s) { retire(s); }
+            if (!suspended && instance.executor) {
+                for (std::uint32_t s = 0; s < slots.size(); ++s) { retire(s); }
+            }
             if (!cache_file.empty()) {
                 save_prefix_cache(store, cache_file, cache_identity, cache_save, diagnostics);
             }
@@ -5056,8 +5378,30 @@ void Qwen4ExpCore::stop() noexcept {
     impl_->queue_cv.notify_all();
 }
 
+void Qwen4ExpCore::stop_for_eviction() noexcept { stop(); }
+
+ResidencyStatus Qwen4ExpCore::suspend(std::optional<bool> auto_resume) {
+    return impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
+        impl_->suspend_on_worker(auto_resume);
+        return residency();
+    });
+}
+
+ResidencyStatus Qwen4ExpCore::resume() {
+    return impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
+        impl_->resume_on_worker();
+        return residency();
+    });
+}
+
+ResidencyStatus Qwen4ExpCore::residency() const {
+    std::lock_guard lock(impl_->stats_mutex);
+    return impl_->published_residency;
+}
+
 SessionSlotRecord Qwen4ExpCore::save_slot(std::uint32_t slot, const std::string& expected_digest) {
     return impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
+        impl_->ensure_resident_on_worker();
         return save_slot_record(*impl_, slot, expected_digest);
     });
 }
@@ -5065,19 +5409,27 @@ SessionSlotRecord Qwen4ExpCore::save_slot(std::uint32_t slot, const std::string&
 std::pair<std::uint32_t, std::string> Qwen4ExpCore::restore_slot(std::uint32_t slot,
                                                          std::span<const std::uint8_t> record) {
     return impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
+        impl_->ensure_resident_on_worker();
         return restore_slot_record(*impl_, slot, record);
     });
 }
 
 std::uint32_t Qwen4ExpCore::erase_slot(std::uint32_t slot, const std::string& expected_digest) {
     return impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
+        impl_->ensure_resident_on_worker();
         return erase_slot_session(*impl_, slot, expected_digest);
     });
 }
 
 void Qwen4ExpCore::clear_context_cache() {
-    impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv,
-                             [&] { runtime::clear_context_cache(*impl_); });
+    impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
+        if (impl_->suspended || !impl_->instance.executor) {
+            impl_->store.drop_if([](const auto&) { return true; });
+            impl_->publish_stats();
+            return;
+        }
+        runtime::clear_context_cache(*impl_);
+    });
 }
 
 std::vector<SlotState> Qwen4ExpCore::slot_states() const {
@@ -5329,6 +5681,8 @@ std::vector<Qwen4ExpCore::Submission> Qwen4ExpCore::submit_group(std::vector<Gro
 std::vector<float> Qwen4ExpCore::score(models::qwen3_5::PreparedPrompt prompt,
                                        std::uint32_t first_target) {
     const std::vector<TokenId> tokens(prompt.token_ids().begin(), prompt.token_ids().end());
+    impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv,
+                             [&] { impl_->ensure_resident_on_worker(); });
     {
         std::lock_guard lock(impl_->queue_mutex);
         if (impl_->stopping || impl_->failed) {
@@ -5355,53 +5709,9 @@ std::vector<float> Qwen4ExpCore::score(models::qwen3_5::PreparedPrompt prompt,
 }
 
 MemorySummary Qwen4ExpCore::memory_summary() const {
-    const auto& stats  = impl_->instance.model->storage_stats();
-    const auto memory  = impl_->instance.executor->memory();
-    const auto arena   = [](std::uint64_t bytes) {
-        return ArenaMemorySummary{bytes, bytes, bytes};
-    };
-    // Standalone drafters load beside the target on its first device.
-    const auto* drafter                 = impl_->instance.model->dspine();
-    const auto* dmtp                    = impl_->instance.model->dmtp();
-    const std::uint64_t drafter_weights = dmtp      ? dmtp->backing.stats().device_capacity_bytes
-                                          : drafter ? drafter->device_bytes()
-                                                    : 0U;
-    std::vector<DeviceMemorySummary> devices;
-    for (std::size_t r = 0; r < impl_->device.size(); ++r) {
-        const auto& rank = memory.ranks.at(r);
-        const std::uint64_t rank_weights =
-            (r < stats.device_capacity_by_rank.size() ? stats.device_capacity_by_rank[r] : 0) +
-            (r == 0 ? drafter_weights : 0U);
-        devices.push_back({.device    = impl_->device.rank(r).device,
-                           .weights   = arena(rank_weights),
-                           .sequence  = arena(rank.state_bytes),
-                           .workspace = arena(rank.workspace_bytes),
-                           .expert_cache_bytes = rank.expert_cache_bytes});
-    }
-    MemorySummary out;
-    out.device                    = devices.front().device;
-    out.max_context               = impl_->max_context;
-    out.kv_capacity =
-        impl_->instance.executor->shared_context()
-            ? impl_->instance.executor->context_pages() * std::uint32_t(kPagedKVPageSize)
-            : device_kv_capacity(*impl_);
-    out.kv_cache                      = impl_->instance.executor->options().kv_cache;
-    out.host_kv_capacity_bytes        = impl_->store.host_budget();
-    out.host_cache_refused_bytes      = impl_->host_refused;
-    {
-        std::lock_guard lock(impl_->stats_mutex);
-        out.host_kv_occupied_bytes = impl_->stats.host_kv_occupied_bytes;
-    }
-    out.weights                   = devices.front().weights;
-    out.sequence                  = devices.front().sequence;
-    out.workspace                 = devices.front().workspace;
-    out.expert_cache_bytes        = memory.expert_cache_bytes;
-    out.kv_payload_bytes          = memory.kv_bytes;
-    out.runtime_reservation_bytes = memory.state_bytes + memory.workspace_bytes;
-    out.available_after_weights_bytes = impl_->instance.free_after_weights;
-    out.available_after_startup_bytes = impl_->instance.free_after_startup;
-    out.host_ngram_bytes              = impl_->instance.executor->ngram_resident_bytes();
-    if (devices.size() > 1) { out.devices = std::move(devices); }
+    std::lock_guard lock(impl_->stats_mutex);
+    MemorySummary out          = impl_->published_memory_summary;
+    out.host_kv_occupied_bytes = impl_->stats.host_kv_occupied_bytes;
     return out;
 }
 
@@ -5412,7 +5722,7 @@ RuntimeStats Qwen4ExpCore::runtime_stats() const {
 
 bool Qwen4ExpCore::is_available() const {
     std::lock_guard lock(impl_->queue_mutex);
-    return !impl_->stopping && !impl_->failed;
+    return !impl_->stopping && !impl_->failed && !(impl_->suspended && !impl_->auto_resume);
 }
 
 bool Qwen4ExpCore::has_failed() const {

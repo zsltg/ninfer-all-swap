@@ -50,6 +50,9 @@ struct Qwen4ExpInstance {
     // Free memory of the primary device once the weights were placed, and after startup.
     std::size_t free_after_weights = 0;
     std::size_t free_after_startup = 0;
+    // Resolved executor options and startup flags kept for model suspend resume.
+    models::qwen4_exp::ExecutorOptions executor_options;
+    bool auto_grow_expert_cache = false;
     // SHA-256 (hex) of the n-gram table the PLE layers read; empty without it. The table's values
     // enter every layer's state, so a context store belongs to one table.
     std::string ngram_table_digest;
@@ -101,6 +104,11 @@ public:
     Qwen4ExpCore& operator=(const Qwen4ExpCore&) = delete;
 
     void stop() noexcept;
+    void stop_for_eviction() noexcept;
+
+    ResidencyStatus suspend(std::optional<bool> auto_resume);
+    ResidencyStatus resume();
+    [[nodiscard]] ResidencyStatus residency() const;
 
     // Session slots (session_slots.h): slot i is sequence i. Each runs between the worker's steps.
     [[nodiscard]] SessionSlotRecord save_slot(std::uint32_t slot,
