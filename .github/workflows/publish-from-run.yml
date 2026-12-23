@@ -47,6 +47,6 @@ jobs:
       - name: Publish verified assets with command trace
         env:
           GH_TOKEN: ${{ github.token }}
-          GITHUB_SHA: ${{ inputs.revision }}
+          TARGET_SHA: ${{ inputs.revision }}
           NINFER_VERSION: ${{ inputs.version }}
-        run: bash -x .github/scripts/publish-native-release.sh
+        run: GITHUB_SHA="$TARGET_SHA" bash -x .github/scripts/publish-native-release.sh
