@@ -13,6 +13,16 @@ See the [contribution guide](CONTRIBUTING.md) for work on this fork and the [con
 
 Upstream [NInfer-all](https://github.com/iamwavecut/ninfer-all#readme) is a C++ and CUDA inference engine for NVIDIA GPUs (`sm_60` through `sm_120a`) that runs Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, Gemma 4, Flint, DeepSeek-V4.1-Flash, Hy4-Flash, and Inkling 2 models over the OpenAI, Anthropic, and llama.cpp APIs. For general documentation, supported models, build steps, and single-model server usage, read the [upstream NInfer-all README](https://github.com/iamwavecut/ninfer-all#readme) and [docs/README.md](docs/README.md).
 
+## What's New
+
+- **2026-12-23** `ninfer-serve` now falls back to a compatible Qwen4 n-gram table in another supported row format when no exact match exists beside the model or in `--models-dir`. Gemma 4 and Qwen4 models now support native VMM GPU suspension and resume while preserving prefix caches. CI now runs `ASan`, `UBSan`, and `TSan` on router and memory tests, scans for secrets, and updates the upstream base badge.
+- **2026-12-18** Router mode added `--model-suspend auto`, standalone n-gram and Engram table auto-binding, bulk VRAM release (`POST /models/unload` with `{"all": true}`), and loading progress fields in `GET /models`. It also added `--models-cache-dir` and `--models-cache-gib-per-model` for per-model disk prefix caches.
+- **2026-12-17** Router mode added a read-only admission planner with `POST /models/plan`, structured `status.memory` plans in `GET /models`, `model_memory` events in `/models/sse`, admission wait cancellation on client disconnect, and 21 `ninfer:router_*` Prometheus metrics in `GET /metrics`.
+- **2026-12-16** Router mode added reservation-coordinated concurrent loading (`--models-load-concurrency`), elastic host memory admission for MoE models with automatic disk spill, and structured `router | <event>` logs. Windows builds now keep a standalone `VCPKG_ROOT` and stage `libz.dll` automatically.
+- **2026-12-15** `ninfer-serve` gained memory-aware routing and swapping with pre-load VRAM, host RAM, and pinned memory estimation, live GPU and host probes (including WDDM budgets on Windows and WSL2), automatic LRU eviction and suspension, sleeping eviction without GPU resume, and HTTP 503 error codes.
+
+See [CHANGELOG](./CHANGELOG) for the upstream NInfer-all release timeline.
+
 ## Demo
 
 The recording below shows `ninfer-serve` running in router mode on a 24 GB GPU with 64 GB or more of host RAM (top pane: `ninfer-serve` logs, bottom pane: client requests). `qwen3.8-27b` suspends to host RAM when `gemma-4-26b-a4b` loads, and requesting `qwen3.8-27b` again evicts `gemma-4-26b-a4b` and wakes `qwen3.8-27b` from host RAM. See [scripts/demo/README.md](scripts/demo/README.md) to re-record it.
