@@ -1,0 +1,56 @@
+# Runs the fork's CPU router and memory-budget tests under AddressSanitizer +
+# UndefinedBehaviorSanitizer and ThreadSanitizer without requiring a GPU or CUDA.
+name: Router sanitizers
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'include/ninfer/**'
+      - 'src/artifact/**'
+      - 'src/core/**'
+      - 'src/product/launch_config/**'
+      - 'src/runtime/engine/**'
+      - 'src/serve/**'
+      - 'tests/test_memory_budget.cpp'
+      - 'tests/test_model_registry.cpp'
+      - 'tests/host/**'
+      - 'scripts/run-router-sanitizers.sh'
+      - '.github/workflows/router-sanitizers.yml'
+  pull_request:
+    paths:
+      - 'include/ninfer/**'
+      - 'src/artifact/**'
+      - 'src/core/**'
+      - 'src/product/launch_config/**'
+      - 'src/runtime/engine/**'
+      - 'src/serve/**'
+      - 'tests/test_memory_budget.cpp'
+      - 'tests/test_model_registry.cpp'
+      - 'tests/host/**'
+      - 'scripts/run-router-sanitizers.sh'
+      - '.github/workflows/router-sanitizers.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: router-sanitizers-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  sanitize:
+    name: Router tests (${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [asan, tsan]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install zstd development library
+        run: .github/scripts/install-ubuntu-packages.sh libzstd-dev
+      - name: Build and run router tests under ${{ matrix.mode }}
+        run: bash scripts/run-router-sanitizers.sh "${{ matrix.mode }}"
