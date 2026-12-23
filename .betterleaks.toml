@@ -1,0 +1,34 @@
+# Betterleaks configuration for ninfer-all-swap.
+# Used by .github/workflows/secrets.yml to scan the working tree and new commits.
+# Keep filter above [extend] because TOML attaches keys after a table header to that table.
+
+filter = '''
+(
+  finding["rule_id"] == "curl-auth-header"
+  && matchesAny(attributes["path"], [
+    `^docs/server-endpoints\.md$`,
+    `^docs/serving\.md$`
+  ])
+) || (
+  finding["rule_id"] == "private-key"
+  && attributes["path"] == "tests/tls_fixture.h"
+) || (
+  finding["rule_id"] == "generic-api-key"
+  && matchesAny(attributes["path"], [
+    `^docs/edge0\.md$`,
+    `^src/ops/linear(_swiglu)?/nvfp4/`
+  ])
+)
+'''
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore local build outputs, local scratch/notes, and vendored third-party trees."
+paths = [
+  '''^\.local/''',
+  '''^build/''',
+  '''^build-router/''',
+  '''^third_party/''',
+]
