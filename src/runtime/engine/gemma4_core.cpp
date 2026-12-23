@@ -694,6 +694,7 @@ struct Gemma4Core::Impl {
     const std::chrono::milliseconds pending_timeout;
     const std::uint32_t domain;
     const bool structured_output;
+    const bool vision_ready;
     const models::qwen3_5::VisionEmbeddings encoded_media;
     const bool reuse_prefixes;
     const std::uint32_t drafts;       // the drafter's drafts a round; 0 without speculation
@@ -731,6 +732,29 @@ struct Gemma4Core::Impl {
     std::optional<ResidencyTransition> last_suspend;
     std::optional<ResidencyTransition> last_resume;
     std::string last_suspend_error;
+
+    struct SuspendedSlot {
+        std::uint32_t slot = 0;
+        std::vector<TokenId> fed;
+        std::vector<TokenId> anchor;
+        std::vector<MediaMark> media;
+        std::vector<MediaMark> anchor_media;
+        PrefixReusePath anchor_path = PrefixReusePath::PrivateTurnClosure;
+        std::uint64_t last_used     = 0;
+        bool disposable             = false;
+        std::vector<std::byte> image_bytes;
+        models::gemma4::SequenceImage image;
+        std::vector<std::byte> anchor_image_bytes;
+        models::gemma4::SequenceImage anchor_image;
+    };
+    struct SlotSizeCache {
+        std::size_t fed_len    = 0;
+        std::size_t anchor_len = 0;
+        std::uint64_t bytes    = 0;
+    };
+    std::vector<SuspendedSlot> suspended_slots;
+    std::uint64_t suspended_slot_bytes = 0;
+    mutable std::vector<SlotSizeCache> slot_size_cache;
 
     // Whether a step of that many requests, all drafting, runs a round or a plain step.
     runtime::BatchSpeculationGate batch_gate;
@@ -805,6 +829,7 @@ struct Gemma4Core::Impl {
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
+          vision_ready(i.executor->vision()),
           encoded_media(i.frontend.vision_embedding_cache(), options),
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
@@ -1122,6 +1147,7 @@ struct Gemma4Core::Impl {
     }
 
     void complete(const std::shared_ptr<Request>& request, std::exception_ptr error) {
+        publish_pending_slot_bytes();
         {
             std::lock_guard lock(request->mutex);
             if (!request->response_done) {
@@ -1135,6 +1161,7 @@ struct Gemma4Core::Impl {
     }
 
     void complete(const std::shared_ptr<Request>& request, GenerationResult result) {
+        publish_pending_slot_bytes();
         {
             std::lock_guard lock(request->mutex);
             if (!request->response_done) {
@@ -1195,6 +1222,7 @@ struct Gemma4Core::Impl {
                     return;
                 }
                 session.tasks.run_queued(lock);
+                if (stopping || failed) { continue; }
                 if (suspended) {
                     if (pending.empty()) { continue; }
                     if (!auto_resume) {
@@ -1257,14 +1285,29 @@ struct Gemma4Core::Impl {
             ++running;
             ++(slot.request->decoding ? decoding : prefilling);
         }
-        const std::uint64_t kv_tokens = device_kv_tokens(*this);
+        const std::uint64_t kv_tokens    = device_kv_tokens(*this);
+        const std::uint64_t pending_slot = retained_slot_bytes();
+        std::optional<ExpertResidencyStats> expert_snapshot;
+        if (instance.executor) {
+            const auto experts = instance.executor->expert_stats();
+            const auto memory  = instance.executor->memory().experts;
+            expert_snapshot    = ExpertResidencyStats{
+                   .routes            = experts.pairs,
+                   .hits              = experts.pair_hits,
+                   .cpu_routes        = experts.cpu_pairs,
+                   .admitted          = experts.admissions + experts.lent_admissions,
+                   .transferred_bytes = experts.copied_bytes,
+                   .slots             = memory.cache_slots + memory.lent_slots};
+        }
         std::lock_guard lock(queue_mutex);
         std::lock_guard stats_lock(stats_mutex);
-        stats.waiting_requests      = static_cast<std::uint32_t>(pending.size());
-        stats.running_requests      = running;
-        stats.prefilling_requests   = prefilling;
-        stats.decode_ready_requests = decoding;
-        stats.device_kv_occupied_tokens = kv_tokens;
+        stats.waiting_requests                           = static_cast<std::uint32_t>(pending.size());
+        stats.running_requests                           = running;
+        stats.prefilling_requests                        = prefilling;
+        stats.decode_ready_requests                      = decoding;
+        stats.device_kv_occupied_tokens                  = kv_tokens;
+        published_residency.pending_state_snapshot_bytes = pending_slot;
+        if (expert_snapshot) { stats.experts = *expert_snapshot; }
     }
 
     // Drops every stored image of a prefix of the request's prompt.
@@ -1359,11 +1402,13 @@ struct Gemma4Core::Impl {
         }
         status.releasable_device_bytes =
             enabled ? instance.model->weight_backing_bytes() + last_executor_device_bytes : 0;
-        status.host_snapshot_bytes = weight_snapshot ? weight_snapshot->bytes() : 0;
+        status.host_snapshot_bytes =
+            (weight_snapshot ? weight_snapshot->bytes() : 0) + suspended_slot_bytes;
         status.host_reserved_bytes =
             (weight_snapshot && suspend_options.snapshot_memory == SuspendSnapshotMemory::Pinned)
                 ? weight_snapshot->host_capacity_bytes()
                 : 0;
+        status.pending_state_snapshot_bytes = retained_slot_bytes();
         status.suspend_count = suspend_count;
         status.resume_count  = resume_count;
         status.last_suspend  = last_suspend;
@@ -1383,32 +1428,170 @@ struct Gemma4Core::Impl {
         return out;
     }
 
+    void publish_pending_slot_bytes() {
+        if (!suspend_options.enabled || !instance.model->weights_suspendable()) { return; }
+        const std::uint64_t pending_slot = retained_slot_bytes();
+        std::lock_guard stats_lock(stats_mutex);
+        published_residency.pending_state_snapshot_bytes = pending_slot;
+    }
+
+    [[nodiscard]] std::uint64_t retained_slot_bytes() const {
+        if (!suspend_options.enabled || !instance.model->weights_suspendable()) { return 0; }
+        if (!instance.executor) { return suspended_slot_bytes; }
+        if (slot_size_cache.size() != slots.size()) { slot_size_cache.assign(slots.size(), {}); }
+        std::uint64_t total = 0;
+        for (std::uint32_t s = 0; s < slots.size(); ++s) {
+            const Slot& slot     = slots[s];
+            SlotSizeCache& cache = slot_size_cache[s];
+            if (slot.request == nullptr) {
+                const std::size_t fed_len    = slot.fed.size();
+                const std::size_t anchor_len = slot.anchor.size();
+                if (fed_len != cache.fed_len || anchor_len != cache.anchor_len) {
+                    std::uint64_t bytes = 0;
+                    if (fed_len > 0 && instance.executor->position(s) == fed_len) {
+                        bytes +=
+                            instance.executor->image_bytes(static_cast<std::uint32_t>(fed_len));
+                        if (anchor_len > 0 && anchor_len < fed_len &&
+                            slot.snapshot.position == anchor_len) {
+                            bytes += instance.executor->image_bytes(
+                                static_cast<std::uint32_t>(anchor_len));
+                        }
+                    }
+                    cache = {fed_len, anchor_len, bytes};
+                }
+            }
+            total += cache.bytes;
+        }
+        return total;
+    }
+
+    void capture_retained_slots() {
+        if (!instance.executor) {
+            suspended_slots.clear();
+            suspended_slot_bytes = 0;
+            return;
+        }
+        // Stage locally so a failed allocation or transfer leaves no leaked buffers behind.
+        std::vector<SuspendedSlot> staged;
+        std::uint64_t staged_bytes = 0;
+        for (std::uint32_t s = 0; s < slots.size(); ++s) {
+            Slot& slot = slots[s];
+            if (slot.fed.empty() || instance.executor->position(s) != slot.fed.size()) {
+                continue;
+            }
+            const std::uint64_t bytes =
+                instance.executor->image_bytes(static_cast<std::uint32_t>(slot.fed.size()));
+            if (bytes == 0) { continue; }
+            SuspendedSlot saved;
+            saved.slot         = s;
+            saved.fed          = slot.fed;
+            saved.anchor       = slot.anchor;
+            saved.media        = slot.media;
+            saved.anchor_media = slot.anchor_media;
+            saved.anchor_path  = slot.anchor_path;
+            saved.last_used    = slot.last_used;
+            saved.disposable   = slot.disposable;
+            saved.image_bytes.resize(static_cast<std::size_t>(bytes));
+            std::byte* page = saved.image_bytes.data();
+            saved.image     = instance.executor->save_image(
+                s, nullptr, std::span<std::byte* const>(&page, 1), saved.image_bytes.size(), 0);
+            staged_bytes += saved.image_bytes.size();
+            if (!slot.anchor.empty() && slot.anchor.size() < slot.fed.size() &&
+                slot.snapshot.position == slot.anchor.size()) {
+                const std::uint64_t anchor_bytes =
+                    instance.executor->image_bytes(static_cast<std::uint32_t>(slot.anchor.size()));
+                if (anchor_bytes > 0) {
+                    saved.anchor_image_bytes.resize(static_cast<std::size_t>(anchor_bytes));
+                    std::byte* apage   = saved.anchor_image_bytes.data();
+                    saved.anchor_image = instance.executor->save_image(
+                        s, &slot.snapshot, std::span<std::byte* const>(&apage, 1),
+                        saved.anchor_image_bytes.size(), 0);
+                    staged_bytes += saved.anchor_image_bytes.size();
+                }
+            }
+            staged.push_back(std::move(saved));
+        }
+        device.synchronize();
+        suspended_slots      = std::move(staged);
+        suspended_slot_bytes = staged_bytes;
+    }
+
+    void restore_retained_slots() {
+        if (!instance.executor || suspended_slots.empty()) { return; }
+        for (const SuspendedSlot& saved : suspended_slots) {
+            if (saved.slot >= slots.size() || saved.image_bytes.empty()) { continue; }
+            Slot& slot        = slots[saved.slot];
+            slot.snapshot     = {};
+            bool has_anchor   = false;
+            if (!saved.anchor_image_bytes.empty()) {
+                std::byte* apage = const_cast<std::byte*>(saved.anchor_image_bytes.data());
+                instance.executor->load_image(
+                    saved.slot, saved.anchor_image, std::span<std::byte* const>(&apage, 1),
+                    saved.anchor_image_bytes.size());
+                instance.executor->snapshot(saved.slot, slot.snapshot);
+                has_anchor = true;
+            }
+            std::byte* page = const_cast<std::byte*>(saved.image_bytes.data());
+            instance.executor->load_image(
+                saved.slot, saved.image, std::span<std::byte* const>(&page, 1),
+                saved.image_bytes.size());
+            if (!has_anchor && !saved.anchor.empty() && saved.anchor.size() == saved.fed.size()) {
+                instance.executor->snapshot(saved.slot, slot.snapshot);
+                has_anchor = true;
+            }
+            slot.fed        = saved.fed;
+            slot.media      = saved.media;
+            slot.last_used  = saved.last_used;
+            slot.disposable = saved.disposable;
+            if (has_anchor) {
+                slot.anchor       = saved.anchor;
+                slot.anchor_media = saved.anchor_media;
+                slot.anchor_path  = saved.anchor_path;
+            } else {
+                slot.anchor.clear();
+                slot.anchor_media.clear();
+            }
+            if (saved.slot < lineages.size()) { lineages[saved.slot] = {}; }
+        }
+        device.synchronize();
+        suspended_slots.clear();
+        suspended_slot_bytes = 0;
+        slot_size_cache.assign(slots.size(), {});
+    }
+
     void suspend_on_worker(std::optional<bool> requested_auto_resume) {
         if (!suspend_options.enabled || !instance.model->weights_suspendable()) {
             throw std::invalid_argument("model suspend is not enabled for this Engine");
         }
+        bool already_suspended = false;
         {
             std::lock_guard lock(queue_mutex);
-            if (suspended) {
-                auto_resume = requested_auto_resume.value_or(suspend_options.auto_resume);
-                publish_residency();
-                return;
+            if (stopping || failed) {
+                throw RequestError(RequestErrorKind::Unavailable,
+                                   "inference engine is unavailable");
             }
-            if (!pending.empty() || any_active() || outstanding > 0) {
+            if (suspended) {
+                auto_resume       = requested_auto_resume.value_or(suspend_options.auto_resume);
+                already_suspended = true;
+            } else if (!pending.empty() || any_active() || outstanding > 0) {
                 throw RequestError(RequestErrorKind::Overloaded,
                                    "model suspend requires an idle engine");
             }
         }
+        if (already_suspended) {
+            publish_residency();
+            return;
+        }
         const auto start = Clock::now();
+        // Retire slots into host ContextImageStore for prefix reuse and disk-tier persistence,
+        // and capture retained slot images directly so slot sessions, anchors, and digests survive
+        // even when ContextImageStore cannot hold every endpoint.
+        for (std::uint32_t s = 0; s < slots.size(); ++s) { retire(s); }
+        capture_retained_slots();
         for (std::uint32_t s = 0; s < slots.size(); ++s) {
-            retire(s);
-            slots[s].fed.clear();
-            slots[s].anchor.clear();
-            slots[s].media.clear();
-            slots[s].anchor_media.clear();
+            slots[s].snapshot = {};
             if (s < lineages.size()) { lineages[s] = {}; }
         }
-        device.synchronize();
         ResidencyTransition transition;
         instance.executor.reset();
         try {
@@ -1420,6 +1603,7 @@ struct Gemma4Core::Impl {
             }
             instance.model->release_device_weights();
         } catch (...) {
+            const auto original_error = std::current_exception();
             if (weight_snapshot) { weight_snapshot->clear(); }
             try {
                 if (!instance.model->weights_resident()) {
@@ -1429,12 +1613,17 @@ struct Gemma4Core::Impl {
                 instance.executor = std::make_unique<models::gemma4::Executor>(
                     *instance.model, device, instance.executor_options);
                 instance.executor->warm_up();
+                restore_retained_slots();
                 publish_memory_summary();
-            } catch (...) {}
-            throw;
+            } catch (...) {
+                suspended_slots.clear();
+                suspended_slot_bytes = 0;
+                fail_engine(std::current_exception());
+            }
+            std::rethrow_exception(original_error);
         }
-        transition.seconds =
-            std::chrono::duration<double>(Clock::now() - start).count();
+        transition.state_bytes = suspended_slot_bytes;
+        transition.seconds     = std::chrono::duration<double>(Clock::now() - start).count();
         {
             std::lock_guard lock(queue_mutex);
             suspended   = true;
@@ -1452,10 +1641,15 @@ struct Gemma4Core::Impl {
         }
         {
             std::lock_guard lock(queue_mutex);
+            if (stopping || failed) {
+                throw RequestError(RequestErrorKind::Unavailable,
+                                   "inference engine is unavailable");
+            }
             if (!suspended) { return; }
         }
         const auto start = Clock::now();
         ResidencyTransition transition;
+        const std::uint64_t restored_slot_bytes = suspended_slot_bytes;
         try {
             instance.model->restore_device_weight_backing(device);
             if (weight_snapshot && !weight_snapshot->empty()) {
@@ -1471,6 +1665,7 @@ struct Gemma4Core::Impl {
             instance.executor = std::make_unique<models::gemma4::Executor>(
                 *instance.model, device, instance.executor_options);
             instance.executor->warm_up();
+            restore_retained_slots();
         } catch (const std::exception& error) {
             instance.executor.reset();
             try {
@@ -1489,8 +1684,8 @@ struct Gemma4Core::Impl {
             throw;
         }
         if (weight_snapshot) { weight_snapshot->clear(); }
-        transition.seconds =
-            std::chrono::duration<double>(Clock::now() - start).count();
+        transition.state_bytes = restored_slot_bytes;
+        transition.seconds     = std::chrono::duration<double>(Clock::now() - start).count();
         {
             std::lock_guard lock(queue_mutex);
             suspended = false;
@@ -1508,10 +1703,20 @@ struct Gemma4Core::Impl {
         bool allow_auto  = false;
         {
             std::lock_guard lock(queue_mutex);
+            if (stopping || failed) {
+                throw RequestError(RequestErrorKind::Unavailable,
+                                   "inference engine is unavailable");
+            }
             need_resume = suspended;
             allow_auto  = auto_resume;
         }
-        if (!need_resume) { return; }
+        if (!need_resume) {
+            if (!instance.executor) {
+                throw RequestError(RequestErrorKind::Unavailable,
+                                   "inference engine is unavailable");
+            }
+            return;
+        }
         if (!allow_auto) {
             throw RequestError(RequestErrorKind::Unavailable, "model is suspended");
         }
@@ -3960,6 +4165,14 @@ std::pair<std::uint32_t, std::string> Gemma4Core::restore_slot(std::uint32_t slo
                                                          std::span<const std::uint8_t> record) {
     return impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
         impl_->ensure_resident_on_worker();
+        struct PublishOnExit {
+            Impl& impl;
+            ~PublishOnExit() noexcept {
+                try {
+                    impl.publish_pending_slot_bytes();
+                } catch (...) {}
+            }
+        } publish{*impl_};
         return restore_slot_record(*impl_, slot, record);
     });
 }
@@ -3967,18 +4180,31 @@ std::pair<std::uint32_t, std::string> Gemma4Core::restore_slot(std::uint32_t slo
 std::uint32_t Gemma4Core::erase_slot(std::uint32_t slot, const std::string& expected_digest) {
     return impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
         impl_->ensure_resident_on_worker();
-        return erase_slot_session(*impl_, slot, expected_digest);
+        const std::uint32_t erased = erase_slot_session(*impl_, slot, expected_digest);
+        impl_->publish_pending_slot_bytes();
+        return erased;
     });
 }
 
 void Gemma4Core::clear_context_cache() {
     impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
         if (impl_->suspended || !impl_->instance.executor) {
+            impl_->suspended_slots.clear();
+            impl_->suspended_slot_bytes = 0;
+            impl_->slot_size_cache.assign(impl_->slots.size(), {});
+            for (auto& slot : impl_->slots) {
+                slot.fed.clear();
+                slot.anchor.clear();
+                slot.media.clear();
+                slot.anchor_media.clear();
+            }
             impl_->store.drop_if([](const auto&) { return true; });
+            impl_->publish_residency();
             impl_->publish_stats();
             return;
         }
         runtime::clear_context_cache(*impl_);
+        impl_->publish_pending_slot_bytes();
     });
 }
 
@@ -4046,7 +4272,7 @@ Gemma4Core::make_request(GroupMember& member, std::optional<std::uint32_t>& budg
             throw std::invalid_argument("a branched read needs a text prompt");
         }
         const auto prompt_n  = static_cast<std::uint32_t>(request->prompt_tokens.size());
-        if (data.has_media() && !impl_->instance.executor->vision()) {
+        if (data.has_media() && !impl_->vision_ready) {
             throw std::invalid_argument("Vision is disabled for this Engine");
         }
         for (const auto& item : data.vision_items) {
@@ -4240,19 +4466,7 @@ MemorySummary Gemma4Core::memory_summary() const {
 
 RuntimeStats Gemma4Core::runtime_stats() const {
     std::lock_guard lock(impl_->stats_mutex);
-    auto stats = impl_->stats;
-    if (impl_->instance.executor &&
-        impl_->published_residency.state == ModelResidency::Resident) {
-        const auto experts              = impl_->instance.executor->expert_stats();
-        stats.experts.routes            = experts.pairs;
-        stats.experts.hits              = experts.pair_hits;
-        stats.experts.cpu_routes        = experts.cpu_pairs;
-        stats.experts.admitted          = experts.admissions + experts.lent_admissions;
-        const auto memory               = impl_->instance.executor->memory().experts;
-        stats.experts.slots             = memory.cache_slots + memory.lent_slots;
-        stats.experts.transferred_bytes = experts.copied_bytes;
-    }
-    return stats;
+    return impl_->stats;
 }
 
 bool Gemma4Core::is_available() const {

@@ -53,6 +53,7 @@ struct Qwen4ExpInstance {
     // Resolved executor options and startup flags kept for model suspend resume.
     models::qwen4_exp::ExecutorOptions executor_options;
     bool auto_grow_expert_cache = false;
+    bool host_snapshots         = false;
     // SHA-256 (hex) of the n-gram table the PLE layers read; empty without it. The table's values
     // enter every layer's state, so a context store belongs to one table.
     std::string ngram_table_digest;

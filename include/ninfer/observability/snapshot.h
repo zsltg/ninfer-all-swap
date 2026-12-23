@@ -42,8 +42,11 @@ struct ResidencyStatus {
     std::uint64_t releasable_device_bytes = 0;
     // Host memory held for the suspended model now: the retained state and any weight copy (the
     // pinned reservation counts while it exists, suspended or not).
-    std::uint64_t host_snapshot_bytes = 0;
-    std::uint64_t host_reserved_bytes = 0;
+    std::uint64_t host_snapshot_bytes          = 0;
+    std::uint64_t host_reserved_bytes          = 0;
+    // Pageable host bytes a suspend from the current resident state will allocate for retained
+    // slot sessions (Gemma 4 / Qwen4); 0 when no retained slots need copying.
+    std::uint64_t pending_state_snapshot_bytes = 0;
     std::uint64_t suspend_count       = 0;
     std::uint64_t resume_count        = 0;
     std::optional<ResidencyTransition> last_suspend;
