@@ -324,10 +324,16 @@ public:
     }
 
     [[nodiscard]] ninfer::TransitionMemoryEstimate sleep_transition() const override {
-        const auto mem = service_->memory_summary();
+        const auto mem          = service_->memory_summary();
+        const auto res          = service_->residency();
+        const auto& arch        = service_->load_summary().architecture;
+        const bool qwen35_core  = arch == "Qwen3_5ForCausalLM" || arch == "Qwen3_5MoeForCausalLM";
+        const std::optional<std::uint64_t> seq_snapshot =
+            qwen35_core ? std::nullopt
+                        : std::optional<std::uint64_t>{res.pending_state_snapshot_bytes};
         return ninfer::runtime::build_sleep_transition(
-            mem, service_->residency(), service_->load_summary().pinned_weight_bytes,
-            mem.host_ngram_bytes, service_->options().suspend);
+            mem, res, service_->load_summary().pinned_weight_bytes,
+            mem.host_ngram_bytes, service_->options().suspend, seq_snapshot);
     }
 
     [[nodiscard]] ninfer::TransitionMemoryEstimate wake_transition() const override {

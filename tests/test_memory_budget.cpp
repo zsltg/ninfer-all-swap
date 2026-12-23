@@ -650,6 +650,80 @@ void test_qwen4_fallback_sequence() {
                            art_susp.devices[0].steady_bytes &&
                        art_susp.host.suspend_additional_ram_bytes == 0,
                    "Gemma 4 / Qwen4 artifact-weight suspend requires zero additional host RAM");
+
+            // Review P2 #7: live sleep transition matches load estimate for Gemma 4 / Qwen4
+            // (0 sequence snapshot bytes), while Qwen3.5 keeps sequence.capacity_bytes.
+            MemorySummary live_mem;
+            live_mem.device                  = 0;
+            live_mem.weights.capacity_bytes  = 4 * kGiB;
+            live_mem.sequence.capacity_bytes = 8 * kGiB;
+            ResidencyStatus live_res;
+            live_res.enabled                 = true;
+            live_res.state                   = ModelResidency::Resident;
+            live_res.releasable_device_bytes = 12 * kGiB;
+
+            ModelSuspendOptions art_mode;
+            art_mode.enabled         = true;
+            art_mode.weights         = SuspendWeightSource::Artifact;
+            art_mode.snapshot_memory = SuspendSnapshotMemory::Pageable;
+            const auto own_art_sleep = build_sleep_transition(live_mem, live_res, 0, 0, art_mode, 0ULL);
+            const auto q35_art_sleep = build_sleep_transition(live_mem, live_res, 0, 0, art_mode);
+            expect(own_art_sleep.additional_peak_ram_bytes == 0 &&
+                       own_art_sleep.additional_peak_ram_bytes ==
+                           art_susp.host.suspend_additional_ram_bytes &&
+                       q35_art_sleep.additional_peak_ram_bytes == 8 * kGiB,
+                   "live sleep transition omits sequence copy for Gemma 4 / Qwen4 artifact suspend and keeps it for Qwen3.5");
+
+            ModelSuspendOptions host_mode = art_mode;
+            host_mode.weights             = SuspendWeightSource::Host;
+            const auto own_host_sleep = build_sleep_transition(live_mem, live_res, 0, 0, host_mode, 0ULL);
+            const auto q35_host_sleep = build_sleep_transition(live_mem, live_res, 0, 0, host_mode);
+            expect(own_host_sleep.additional_peak_ram_bytes == 4 * kGiB &&
+                       own_host_sleep.additional_peak_ram_bytes ==
+                           host_susp.host.suspend_additional_ram_bytes &&
+                       q35_host_sleep.additional_peak_ram_bytes == 12 * kGiB,
+                   "live sleep transition charges only weights for Gemma 4 / Qwen4 host suspend and weights+sequence for Qwen3.5");
+
+            // Populated retained-slot buffers (256 MiB pageable) must be charged on sleep and
+            // tracked through sleeping wake and unload for both weight sources and memory modes.
+            const std::uint64_t slot_buf = 256 * kMiB;
+            for (const SuspendWeightSource ws :
+                 {SuspendWeightSource::Artifact, SuspendWeightSource::Host}) {
+                const std::uint64_t w_bytes = ws == SuspendWeightSource::Host ? 4 * kGiB : 0ULL;
+                ModelSuspendOptions pg_mode;
+                pg_mode.enabled         = true;
+                pg_mode.weights         = ws;
+                pg_mode.snapshot_memory = SuspendSnapshotMemory::Pageable;
+                const auto pg_sleep =
+                    build_sleep_transition(live_mem, live_res, 0, 0, pg_mode, slot_buf);
+                expect(pg_sleep.additional_peak_ram_bytes == w_bytes + slot_buf,
+                       "pageable sleep transition includes retained-slot buffer bytes");
+
+                ModelSuspendOptions pin_mode = pg_mode;
+                pin_mode.snapshot_memory     = SuspendSnapshotMemory::Pinned;
+                ResidencyStatus pin_res      = live_res;
+                pin_res.host_reserved_bytes  = w_bytes;
+                const auto pin_sleep =
+                    build_sleep_transition(live_mem, pin_res, 0, 0, pin_mode, slot_buf);
+                expect(pin_sleep.additional_peak_ram_bytes == slot_buf &&
+                           pin_sleep.additional_peak_pinned_bytes == 0,
+                       "pinned-weight sleep transition still budgets pageable retained-slot bytes");
+
+                ResidencyStatus sleeping_pin     = pin_res;
+                sleeping_pin.state               = ModelResidency::Suspended;
+                sleeping_pin.host_snapshot_bytes = w_bytes + slot_buf;
+                const auto pin_wake = build_wake_transition(live_mem, sleeping_pin, 0, 0, pin_mode);
+                const auto pin_unload =
+                    build_unload_transition(live_mem, sleeping_pin, 0, 0, pin_mode);
+                expect(pin_wake.source_ram_bytes == w_bytes + slot_buf &&
+                           pin_wake.source_pinned_bytes == w_bytes &&
+                           pin_wake.released_ram_bytes == slot_buf &&
+                           pin_wake.target_ram_bytes == w_bytes &&
+                           pin_unload.source_ram_bytes == w_bytes + slot_buf &&
+                           pin_unload.released_ram_bytes == w_bytes + slot_buf &&
+                           pin_unload.released_pinned_bytes == w_bytes,
+                       "pinned-weight sleeping wake and unload track pageable slot bytes separately from pinned reservation");
+            }
         }
     }
 }
