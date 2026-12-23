@@ -39,7 +39,7 @@ The shortest setup serves every `.ninfer` file in a directory. Models load when 
   --model-suspend auto --unload-idle-seconds 300 --host 127.0.0.1 --port 8080
 ```
 
-`--model-suspend auto` lets a model suspend to host RAM when its family (Qwen3.5, Gemma 4, or Qwen4) and GPU support it. Other models unload. The router skips standalone n-gram and Engram table files, so they do not appear in `GET /v1/models`. A model that needs a separate table uses the table file of the same digest that lies beside the model or in the models directory.
+`--model-suspend auto` lets a model suspend to host RAM when its family (Qwen3.5, Gemma 4, or Qwen4) and GPU support it. Other models unload. The router skips standalone n-gram and Engram table files, so they do not appear in `GET /v1/models`. A model that needs a separate table binds a matching table file of the same family, digest, and format beside the model or in the models directory (including Engram tables). For Qwen4 n-gram tables only, when no exact match exists in either directory, the router falls back to a single compatible table in another supported row format (for example `IQ4_NL` beside a model naming `BF16`) with matching hash constants and geometry; ambiguous multi-table setups require `--ngram-table`.
 
 To give back the GPU memory at once, for example before you start a game, unload every model:
 

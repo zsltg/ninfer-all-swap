@@ -20,12 +20,18 @@ the same process.
   subdirectory holding one model under the subdirectory name. Standalone n-gram and Engram table
   artifacts are not models: the router leaves them out of the catalog and of `GET /v1/models`, and
   a subdirectory that holds one model and its table still counts as one model. A model that names
-  a table it does not store (Qwen4 n-gram table, DeepSeek-V4.1 or Hy4-Flash Engram table) uses
-  the table artifact with the same family and SHA-256 digest from its own directory or from `DIR`.
-  The router matches the digest only, never the table shape alone, because a table of the same
-  shape with other values changes the output. The router does not bind a table when the model
-  stores its table, or when `--ngram-table` or `--no-ngram-table` is set for the model. The bound
-  path appears in `status.args` of `GET /models`.
+  a table it does not store (Qwen4 n-gram table, DeepSeek-V4.1 or Hy4-Flash Engram table) prefers
+  the table artifact with the same family, SHA-256 digest, and row format from its own directory or
+  from `DIR`. Engram tables require that exact digest and format match. For Qwen4 n-gram tables
+  only, when no exact match exists in either directory, the router checks both directories for a
+  single eligible table in another supported row format (for example `IQ4_NL` beside a model naming
+  `BF16`) with a valid digest, required descriptor metadata, and matching hash constants and
+  geometry. A table of the same format with a different digest is excluded from the fallback count.
+  Matching geometry and hash constants cannot prove that the rows hold the same values, so if more
+  than one eligible cross-format table exists across the model directory and `DIR` (or none exists),
+  the router leaves it unbound and you must set `--ngram-table` explicitly. The router does not
+  bind a table when the model stores its table, or when `--ngram-table` or `--no-ngram-table` is
+  set for the model. The bound path appears in `status.args` of `GET /models`.
 - `--models-preset FILE` is an INI file in llama.cpp's preset format. `[*]` holds options for every
   model. Every other section names a model with `model = PATH` (or `artifact`), `alias = a, b` for
   extra names, `load-on-startup = true`, and any serve option without leading dashes, as in a
