@@ -5,6 +5,7 @@
 filter = '''
 (
   finding["rule_id"] == "curl-auth-header"
+  && finding["secret"] == "local-secret"
   && matchesAny(attributes["path"], [
     `^docs/server-endpoints\.md$`,
     `^docs/serving\.md$`
