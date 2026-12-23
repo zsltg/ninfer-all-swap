@@ -41,7 +41,7 @@ jobs:
           base=$(git merge-base HEAD refs/remotes/upstream/master)
           short_sha=$(git rev-parse --short=9 "$base")
           commit_date=$(git show -s --format=%cs "$base")
-          behind=$(git rev-list --count --first-parent "${base}..refs/remotes/upstream/master")
+          behind=$(git rev-list --count "${base}..refs/remotes/upstream/master")
           if [ "$behind" -eq 0 ]; then
             message="${commit_date} (${short_sha})"
             color="blue"
