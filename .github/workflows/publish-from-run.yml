@@ -1,13 +1,12 @@
 # Publishes a Native release from an already-completed workflow run's verified
-# artifacts without recompiling, or runs a quick draft-creation check when
-# run_id is "test-draft".
+# artifacts without recompiling.
 name: Publish from run
 
 on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: Source workflow run ID holding the six native-* artifacts (or "test-draft")
+        description: Source workflow run ID holding the six native-* artifacts
         type: string
         required: true
       revision:
@@ -23,31 +22,8 @@ permissions:
   contents: read
 
 jobs:
-  test-draft:
-    if: github.repository == 'zsltg/ninfer-all-swap' && github.ref == 'refs/heads/master' && inputs.run_id == 'test-draft'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - name: Test POST /releases with NINFER_RELEASE_TOKEN
-        env:
-          GH_TOKEN: ${{ secrets.NINFER_RELEASE_TOKEN || github.token }}
-          TARGET_SHA: ${{ inputs.revision }}
-        run: |
-          set -euo pipefail
-          id="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/releases" \
-            -f tag_name="test-draft-perm-check" \
-            -f target_commitish="$TARGET_SHA" \
-            -f name="Draft permission test" \
-            -F draft=true \
-            --jq .id)"
-          echo "Created draft release id=$id"
-          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}"
-          echo "Deleted draft release id=$id"
-
   publish:
-    if: github.repository == 'zsltg/ninfer-all-swap' && github.ref == 'refs/heads/master' && inputs.run_id != 'test-draft'
+    if: github.repository == 'zsltg/ninfer-all-swap' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -67,9 +43,9 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - name: Publish verified assets with command trace
+      - name: Publish verified assets
         env:
           GH_TOKEN: ${{ secrets.NINFER_RELEASE_TOKEN || github.token }}
           TARGET_SHA: ${{ inputs.revision }}
           NINFER_VERSION: ${{ inputs.version }}
-        run: GITHUB_SHA="$TARGET_SHA" bash -x .github/scripts/publish-native-release.sh
+        run: GITHUB_SHA="$TARGET_SHA" .github/scripts/publish-native-release.sh
