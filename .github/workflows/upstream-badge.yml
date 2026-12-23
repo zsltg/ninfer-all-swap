@@ -1,0 +1,73 @@
+# Updates the dynamic "based on ninfer-all" README badge by computing the latest
+# upstream iamwavecut/ninfer-all commit merged into master and publishing a
+# Shields.io endpoint JSON file on the orphan `badges` branch.
+name: Upstream base badge
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: upstream-badge
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    if: github.repository == 'zsltg/ninfer-all-swap'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout commit history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          sparse-checkout: README.md
+
+      - name: Compute latest merged upstream commit
+        id: upstream
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --filter=blob:none \
+            https://github.com/iamwavecut/ninfer-all.git master:refs/remotes/upstream/master
+          base=$(git merge-base HEAD refs/remotes/upstream/master)
+          short_sha=$(git rev-parse --short=9 "$base")
+          commit_date=$(git show -s --format=%cs "$base")
+          {
+            echo "base=$base"
+            echo "short_sha=$short_sha"
+            echo "commit_date=$commit_date"
+          } >> "$GITHUB_OUTPUT"
+          printf '{\n  "schemaVersion": 1,\n  "label": "based on ninfer-all",\n  "message": "%s (%s)",\n  "color": "blue"\n}\n' \
+            "$commit_date" "$short_sha" > /tmp/upstream.json
+          cat /tmp/upstream.json
+
+      - name: Publish badge JSON to orphan badges branch
+        run: |
+          set -euo pipefail
+          workdir=$(mktemp -d)
+          trap 'rm -rf "$workdir"' EXIT
+          cd "$workdir"
+          git init -q
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          if git ls-remote --exit-code --heads origin badges >/dev/null 2>&1; then
+            git fetch --depth=1 origin badges
+            git checkout -q -B badges FETCH_HEAD
+          else
+            git checkout -q --orphan badges
+          fi
+          cp /tmp/upstream.json upstream.json
+          git add upstream.json
+          if git diff --cached --quiet; then
+            echo "upstream.json is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "chore: update upstream base badge (${{ steps.upstream.outputs.commit_date }} ${{ steps.upstream.outputs.short_sha }})"
+          git push origin HEAD:refs/heads/badges

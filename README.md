@@ -1,6 +1,7 @@
 # NInfer-all-swap
 
-[![Based on NInfer-all](https://img.shields.io/badge/based%20on%20ninfer--all-2026--12--15%20(d4a622777)-blue)](https://github.com/iamwavecut/ninfer-all/commit/d4a62277710b8a91d207a4977626d14041346baf)
+[![CI](https://img.shields.io/github/actions/workflow/status/zsltg/ninfer-all-swap/master.yml?branch=master&label=CI)](https://github.com/zsltg/ninfer-all-swap/actions/workflows/master.yml)
+[![Based on NInfer-all](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zsltg/ninfer-all-swap/badges/upstream.json)](https://github.com/iamwavecut/ninfer-all/commits/master)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20(WDDM)-informational)](docs/serving.md#several-models-router)
 [![CUDA](https://img.shields.io/badge/CUDA-12.8%2B%20%7C%2013.x-76B900)](docs/build-linux.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-lightgrey)](LICENSE)
