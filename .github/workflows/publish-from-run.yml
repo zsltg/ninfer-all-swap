@@ -1,13 +1,13 @@
 # Publishes a Native release from an already-completed workflow run's verified
-# artifacts without recompiling, with bash command tracing enabled to diagnose
-# any GitHub API error.
+# artifacts without recompiling, or runs a quick draft-creation check when
+# run_id is "test-draft".
 name: Publish from run
 
 on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: Source workflow run ID holding the six native-* artifacts
+        description: Source workflow run ID holding the six native-* artifacts (or "test-draft")
         type: string
         required: true
       revision:
@@ -23,13 +23,38 @@ permissions:
   contents: read
 
 jobs:
+  test-draft:
+    if: github.repository == 'zsltg/ninfer-all-swap' && github.ref == 'refs/heads/master' && inputs.run_id == 'test-draft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      discussions: write
+    steps:
+      - name: Test POST /releases with contents:write and discussions:write
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          id="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/releases" \
+            -f tag_name="test-draft-perm-check" \
+            -f target_commitish="$TARGET_SHA" \
+            -f name="Draft permission test" \
+            -F draft=true \
+            --jq .id)"
+          echo "Created draft release id=$id"
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}"
+          echo "Deleted draft release id=$id"
+
   publish:
-    if: github.repository == 'zsltg/ninfer-all-swap' && github.ref == 'refs/heads/master'
+    if: github.repository == 'zsltg/ninfer-all-swap' && github.ref == 'refs/heads/master' && inputs.run_id != 'test-draft'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: write
       actions: read
+      discussions: write
     steps:
       - uses: actions/checkout@v7
         with:
