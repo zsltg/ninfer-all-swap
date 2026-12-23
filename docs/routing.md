@@ -48,15 +48,14 @@ the same process.
   keeps loads that share a GPU sequential. Single-model runs and per-model preset sections reject
   this flag.
 - `--model-suspend auto` (router option, or per model in a preset) suspends each model that can on
-  this host: a Qwen3.5-core model, CUDA virtual memory management on every device of the model, and
-  no `--wddm-evictable-budget`. Every other model runs without suspension and unloads when the
-  router needs its memory. A `model-suspend = true` or `false` in a model's own preset section
-  overrides an `auto` from the router configuration files or command line. An explicit
-  `--model-suspend` or `--no-model-suspend` on the router command line overrides the preset
-  section, as every command line option does. A model with `model-suspend = true` stays strict:
-  its load fails when its family, its devices, or the WDDM budget do not allow suspension. This
-  replaces the earlier rule that rejected `--model-suspend` in `[*]` for a family that cannot
-  suspend.
+  this host: a Qwen3.5-core, Gemma 4, or Qwen4 model, CUDA virtual memory management on every device
+  of the model, and no `--wddm-evictable-budget`. Every other model runs without suspension and
+  unloads when the router needs its memory. A `model-suspend = true` or `false` in a model's own
+  preset section overrides an `auto` from the router configuration files or command line. An
+  explicit `--model-suspend` or `--no-model-suspend` on the router command line overrides the preset
+  section, as every command line option does. A model with `model-suspend = true` stays strict: its
+  load fails when its family, its devices, or the WDDM budget do not allow suspension. This replaces
+  the earlier rule that rejected `--model-suspend` in `[*]` for a family that cannot suspend.
 - `--models-cache-dir DIR` and `--models-cache-gib-per-model N` enable incremental disk prefix
   caching across router swaps. Both options apply only to the router command line and router
   configuration files. Single-model runs and preset sections reject them. For every catalog model
@@ -117,9 +116,10 @@ eligible sleeping models before evicting loaded models. If GPU VRAM is short, an
 goes to sleep only when it was started with [`--model-suspend`](#model-suspend) and host memory can
 hold both its snapshot and the incoming model load. Otherwise the router unloads it. If suspension
 fails for a reason other than a settling request, the router unloads the idle model instead. When
-the router evicts a sleeping model, it saves host-resident hybrid prefix caches without resuming
-the model on the GPU and logs a warning if GPU-dependent disk KV flushing is skipped. A sleeping
-model keeps its Engine, host caches, and retained conversations and gives back its device memory.
+the router evicts a sleeping model, it saves host-resident prefix caches (hybrid caches on Qwen3.5
+and host `ContextImageStore` images on Gemma 4 and Qwen4) without resuming the model on the GPU,
+and logs a warning if GPU-dependent disk KV flushing is skipped. A sleeping model keeps its Engine,
+host caches, and retained conversations and gives back its device memory.
 It wakes in about two seconds where a cold load takes over ten (27B, RTX 3090: 1.8 s against
 11.6 s), and its retained conversations reuse their prefixes as before. If an external process
 causes a CUDA or host out-of-memory error during a load, the router evicts an eligible idle model

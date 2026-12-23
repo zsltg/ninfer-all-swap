@@ -37,7 +37,7 @@ The shortest setup serves every `.ninfer` file in a directory. Models load when 
   --model-suspend auto --unload-idle-seconds 300 --host 127.0.0.1 --port 8080
 ```
 
-`--model-suspend auto` lets a model suspend to host RAM when its family and GPU support it. Other models unload. The router skips standalone n-gram and Engram table files, so they do not appear in `GET /v1/models`. A model that needs a separate table uses the table file of the same digest that lies beside the model or in the models directory.
+`--model-suspend auto` lets a model suspend to host RAM when its family (Qwen3.5, Gemma 4, or Qwen4) and GPU support it. Other models unload. The router skips standalone n-gram and Engram table files, so they do not appear in `GET /v1/models`. A model that needs a separate table uses the table file of the same digest that lies beside the model or in the models directory.
 
 To give back the GPU memory at once, for example before you start a game, unload every model:
 
@@ -166,4 +166,5 @@ Measured on an NVIDIA GeForce RTX 3090 (24 GB VRAM, 62 GB RAM, warm OS page cach
 
 - Short prompt (`A -> B -> A`): `--suspend-weights artifact` returned to A in `1.89 to 3.58 s` (full round trip `7.08 to 8.47 s`), while `--suspend-weights host` returned in `1.20 to 1.22 s` at the cost of slower swap-out (`6.63 s` steady, `14.87 s` on first host weight copy).
 - Long conversation (~12K-token prefix, `A -> B -> A`): both suspend modes preserved 99.8% of the cached prefix across the swap, cutting return TTFT to `1.65 to 1.71 s` (`artifact`, round trip `7.00 to 9.51 s`) and `1.21 to 1.25 s` (`host`, round trip `8.34 to 8.52 s`) compared with `12.54 to 12.67 s` return TTFT (`16.61 to 17.09 s` round trip) when unloading.
-- Keep the default `--suspend-weights artifact` on fast NVMe storage when host RAM is tight; use `--suspend-weights host` when host RAM is plentiful and minimum return latency matters more than swap-out latency.
+- Native VMM suspension on Gemma 4 (`gemma-4-26B-A4B-QAT-Q4_0-MTP`) and Qwen4 (`Qwen4-35B-A3B-GSQ-RCO-IQ2_S`) on an RTX 3090 (14K-token prefix, `--models-max 1`, swapping against `Ternary-Bonsai-2.5-27B-PTQ1_0`) released 97.3% to 98.1% of GPU memory while sleeping and preserved 99.94% to 99.96% of prefix tokens in host RAM. Round-trip return latency dropped from `12.76 s` to `4.43 s` (`host`) and `4.94 s` (`artifact`, `0.14 s` suspend) on `gemma4-gpu`, from `20.39 s` to `5.47 s` on `qwen4-gpu`, and from `21.32 s` to `3.37 s` (`0.78 s` wake) on `qwen4-disk`.
+- Keep the default `--suspend-weights artifact` on fast NVMe storage when host RAM is tight. Use `--suspend-weights host` when host RAM is plentiful and minimum return latency matters more than swap-out latency.
