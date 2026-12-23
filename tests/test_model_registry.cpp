@@ -3825,7 +3825,7 @@ void g2_models_cache_dir_and_prefix_cache_rules() {
         int estimator_calls                = 0;
         std::uint64_t last_estimated_ram   = 0;
         ModelDefinition def                = model("pcache-model");
-        def.options.artifact_path          = root / "dummy.ninfer";
+        def.options.artifact_path          = (root / "dummy.ninfer").string();
         { std::ofstream(def.options.artifact_path) << "x"; }
         def.options.context_cache.hybrid.persistent_file = pcache;
 
