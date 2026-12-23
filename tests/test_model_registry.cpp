@@ -3040,42 +3040,40 @@ void g1_catalog_tables_and_auto_suspend() {
     const auto hy_table        = root / "hy4-engram.ninfer";
     const auto qwen35_model    = root / "qwen35.ninfer";
 
+    const auto qwen_ngram_cfg = [&](const std::string& fmt, const std::string& digest,
+                                    int row_width = 2048) {
+        return nlohmann::json{{"architectures", {"Qwen4ExpNgramTable"}},
+                              {"model_type", "qwen4_exp_ngram"},
+                              {"vocab_size", 151936},
+                              {"eos_token_id", 151645},
+                              {"ngram_size", 3},
+                              {"heads_per_ngram", 2},
+                              {"row_width", row_width},
+                              {"rows", 1024},
+                              {"multipliers", {11, 23}},
+                              {"head_vocab", {512, 512}},
+                              {"head_offset", {0, 512}},
+                              {"format", fmt},
+                              {"table_sha256", digest}};
+    };
     write_minimal_v3_artifact(
         qwen_model,
         {{"text", {{"architectures", {"Qwen4ExpForCausalLM"}}}},
-         {"ngram",
-          {{"architectures", {"Qwen4ExpNgramTable"}},
-           {"format", "gguf_iq4_nl"},
-           {"table_sha256", qwen_digest}}}},
+         {"ngram", qwen_ngram_cfg("gguf_iq4_nl", qwen_digest)}},
         nlohmann::json::object());
     write_minimal_v3_artifact(
-        qwen_table,
-        {{"ngram",
-          {{"architectures", {"Qwen4ExpNgramTable"}},
-           {"format", "gguf_iq4_nl"},
-           {"table_sha256", qwen_digest}}}},
+        qwen_table, {{"ngram", qwen_ngram_cfg("gguf_iq4_nl", qwen_digest)}},
         {{"ngram/table", {{"object", "table"}}}});
     write_minimal_v3_artifact(
-        root_qwen_table,
-        {{"ngram",
-          {{"architectures", {"Qwen4ExpNgramTable"}},
-           {"format", "gguf_iq4_nl"},
-           {"table_sha256", qwen_digest}}}},
+        root_qwen_table, {{"ngram", qwen_ngram_cfg("gguf_iq4_nl", qwen_digest)}},
         {{"ngram/table", {{"object", "table"}}}});
     write_minimal_v3_artifact(
-        wrong_table,
-        {{"ngram",
-          {{"architectures", {"Qwen4ExpNgramTable"}},
-           {"format", "gguf_iq4_nl"},
-           {"table_sha256", wrong_digest}}}},
+        wrong_table, {{"ngram", qwen_ngram_cfg("gguf_iq4_nl", wrong_digest)}},
         {{"ngram/table", {{"object", "table"}}}});
     write_minimal_v3_artifact(
         embedded_model,
         {{"text", {{"architectures", {"Qwen4ExpForCausalLM"}}}},
-         {"ngram",
-          {{"architectures", {"Qwen4ExpNgramTable"}},
-           {"format", "gguf_iq4_nl"},
-           {"table_sha256", qwen_digest}}}},
+         {"ngram", qwen_ngram_cfg("gguf_iq4_nl", qwen_digest)}},
         {{"ngram/table", {{"object", "table"}}}});
     write_minimal_v3_artifact(
         ds_model,
@@ -3198,6 +3196,151 @@ void g1_catalog_tables_and_auto_suspend() {
         const auto iso_cat = build_catalog(isolated_dir, std::nullopt, {}, inspector);
         expect(parse_cat(iso_cat.front()).ngram_table.path.empty(),
                "wrong-digest table in same directory is never auto-bound");
+
+        // Cross-format fallback: a unique table in another row format (for example IQ4_NL beside a
+        // model naming BF16) binds when its family, hash constants, and geometry match; exact
+        // digest still wins when present, same-format wrong-digest and mismatched geometry are
+        // rejected, and multiple cross-format candidates remain unbound.
+        const auto xfmt_dir    = root / "cross_format";
+        const auto xfmt_model  = xfmt_dir / "qwen4.ninfer";
+        const auto xfmt_iq4    = xfmt_dir / "table_iq4.ninfer";
+        const auto xfmt_q8     = xfmt_dir / "table_q8.ninfer";
+        const auto xfmt_bf16   = xfmt_dir / "table_bf16.ninfer";
+        const auto xfmt_other  = xfmt_dir / "table_other_geom.ninfer";
+        const std::string q8_digest(64, '5');
+        write_minimal_v3_artifact(
+            xfmt_model,
+            {{"text", {{"architectures", {"Qwen4ExpForCausalLM"}}}},
+             {"ngram", qwen_ngram_cfg("bf16", qwen_digest)}},
+            nlohmann::json::object());
+        write_minimal_v3_artifact(xfmt_iq4, {{"ngram", qwen_ngram_cfg("gguf_iq4_nl", wrong_digest)}},
+                                  {{"ngram/table", {{"object", "table"}}}});
+        write_minimal_v3_artifact(xfmt_other,
+                                  {{"ngram", qwen_ngram_cfg("gguf_iq4_nl", q8_digest, 4096)}},
+                                  {{"ngram/table", {{"object", "table"}}}});
+        expect(parse_cat(build_catalog(xfmt_dir, std::nullopt, {}, inspector).front())
+                       .ngram_table.path == xfmt_iq4,
+               "unique cross-format table with matching geometry auto-binds");
+
+        // Adding a second compatible cross-format table makes fallback ambiguous.
+        write_minimal_v3_artifact(xfmt_q8, {{"ngram", qwen_ngram_cfg("gguf_q8_0", q8_digest)}},
+                                  {{"ngram/table", {{"object", "table"}}}});
+        expect(parse_cat(build_catalog(xfmt_dir, std::nullopt, {}, inspector).front())
+                   .ngram_table.path.empty(),
+               "ambiguous cross-format tables do not auto-bind");
+
+        // Exact digest match still wins even when multiple cross-format tables exist.
+        write_minimal_v3_artifact(xfmt_bf16, {{"ngram", qwen_ngram_cfg("bf16", qwen_digest)}},
+                                  {{"ngram/table", {{"object", "table"}}}});
+        expect(parse_cat(build_catalog(xfmt_dir, std::nullopt, {}, inspector).front())
+                       .ngram_table.path == xfmt_bf16,
+               "exact digest table takes precedence over cross-format candidates");
+
+        // Same-format wrong-digest table is still rejected even with matching geometry.
+        const auto samefmt_dir = root / "same_format_wrong_digest";
+        write_minimal_v3_artifact(
+            samefmt_dir / "qwen4.ninfer",
+            {{"text", {{"architectures", {"Qwen4ExpForCausalLM"}}}},
+             {"ngram", qwen_ngram_cfg("bf16", qwen_digest)}},
+            nlohmann::json::object());
+        write_minimal_v3_artifact(samefmt_dir / "wrong_bf16.ninfer",
+                                  {{"ngram", qwen_ngram_cfg("bf16", wrong_digest)}},
+                                  {{"ngram/table", {{"object", "table"}}}});
+        expect(parse_cat(build_catalog(samefmt_dir, std::nullopt, {}, inspector).front())
+                   .ngram_table.path.empty(),
+               "same-format wrong-digest table is rejected even with matching geometry");
+
+        // Cross-directory uniqueness: a fallback beside the model plus another compatible table in
+        // --models-dir root is ambiguous and stays unbound; an exact match in root still wins over
+        // a fallback beside the model.
+        const auto xdir_root  = root / "cross_dir_fallback";
+        const auto xdir_sub   = xdir_root / "qwen4";
+        const auto xdir_model = xdir_sub / "model.ninfer";
+        const auto xdir_iq4   = xdir_sub / "table_iq4.ninfer";
+        const auto xdir_q8    = xdir_root / "table_q8.ninfer";
+        const auto xdir_bf16  = xdir_root / "table_bf16.ninfer";
+        write_minimal_v3_artifact(
+            xdir_model,
+            {{"text", {{"architectures", {"Qwen4ExpForCausalLM"}}}},
+             {"ngram", qwen_ngram_cfg("bf16", qwen_digest)}},
+            nlohmann::json::object());
+        write_minimal_v3_artifact(xdir_iq4, {{"ngram", qwen_ngram_cfg("gguf_iq4_nl", wrong_digest)}},
+                                  {{"ngram/table", {{"object", "table"}}}});
+        write_minimal_v3_artifact(xdir_q8, {{"ngram", qwen_ngram_cfg("gguf_q8_0", q8_digest)}},
+                                  {{"ngram/table", {{"object", "table"}}}});
+        expect(parse_cat(build_catalog(xdir_root, std::nullopt, {}, inspector).front())
+                   .ngram_table.path.empty(),
+               "cross-directory cross-format candidates are ambiguous and stay unbound");
+        write_minimal_v3_artifact(xdir_bf16, {{"ngram", qwen_ngram_cfg("bf16", qwen_digest)}},
+                                  {{"ngram/table", {{"object", "table"}}}});
+        expect(parse_cat(build_catalog(xdir_root, std::nullopt, {}, inspector).front())
+                       .ngram_table.path == xdir_bf16,
+               "exact digest match in --models-dir root wins over fallback beside model");
+
+        // Engram loaders require exact digest and format: Hy4-Flash cross-format table never binds.
+        const auto hy_xfmt_dir = root / "hy4_cross_format";
+        write_minimal_v3_artifact(
+            hy_xfmt_dir / "hy4.ninfer",
+            {{"text", {{"architectures", {"Hy4FlashForCausalLM"}}}},
+             {"engram",
+              {{"architectures", {"HYV4FlashEngramTable"}},
+               {"model_type", "hy4_flash_engram"},
+               {"rows", 1024},
+               {"row_width", 256},
+               {"format", "gguf_q4_0"},
+               {"table_sha256", hy_digest}}}},
+            nlohmann::json::object());
+        write_minimal_v3_artifact(
+            hy_xfmt_dir / "hy4_q8.ninfer",
+            {{"engram",
+              {{"architectures", {"HYV4FlashEngramTable"}},
+               {"model_type", "hy4_flash_engram"},
+               {"rows", 1024},
+               {"row_width", 256},
+               {"format", "gguf_q8_0"},
+               {"table_sha256", wrong_digest}}}},
+            {{"engram/table", {{"object", "table"}}}});
+        expect(parse_cat(build_catalog(hy_xfmt_dir, std::nullopt, {}, inspector).front())
+                   .ngram_table.path.empty(),
+               "Hy4-Flash Engram never uses cross-format fallback");
+
+        // Malformed or unsupported-format table descriptors are ignored rather than displacing a
+        // valid cross-format Qwen4 table.
+        const auto badmeta_dir = root / "bad_table_metadata";
+        const auto badmeta_iq4 = badmeta_dir / "valid_iq4.ninfer";
+        write_minimal_v3_artifact(
+            badmeta_dir / "qwen4.ninfer",
+            {{"text", {{"architectures", {"Qwen4ExpForCausalLM"}}}},
+             {"ngram", qwen_ngram_cfg("bf16", qwen_digest)}},
+            nlohmann::json::object());
+        write_minimal_v3_artifact(badmeta_iq4,
+                                  {{"ngram", qwen_ngram_cfg("gguf_iq4_nl", wrong_digest)}},
+                                  {{"ngram/table", {{"object", "table"}}}});
+        write_minimal_v3_artifact(badmeta_dir / "unknown_fmt.ninfer",
+                                  {{"ngram", qwen_ngram_cfg("unknown_fmt", q8_digest)}},
+                                  {{"ngram/table", {{"object", "table"}}}});
+        write_minimal_v3_artifact(badmeta_dir / "bad_digest.ninfer",
+                                  {{"ngram", qwen_ngram_cfg("gguf_q8_0", "not-a-sha256")}},
+                                  {{"ngram/table", {{"object", "table"}}}});
+        nlohmann::json missing_fmt = qwen_ngram_cfg("bf16", qwen_digest);
+        missing_fmt.erase("format");
+        write_minimal_v3_artifact(badmeta_dir / "missing_fmt_same_digest.ninfer",
+                                  {{"ngram", missing_fmt}},
+                                  {{"ngram/table", {{"object", "table"}}}});
+        nlohmann::json missing_arch = qwen_ngram_cfg("gguf_q8_0", q8_digest);
+        missing_arch.erase("architectures");
+        write_minimal_v3_artifact(badmeta_dir / "missing_arch.ninfer",
+                                  {{"ngram", missing_arch}},
+                                  {{"ngram/table", {{"object", "table"}}}});
+        nlohmann::json exact_no_arch = qwen_ngram_cfg("bf16", qwen_digest);
+        exact_no_arch.erase("architectures");
+        write_minimal_v3_artifact(badmeta_dir / "exact_no_arch.ninfer",
+                                  {{"ngram", exact_no_arch}},
+                                  {{"ngram/table", {{"object", "table"}}}});
+        expect(parse_cat(build_catalog(badmeta_dir, std::nullopt, {}, inspector).front())
+                       .ngram_table.path == badmeta_iq4,
+               "malformed, missing-format, or missing-arch table does not displace valid IQ4_NL "
+               "fallback");
 
         // --no-ngram-table and explicit --ngram-table opt out of auto-binding.
         const auto no_tbl_cat = build_catalog(

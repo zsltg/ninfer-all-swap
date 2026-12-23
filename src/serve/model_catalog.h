@@ -31,6 +31,7 @@ struct CatalogArtifactInfo {
     bool embeds_table            = false;
     std::string table_digest;
     std::string table_format;
+    std::string table_signature;
 };
 
 // Returns nothing for a file that cannot be read as an artifact.
@@ -67,8 +68,11 @@ struct CatalogModel {
 //
 // With an `inspector`, a model that names a table it does not store, and whose layers set neither
 // --ngram-table nor --no-ngram-table, gets --ngram-table with the table artifact of the same
-// family and digest that lies beside it or in `models_dir`. A table of another digest never
-// matches. The router's `--model-suspend auto` yields to the `--model-suspend` or
+// family and digest that lies beside it or in `models_dir`. For Qwen4 n-gram tables only, when no
+// exact digest matches across those directories, a unique table across both directories in another
+// supported row format with matching hash constants and geometry is used; Engram tables, a
+// different-digest table of the same format, malformed descriptors, and ambiguous cross-format
+// sets never match. The router's `--model-suspend auto` yields to the `--model-suspend` or
 // `--no-model-suspend` of a model's own preset section.
 //
 // When `models_cache_dir` is set, every model that names neither `--disk-kv-path`,

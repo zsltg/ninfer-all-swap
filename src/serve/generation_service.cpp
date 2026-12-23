@@ -1087,6 +1087,7 @@ ArtifactInspector make_catalog_artifact_inspector() {
             info.embeds_table            = inspection.embeds_table;
             info.table_digest            = inspection.table_digest;
             info.table_format            = inspection.table_format;
+            info.table_signature         = inspection.table_signature;
             return info;
         } catch (const std::exception&) { return std::nullopt; }
     };

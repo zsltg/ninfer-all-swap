@@ -298,10 +298,13 @@ build_catalog(const std::optional<std::filesystem::path>& models_dir,
         if (found != inspected.end()) { return found->second; }
         return inspected.emplace(key, inspect(inspector, path)).first->second;
     };
-    // A model that names a table it does not store takes the table artifact of the same family and
-    // digest, from its own directory first and then from the models directory. Geometry alone
-    // never matches: the table values are not compared, so another table of the same shape would
-    // change the model's output without a sign.
+    // A model that names a table it does not store prefers the table artifact of the same family
+    // and exact digest (from its own directory first, then the models directory). For Qwen4 n-gram
+    // tables only, when no exact digest matches across those directories, it accepts a single
+    // compatible table across all searched directories in another supported row format (for example
+    // IQ4_NL beside a model naming BF16) with matching hash constants and geometry. Engram tables,
+    // same-format wrong-digest tables, malformed descriptors, and ambiguous cross-format sets are
+    // never bound automatically.
     const auto bind_ngram_table = [&](CatalogModel& model) {
         if (!inspector || layers_name_ngram_table(model.layers) ||
             !std::filesystem::is_regular_file(model.artifact)) {
@@ -321,6 +324,12 @@ build_catalog(const std::optional<std::filesystem::path>& models_dir,
               !same_error)) {
             directories.push_back(*models_dir);
         }
+        auto attach = [&](const std::filesystem::path& candidate) {
+            model.layers.insert(model.layers.begin(),
+                                product::ArgumentLayer{.source    = "auto ngram-table",
+                                                       .arguments = {"--ngram-table",
+                                                                     candidate.string()}});
+        };
         for (const std::filesystem::path& directory : directories) {
             for (const std::filesystem::path& candidate : artifacts_in(directory)) {
                 std::error_code candidate_error;
@@ -330,18 +339,51 @@ build_catalog(const std::optional<std::filesystem::path>& models_dir,
                 }
                 const auto other = inspect_cached(candidate);
                 if (!other || !other->is_table || other->table_family != info->table_family ||
-                    other->table_digest != info->table_digest ||
-                    (!info->table_format.empty() && !other->table_format.empty() &&
-                     other->table_format != info->table_format)) {
+                    other->table_digest != info->table_digest || info->table_format.empty() ||
+                    other->table_format.empty() || other->table_format != info->table_format) {
                     continue;
                 }
-                model.layers.insert(model.layers.begin(),
-                                    product::ArgumentLayer{.source    = "auto ngram-table",
-                                                           .arguments = {"--ngram-table",
-                                                                         candidate.string()}});
+                if (info->table_family == "qwen4_ngram" &&
+                    (info->table_signature.empty() || other->table_signature.empty() ||
+                     other->table_signature != info->table_signature)) {
+                    continue;
+                }
+                attach(candidate);
                 return;
             }
         }
+        if (info->table_family != "qwen4_ngram" || info->table_signature.empty() ||
+            info->table_format.empty()) {
+            return;
+        }
+        std::vector<std::filesystem::path> compatible;
+        for (const std::filesystem::path& directory : directories) {
+            for (const std::filesystem::path& candidate : artifacts_in(directory)) {
+                std::error_code candidate_error;
+                if (std::filesystem::equivalent(candidate, model.artifact, candidate_error) &&
+                    !candidate_error) {
+                    continue;
+                }
+                bool duplicate = false;
+                for (const std::filesystem::path& existing : compatible) {
+                    std::error_code eq_error;
+                    if (std::filesystem::equivalent(existing, candidate, eq_error) && !eq_error) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (duplicate) { continue; }
+                const auto other = inspect_cached(candidate);
+                if (!other || !other->is_table || other->table_family != "qwen4_ngram" ||
+                    other->table_digest.empty() || other->table_format.empty() ||
+                    other->table_format == info->table_format || other->table_signature.empty() ||
+                    other->table_signature != info->table_signature) {
+                    continue;
+                }
+                compatible.push_back(candidate);
+            }
+        }
+        if (compatible.size() == 1) { attach(compatible.front()); }
     };
     for (CatalogModel& model : models) {
         for (const std::string& name : [&] {
