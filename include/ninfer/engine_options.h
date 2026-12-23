@@ -1122,9 +1122,11 @@ struct ArtifactInspection {
     bool requires_external_table = false;
     // The artifact stores the table rows itself (a table artifact, or a model with its table).
     bool embeds_table = false;
-    // SHA-256 of the table bytes (lowercase hex) and the row format the table component names.
+    // SHA-256 of the table bytes (lowercase hex), the row format the table component names, and a
+    // canonical geometry/hash-constant signature independent of row format and digest.
     std::string table_digest;
     std::string table_format;
+    std::string table_signature;
 };
 
 // Resolved plan and minimum memory requirements returned by Engine::estimate_load.

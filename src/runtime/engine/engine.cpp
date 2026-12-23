@@ -1823,6 +1823,39 @@ ArtifactTableKind engram_table_kind(const artifact::Component& engram) {
     return ArtifactTableKind::None;
 }
 
+bool is_supported_qwen4_ngram_format(std::string_view format) {
+    return format == "gguf_iq4_nl" || format == "gguf_q8_0" || format == "bf16" ||
+           format == "nf4_g16_e4m3fn" || format == "fp8_e4m3fn_row_fp16";
+}
+
+// Canonical geometry and hash-constant signature of a Qwen4 n-gram table component, independent of
+// row format and encoded-byte digest. Empty for Engram tables (whose loaders require the exact
+// digest and format) or when the digest, supported row format, or required geometry fields are
+// missing.
+std::string table_signature_of(const artifact::Component& component, ArtifactTableKind kind) {
+    if (kind != ArtifactTableKind::Qwen4Ngram) { return {}; }
+    const auto& config = component.config;
+    if (!config.is_object()) { return {}; }
+    if (!config.contains("architectures") || !config.at("architectures").is_array() ||
+        config.at("architectures").size() != 1 ||
+        config.at("architectures")[0] != "Qwen4ExpNgramTable" || !config.contains("model_type")) {
+        return {};
+    }
+    if (table_digest_of(component).empty() ||
+        !is_supported_qwen4_ngram_format(component_string(component, "format"))) {
+        return {};
+    }
+    static constexpr const char* kKeys[] = {"vocab_size",      "eos_token_id", "ngram_size",
+                                            "heads_per_ngram", "row_width",    "rows",
+                                            "multipliers",     "head_vocab",   "head_offset"};
+    artifact::Json canonical = artifact::Json::object();
+    for (const char* key : kKeys) {
+        if (!config.contains(key)) { return {}; }
+        canonical[key] = config.at(key);
+    }
+    return canonical.dump();
+}
+
 } // namespace
 
 ArtifactInspection Engine::inspect_artifact(const std::filesystem::path& path) {
@@ -1838,6 +1871,7 @@ ArtifactInspection Engine::inspect_artifact(const std::filesystem::path& path) {
             out.embeds_table                 = true;
             out.table_digest                 = table_digest_of(table);
             out.table_format                 = component_string(table, "format");
+            out.table_signature              = table_signature_of(table, out.table_kind);
         } else if (d.components.contains("engram") && d.bindings.contains("engram/table")) {
             const artifact::Component& table = d.component("engram");
             const ArtifactTableKind kind     = engram_table_kind(table);
@@ -1848,6 +1882,7 @@ ArtifactInspection Engine::inspect_artifact(const std::filesystem::path& path) {
             out.embeds_table                 = true;
             out.table_digest                 = table_digest_of(table);
             out.table_format                 = component_string(table, "format");
+            out.table_signature              = table_signature_of(table, out.table_kind);
         }
         return out;
     }
@@ -1866,6 +1901,7 @@ ArtifactInspection Engine::inspect_artifact(const std::filesystem::path& path) {
         out.embeds_table = d.bindings.contains(std::string(table_component) + "/table");
         out.table_digest = table_digest_of(table);
         out.table_format = component_string(table, "format");
+        out.table_signature = table_signature_of(table, out.table_kind);
         out.requires_external_table = !out.embeds_table && !out.table_digest.empty();
     }
     return out;
