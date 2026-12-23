@@ -292,6 +292,9 @@ struct LoadOptions {
     LoopDepthOptions loop_depth;
     // Admit the FP8 A8 routes on sm_89 ranks; see EngineOptions::ada_fp8.
     bool ada_fp8 = false;
+    // Allocate device weight arenas with CUDA VMM so model suspend can release and restore them.
+    bool suspendable = false;
+    std::shared_ptr<const artifact::Reader> retained_reader;
 };
 
 class Model {
@@ -396,6 +399,59 @@ public:
 
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
         return backing_.stats();
+    }
+
+    // Model suspend (artifact::MaterializedArtifact): release and restore device weight arenas.
+    [[nodiscard]] bool weights_suspendable() const noexcept {
+        return backing_.suspendable() && (!dspine_ || dspine_->backing().suspendable()) &&
+               (!dmtp_ || dmtp_->backing.suspendable());
+    }
+    [[nodiscard]] bool weights_resident() const noexcept { return backing_.device_backed(); }
+    [[nodiscard]] std::uint64_t weight_backing_bytes() const noexcept {
+        return backing_.device_backing_bytes() +
+               (dspine_ ? dspine_->backing().device_backing_bytes() : 0) +
+               (dmtp_ ? dmtp_->backing.device_backing_bytes() : 0);
+    }
+    [[nodiscard]] std::vector<artifact::MaterializedArtifact::RankArena>
+    device_weight_arenas() const {
+        auto arenas = backing_.device_arenas();
+        if (dspine_) {
+            for (const auto& arena : dspine_->backing().device_arenas()) {
+                arenas.push_back(arena);
+            }
+        }
+        if (dmtp_) {
+            for (const auto& arena : dmtp_->backing.device_arenas()) { arenas.push_back(arena); }
+        }
+        return arenas;
+    }
+    void release_device_weights() {
+        backing_.release_device_backing();
+        if (dspine_) { dspine_->backing().release_device_backing(); }
+        if (dmtp_) { dmtp_->backing.release_device_backing(); }
+    }
+    void restore_device_weight_backing(DeviceContext& device) {
+        backing_.restore_device_backing(device);
+        if (dspine_) { dspine_->backing().restore_device_backing(device); }
+        if (dmtp_) { dmtp_->backing.restore_device_backing(device); }
+    }
+    artifact::MaterializationStats reload_device_weights(DeviceContext& device) {
+        auto stats = backing_.upload_device_objects_again(device);
+        if (dspine_) {
+            const auto drafter = dspine_->backing().upload_device_objects_again(device);
+            stats.file_bytes += drafter.file_bytes;
+            stats.read_bytes += drafter.read_bytes;
+            stats.h2d_bytes += drafter.h2d_bytes;
+            stats.upload_seconds += drafter.upload_seconds;
+        }
+        if (dmtp_) {
+            const auto drafter = dmtp_->backing.upload_device_objects_again(device);
+            stats.file_bytes += drafter.file_bytes;
+            stats.read_bytes += drafter.read_bytes;
+            stats.h2d_bytes += drafter.h2d_bytes;
+            stats.upload_seconds += drafter.upload_seconds;
+        }
+        return stats;
     }
 
 private:

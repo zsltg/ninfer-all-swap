@@ -452,7 +452,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     }
     auto backing =
         artifact::materialize(reader, std::move(materialization), device, observer, nullptr,
-                              {.files_after_bytes    = options.expert_host_bytes,
+                              {.suspendable          = options.suspendable,
+                               .retained_reader      = options.retained_reader,
+                               .files_after_bytes    = options.expert_host_bytes,
                                .later_pins_bytes     = options.expert_pinning.later_pins_bytes,
                                .locked_after_bytes   = options.expert_locked_bytes,
                                .device_shortage_hint = qwen3_5::loading::device_experts_hint(
@@ -473,7 +475,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
     }
     if (!options.dspine.empty()) {
-        model->dspine_ = dspine::load_model(options.dspine, device, observer, {}, reader.weights());
+        model->dspine_ = dspine::load_model(
+            options.dspine, device, observer, {.suspendable = options.suspendable},
+            reader.weights());
     }
     if (dflash_ids) {
         const auto tensor = [&](WeightId id, std::initializer_list<std::int32_t> extents) {

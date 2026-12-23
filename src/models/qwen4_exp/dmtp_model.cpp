@@ -12,8 +12,10 @@
 namespace ninfer::models::qwen4_exp {
 
 DmtpModel::DmtpModel(const std::filesystem::path& path, DeviceContext& device,
-                     const StartupObserver* observer, artifact::WeightValues weights) {
-    const artifact::Reader reader(path, {}, weights);
+                     const StartupObserver* observer, artifact::WeightValues weights,
+                     bool suspendable) {
+    const auto retained_reader = std::make_shared<artifact::Reader>(path, std::vector<std::filesystem::path>{}, weights);
+    const artifact::Reader& reader = *retained_reader;
     const auto& components = reader.directory().components;
     if (components.size() != 1 || !components.contains("dmtp")) {
         throw std::invalid_argument("DMTP requires a standalone dmtp_bf16 artifact");
@@ -89,7 +91,9 @@ DmtpModel::DmtpModel(const std::filesystem::path& path, DeviceContext& device,
         matrix(l.up, p + "mlp/up_proj", 512, 2048);
         matrix(l.down, p + "mlp/down_proj", 2048, 512);
     }
-    backing = artifact::materialize(reader, std::move(binder).finish(), device, observer);
+    backing = artifact::materialize(
+        reader, std::move(binder).finish(), device, observer, nullptr,
+        {.suspendable = suspendable, .retained_reader = suspendable ? retained_reader : nullptr});
     bound   = qwen3_5::loading::resolve_weights(std::move(bindings.weights), backing);
     for (auto [dst, id] : matrices) {
         const auto& w = bound.at(id.index);

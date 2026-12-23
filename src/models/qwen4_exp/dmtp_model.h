@@ -45,7 +45,7 @@ struct DmtpModel {
 
     // `weights` is the target's (artifact::Reader::weights).
     DmtpModel(const std::filesystem::path&, DeviceContext&, const StartupObserver*,
-              artifact::WeightValues weights);
+              artifact::WeightValues weights, bool suspendable = false);
 };
 
 } // namespace ninfer::models::qwen4_exp
