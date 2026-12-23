@@ -390,6 +390,9 @@ std::string usage_text(const char* argv0) {
            "  --nvfp4-w4a16                 on a native-FP4 card, run NVFP4 weights on the\n"
            "                                dequantising A16 routes instead of W4A4 (no-op\n"
            "                                elsewhere; wins over --nvfp4-w4a8-int)\n"
+           "  --int4-w4a8                   packed INT4 weights (Muse Glimmer INT4): INT8\n"
+           "                                activations, one scale a token, as the release was\n"
+           "                                trained; default BF16\n"
            "  --fast-prefill                lossy prompt routes past the defaults (Qwen3.5\n"
            "                                core: --prefill-cublas. Mistral 5: Q8 dense products\n"
            "                                except on Volta, Turing, A100-class and RTX A6000.\n"
@@ -397,6 +400,10 @@ std::string usage_text(const char* argv0) {
            "                                Muse Glimmer on Ada: int8 for NVFP4 blocks).\n"
            "                                Decode keeps its usual routes. Off by\n"
            "                                default\n"
+           "  --gguf-shared-scales          lossy: round the activations of GGUF weights' matrix\n"
+           "                                products with one scale per 128 values instead of\n"
+           "                                one per 32 (faster prompts on Turing and newer).\n"
+           "                                Off by default\n"
            "  --prefill-cublas              hand wide prefill GEMMs to cuBLAS: a large\n"
            "                                prefill speedup for a small perplexity cost;\n"
            "                                wants a larger --prefill-chunk\n"
@@ -709,6 +716,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.nvfp4_w4a8_int = on; })) {
         } else if (product::switch_option(arg, "nvfp4-w4a16",
                                           [&](bool on) { options.nvfp4_w4a16 = on; })) {
+        } else if (product::switch_option(arg, "int4-w4a8",
+                                          [&](bool on) { options.int4_w4a8 = on; })) {
         } else if (arg == "--lookup-ngram") {
             options.speculative.lookup_ngram = parse_u32(value("--lookup-ngram"), "lookup-ngram");
         } else if (arg == "--lookup-draft-tokens") {
@@ -724,6 +733,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.prefill_cublas = on; })) {
         } else if (product::switch_option(arg, "fast-prefill",
                                           [&](bool on) { options.fast_prefill = on; })) {
+        } else if (product::switch_option(arg, "gguf-shared-scales",
+                                          [&](bool on) { options.gguf_shared_scales = on; })) {
         } else if (product::switch_option(arg, "prefill-cublas-projections", [&](bool on) {
                        options.prefill_cublas_projections = on;
                    })) {

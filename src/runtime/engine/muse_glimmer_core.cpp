@@ -253,11 +253,16 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.draft_gemv_order = speculative.draft_gemv_order;
     executor.nvfp4_a4      = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.nvfp4_int8    = options.nvfp4_w4a8_int && !options.nvfp4_w4a16;
+    executor.int4_int8     = options.int4_w4a8 && mg::has_packed_int4_text(reader);
     // --fast-prefill: the prompt passes' blocks on the int8 tensor cores where they beat the
     // card's default W4A16 route (docs/muse-glimmer.md#fast-prefill); --nvfp4-w4a16 and
     // --nvfp4-w4a8-int name every pass's route themselves.
     // A GGUF's text blocks have no NVFP4 projection for either route.
     const bool gguf_text    = mg::has_gguf_text(reader);
+    // Before Ada the vector kernels take six to eight rows of these blocks slower than the matrix
+    // kernels take nine: with fixed widths of 4, 5, 7 and 8 drafts an RTX 3090 decoded code at
+    // 102.1, 94.9, 92.1 and 105.1 tok/s and a story at 66.2, 57.5, 50.7 and 55.3.
+    if (gguf_text && device.compute_capability() < 89) { instance->costly_drafts = {5, 7}; }
     const bool int8_prompts = fast_prefill_int8(device.compute_capability());
     executor.fast_prefill   = options.fast_prefill && int8_prompts && !gguf_text &&
                             !options.nvfp4_w4a16 &&
@@ -339,12 +344,21 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                            "frame pairs up to %u; encode workspace %.0f MiB",
                            image_cells, frame_cells, double(memory.vision_encode_bytes) / 1048576.0);
     }
+    if (options.int4_w4a8) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           executor.int4_int8
+                               ? "Muse Glimmer: INT8 activations for the packed INT4 weights "
+                                 "(--int4-w4a8)"
+                               : "Muse Glimmer: --int4-w4a8 does not apply: the text blocks are not "
+                                 "packed INT4 in the tensor cores' order (fractional_q4_g256_mma)");
+    }
     if (executor.fast_prefill) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Muse Glimmer: prompt passes on the int8 tensor cores (--fast-prefill)");
     } else if (options.fast_prefill && gguf_text) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Muse Glimmer: --fast-prefill does not apply to a GGUF's text blocks");
+                           "Muse Glimmer: --fast-prefill does not apply to a GGUF's text blocks "
+                           "(--gguf-shared-scales does)");
     } else if (options.fast_prefill && !int8_prompts) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Muse Glimmer: --fast-prefill keeps this card's prompt routes, which "

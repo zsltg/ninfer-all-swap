@@ -155,7 +155,8 @@ struct SpeculativeOptions {
     // (dma_share below 1) through the first draft below kAutomaticDSparkHostConfidence
     // (draft_confidence), unless lookup_ngram is set; Muse Glimmer with its DFlash2 drafter at
     // max_concurrency 1 or 2. One request on a single Volta or newer GPU uses up to
-    // kAutomaticMuseDFlash2Tokens drafts, one over a GGUF's text blocks on a card before Ada
+    // kAutomaticMuseDFlash2Tokens drafts, one over a GGUF's text blocks on Ampere and newer an
+    // adaptive width of up to kAutomaticGgufAdaptiveDFlash2Tokens and on an older card
     // kAutomaticGgufDFlash2Tokens, other cases up to kAutomaticDFlash2Tokens. At
     // max_concurrency 1 a lookup of kAutomaticLookupNgram tokens runs beside the drafter
     // unless lookup_ngram is set, or alone without the drafter. Others run without drafts.
@@ -173,6 +174,7 @@ struct SpeculativeOptions {
     static constexpr std::uint32_t kAutomaticDFlash2Tokens            = 4;
     static constexpr std::uint32_t kAutomaticMuseDFlash2Tokens        = 7;
     static constexpr std::uint32_t kAutomaticGgufDFlash2Tokens        = 3;
+    static constexpr std::uint32_t kAutomaticGgufAdaptiveDFlash2Tokens = 15;
     static constexpr std::uint32_t kAutomaticDenseDFlash2Tokens       = 5;
     static constexpr std::uint32_t kAutomaticVoltaDenseDFlash2Tokens  = 7;
     // The copy proposals' width beside a Qwen3.5-core drafter (ngram_draft_tokens).
@@ -924,6 +926,12 @@ struct EngineOptions {
     // Q8_1, on every card but Volta. Decode and the other families are unchanged.
     // docs/maintainer/quality-trade-experiments.md has the costs.
     bool fast_prefill                      = false;
+    // Lossy, off by default (--gguf-shared-scales): dense products of GGUF weights of more than 64
+    // columns round their activations with one scale per 128 values where they have one per 32, and
+    // multiply by it once. The integer tensor cores of Turing and newer take it, for every block type
+    // but Q2_K, IQ1_M, MXFP4 and NVFP4. One value per process, the last Engine's:
+    // no other Engine may run while one with another value is built.
+    bool gguf_shared_scales                = false;
     // Extends prefill_cublas to the attention and GDN input projections, which hold about a fifth
     // of the linear parameters. Worth +13% prefill for +0.071% perplexity on top of what the route
     // already costs, the GDN half carrying nearly all of both. Separable because that is a
@@ -941,6 +949,11 @@ struct EngineOptions {
     // row-form kernel under either chain. On a native-FP4 card it replaces the A4 permission.
     // Where both this and nvfp4_w4a16 are set, nvfp4_w4a16 wins.
     bool nvfp4_w4a8_int                    = false;
+    // Packed INT4 weights in the tensor cores' order (FRACTIONAL_Q4_G256_MMA: Muse Glimmer's INT4
+    // release) with INT8 activations, one scale a token (of a rank's own inputs under tensor
+    // parallelism), in the text model's blocks and head at every width (--int4-w4a8). The release was
+    // trained so; by default the activations stay BF16.
+    bool int4_w4a8                         = false;
     // Fold the producer-side RMSNorm into the FP8 A8 activation quantizer (the post-attention norm
     // feeding the MLP gate_up, and the attention input norm feeding the QKV projection): the
     // normalized row is quantized without being materialized. Opt in to the fused kernel for registered shapes.

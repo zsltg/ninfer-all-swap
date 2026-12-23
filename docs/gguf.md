@@ -35,7 +35,9 @@ the types whose products read the sum (Q4_K, Q5_K and IQ1_S among them): a 32-va
 largest magnitude passes 127 × 65,504 (about 8.3 million) overflows such a scale, and one whose sum
 passes 65,504 overflows the sum. Flint's routed SwiGLU
 products reach the second limit, so its executor scales them ([F16 activation
-sums](https://iamwavecut.github.io/ninfer-all/docs/flint.html#f16-activation-sums)).
+sums](https://iamwavecut.github.io/ninfer-all/docs/flint.html#f16-activation-sums)). With
+[`--gguf-shared-scales`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#shared-activation-scales) (lossy, off by default) the 128 values of a block share one scale in
+dense products of more than 64 columns.
 
 - **Up to eight columns** (decode, speculative verification, small batches; `PTQ1_0` up to 20 on
   sm_80 and newer), the vector kernel
@@ -135,7 +137,50 @@ sums](https://iamwavecut.github.io/ninfer-all/docs/flint.html#f16-activation-sum
   lists) with its Ampere tile table; `PTQ1_0` takes it with a tile loader that expands each
   block to int8 values -1, 0 and 1 and reads the scale from its last word in the same pass.
   The four 32-value products share one scale on tensor cores. DP4A keeps four copies.
-  Each product applies the weight scale before the activation scale. `IQ1_M` has no such kernel for
+  Each product applies the weight scale before the activation scale. For `Q2_K`, `Q3_K`, `IQ1_S`,
+  `IQ1_M`, `IQ2_*` and `IQ3_*` a block starts the loads of its next weights while it multiplies the
+  current ones, at the tile widths and architectures where that measured faster, and looks up the
+  codebooks of the `IQ` formats in shared memory. The sums keep their bits. An `IQ3_XXS` matrix of
+  39,936 rows and 6,656 columns (Muse Glimmer's gate and up), µs without and with this form,
+  December 22, 2026:
+
+  | GPU | 16 tokens | 1,024 tokens |
+  |---|---:|---:|
+  | RTX 5090 | 133, 91 | 1,668, 1,455 |
+  | RTX 4090 | 231, 180 | 2,323, 2,099 |
+  | RTX 3090 | 304, 244 | 5,271, 4,920 |
+  | RTX 2080 Ti | 563, 475 | 10,400, 9,400 |
+  | Tesla V100 | 504, 450 | 15,214, 14,420 |
+  | Tesla P40 | 1,110, 998 | — |
+
+  Muse Glimmer IQ3_XXS with 15 DFlash2 drafts a round and `--no-draft-probes`, greedy, tok/s without
+  and with it, the replies the same:
+
+  | GPU | C++ queue | Recurrence | Story | 8,191-token summary | First token of it, s |
+  |---|---:|---:|---:|---:|---:|
+  | RTX 5090, 575 W | 225.5, 253.0 | 470.2, 528.1 | 111.6, 125.5 | 141.8, 157.5 | 1.98, 1.91 |
+  | RTX 4090, 450 W | 176.8, 202.7 | 279.6, 321.1 | 78.3, 90.2 | 90.4, 102.5 | 2.47, 2.35 |
+  | RTX 3090, 350 W | 100.0, 111.9 | 185.5, 207.5 | 46.6, 52.4 | 54.3, 59.6 | 6.00, 5.71 |
+
+  Rounds of up to eight rows take the vector kernels and kept their speed.
+
+  On the RTX 30 series and the other `sm_86` cards a dense product whose columns leave 1 to 64 past
+  whole 128-column tiles computes the rest in a second launch with a narrower tile, where the matrix
+  is large enough (24 million weights for up to 32 columns, 80 million above). Products of 39,936
+  by 6,656 on an RTX 3090, December 23, 2026, µs without and with it:
+
+  | Format | 129 columns | 160 columns | 192 columns |
+  |---|---:|---:|---:|
+  | `IQ3_XXS` | 1,148, 791 | 1,074, 905 | 1,084, 973 |
+  | `IQ2_S` | 1,363, 946 | 1,365, 998 | 1,378, 1,114 |
+  | `Q4_K` | 1,201, 869 | — | 1,206, 1,007 |
+
+  Muse Glimmer IQ3_XXS there reached the first token of a 169-token prompt in 0.182 s instead of
+  0.203; prompts of 225, 4,066 and 63,994 tokens kept their time within 2%. An RTX 4090 gained in few
+  formats and lost up to 34% in `Q8_0`, so other architectures keep one launch. The sums may differ
+  in their last bits from one launch's.
+
+  `IQ1_M` has no such kernel for
   dense matrices, whose products of up to 64 columns take the vector kernel in groups of eight and
   wider ones dequantize to BF16 and run cuBLAS. A dense matrix of any format whose rows are no whole
   number of the kernel's 128-row tiles (Qwen4-35B-A3B's Gated DeltaNet a and b projections, 32

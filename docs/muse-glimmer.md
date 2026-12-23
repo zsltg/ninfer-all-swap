@@ -4,8 +4,9 @@
 30-billion-parameter model that reads text, images and video (`MuseGlimmerForConditionalGeneration`,
 released on 2026-12-18 under Apache-2.0). NInfer runs it on one CUDA GPU from Meta's
 [NVFP4 checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), its weights as
-stored, the text model of a [llama.cpp GGUF](#gguf-blocks) in its own blocks, or the
-[packed INT4 text checkpoint](#packed-int4). The family has its executor (`src/models/muse_glimmer`) and Engine core
+stored, the text model of a [llama.cpp GGUF](#gguf-blocks) in its own blocks, the
+[packed INT4 text checkpoint](#packed-int4), or a [BF16 checkpoint](#bf16-checkpoints) such as a
+fine-tune, quantised to NVFP4. The family has its executor (`src/models/muse_glimmer`) and Engine core
 (`src/runtime/engine/muse_glimmer_core`), with the Qwen3.5 frontend for tokenization, chat
 templates, output parsing and the serving protocols.
 
@@ -145,7 +146,8 @@ call. On an RTX 3090 the drafter's ring, features and workspace take 235 MiB bes
 
 Without `--spec`, one request at a time (`--max-concurrency 1`) uses 7 DFlash2 drafts on a single
 Volta or newer GPU, and 4 on older GPUs and across devices. With [GGUF blocks](#gsq-rco-iq3_xxs) a single
-Ada or Blackwell GPU uses 4 and an older one 3.
+Ampere or newer GPU [adapts the width](#gsq-rco-iq3_xxs) of each round between 1 and 15 drafts
+(`--adaptive-mtp`), and an older one uses 3.
 The target checks every proposal without a confidence cutoff. A context lookup of 8 tokens
 (`--lookup-ngram 8`) proposes where the reply repeats its context. It runs alone if the artifact
 has no drafter. At
@@ -933,6 +935,21 @@ and 21.7 GiB of the GPU without drafts, 28.8 and 21.1 GiB with them: on 24 GB th
 chunk to 1,024 tokens to make room for the drafter. The P40 ran in 1,024-token chunks without drafts too,
 in 19.4 GiB.
 
+The decode columns of this table overstate steady decoding: 25 of the 128 tokens are control tokens the
+Engine writes at the end of the reasoning in one pass. 256 new tokens through
+`ninfer-serve` contain none of them. Greedy requests, F16 cache, two a cell, the slower decode shown,
+builds of 22 and 23 December 2026:
+
+| Card | Input tokens | First token | Prompt tok/s | Decode tok/s | Default drafts, tok/s |
+|---|---:|---:|---:|---:|---:|
+| RTX 4090, 450 W | 4,066 | 1.2 s | 3,410 | 75.0 | 143.4 |
+|  | 63,994 | 19.7 s | 3,240 | 70.7 | 111.8 |
+| RTX 3090, 420 W | 4,066 | 2.4 s | 1,680 | 61.4 | 93.7 |
+|  | 63,994 | 41.8 s | 1,530 | 54.5 | 70.3 |
+| Tesla V100 PCIe 16 GB, 250 W | 4,066 | 4.1 s | 980 | 48.2 | 61.4 |
+|  | 63,994 | 1 min 15 s | 857 | 43.8 | 48.9 |
+| Tesla P40, 250 W | 4,066 | 16.0 s | 253 | 7.3 | 10.0 |
+
 **Beside NVFP4.** On each card the same build and documents with the
 [NVFP4 artifact](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all), at 7 drafts (4 on the V100):
 
@@ -981,11 +998,26 @@ is the faster one for replies, 22.0 and 19.6 tok/s with 7 drafts in the [documen
 | Tesla P40, 250 W | story | 11.3 | 11.2 | 9.7 | — | 8.0 |
 | Tesla P40, 250 W | C++ queue | 12.4 | 12.6 | 11.6 | — | 9.1 |
 
-A GGUF verification costs more for each added row than an NVFP4 one. Without `--spec` a lone request takes 4
-drafts a round on Ada and Blackwell and 3 on older cards, where three were faster than four in all nine
-requests, by 0.5–16%. On the RTX 4090 four were faster in every request, on the RTX 5090 three in two of
-three. The A100 and Turing cards follow the older cards' rule without a measurement of their own.
-`--spec dflash2 --draft-tokens N --lookup-ngram 8` sets another width.
+These widths ran on releases of 22 December 2026. A GGUF verification of up to eight rows costs more for each
+added row than an NVFP4 one, and little more past them: 15 drafts gain on code and lose on prose. Without `--spec` a
+lone request on Ampere and newer therefore adapts each round between 1 and 15 drafts (`--adaptive-mtp`) to
+how far the drafts survive and what the rounds of each width cost. Before Ada it steps over 5 to 7 drafts, whose
+six to eight rows take longer than nine; with `--adaptive-mtp` a `--draft-tokens` limit of 5 to 7 therefore acts
+as 4 there. The measured costs carry over between requests: the median of the first three rounds of a new request rescales them
+to its context length. The fixed widths before it (4 on the RTX 5090 and 4090, 3 on the
+RTX 3090) and the adaptive one, greedy, low effort, tok/s:
+
+| Card | C++ queue | Recurrence | Story | Explanation in Russian | 8,191-token summary |
+|---|---:|---:|---:|---:|---:|
+| RTX 5090, 575 W | 255.9, 279.4 | 324.4, 383.7 | 157.3, 162.6 | 144.5, 152.9 | 179.6, 185.6 |
+| RTX 4090, 450 W | 187.4, 193.3 | 248.0, 322.1 | 125.0, 123.8 | 105.0, 106.3 | 141.5, 140.2 |
+| RTX 3090, 350 W | 97.9, 105.0 | 124.8, 165.4 | 71.3, 70.0 | 62.2, 62.3 | 79.0, 79.3 |
+
+Older cards take 3 drafts, where three were faster than four in all nine requests above, by 0.5–16%. The A100
+follows the RTX 3090's rule and Turing the older cards' without a measurement of their own. The width follows
+measured times, so where two tokens' logits nearly tie a greedy reply can differ between two runs; a fixed width
+with `--no-draft-probes` repeats.
+`--spec dflash2 --draft-tokens N --lookup-ngram 8` sets a fixed width.
 
 **Numerical checks.** All 627 text tensors of the artifact were compared with the GGUF, rows in the
 release's order: every byte is equal. An FP64 run of the stored weights
@@ -1041,16 +1073,50 @@ For the target alone, omit `--source` and use `--components text`. Do not mix th
 Both INT4 models keep the trained [fractional Q4](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#38-fractional-q4)
 weights. Each group of 256 weights takes 132 bytes, its code bytes ordered for the tensor cores
 except in the token table. The engine reads the packed groups directly,
-including the embedding and output head. It expands the codes to BF16 in registers and accumulates
-in FP32. It uses BF16 tensor cores for multiple rows on Ampere and newer GPUs, and a warp per dot
-product for one row or on earlier GPUs. NVFP4 activation options do not change these matrices.
-Different checkpoints can produce different tokens.
+including the embedding and output head. By default the activations stay BF16: the engine expands the
+codes to BF16 in registers and accumulates in FP32, on BF16 tensor cores for multiple rows on Ampere
+and newer GPUs, and with a warp per dot product for one row or on earlier GPUs. NVFP4 activation
+options do not change these matrices. Different checkpoints can produce different tokens.
 
-On an RTX 4090 (450 W, Linux, CUDA 13.4) one greedy request with a 4,097-token document, 128 new
-tokens, low effort, INT8 KV and an 8,192-token context reaches its first token in 3.63 s and
-decodes at 77.8 tok/s with 7 drafts, and in 3.72 s and at 57.3 tok/s with 15. The NVFP4 model takes
-1.98 s and 111.7 tok/s, and 2.04 s and 109.0 tok/s. The matrix kernels stay within 5.48 × 10⁻⁶
-relative RMS of FP64 dots over the reconstructed weights (`ninfer_muse_kernels_test`).
+Meta trained the release with INT8 activations, one scale a token (`INT4w / INT8a` in its
+`qat_quantization_spec.json`). `--int4-w4a8` computes the text model's blocks and head so, on every
+card. The drafter's own matrices keep BF16 activations, and its proposals go through the model's head.
+Under `--tensor-parallel` each rank scales the part of an input it holds. An artifact converted before
+22 December 2026 stores the plain order (`fractional_q4_g256`), which the option does not run: startup
+says so, and a new conversion applies it. The specification also quantizes the full-attention blocks'
+keys and values to 4 bits, which the option leaves to `--kv-dtype`.
+
+One greedy request at a time through `ninfer-serve` (low effort, F16 cache, 256 new tokens, two runs a
+cell, the slower decode shown; CUDA 13.4, Linux), **time to first token / decode tok/s**:
+
+| Card | Drafts | Input tokens | BF16 activations (default) | `--int4-w4a8` |
+| --- | --- | ---: | ---: | ---: |
+| RTX 4090, 450 W | default | 4,066 | 2.21 s / 89.1 | 1.10 s / 117.4 |
+| | default | 63,994 | 35.1 s / 62.2 | 18.1 s / 78.9 |
+| | none | 4,066 | 2.20 s / 54.3 | 1.09 s / 53.7 |
+| RTX 3090, 420 W | default | 4,066 | 4.38 s / 78.7 | 2.21 s / 105.3 |
+| | default | 63,994 | 71.8 s / 51.0 | 37.9 s / 59.3 |
+| | none | 4,066 | 4.38 s / 38.5 | 2.20 s / 48.7 |
+
+`ninfer-perplexity --quick` over 371,110 tokens of `ninfer-ppl-heldout-2026-09-v1` (RTX 4090): 4.861651
+by default and 4.879279 with the option (+0.36%). The option is therefore off by default.
+
+The BF16 kernels stay within 5.64 × 10⁻⁶ relative RMS of FP64 dots over the reconstructed weights and
+the INT8 kernels within 3.5 × 10⁻⁷ of exact sums over the quantized activations
+(`ninfer_muse_kernels_test`). One product of the MLP's gate and up projections (39,936 × 6,656) takes,
+**BF16 / INT8 activations** in µs:
+
+| Card | 1 token | 8 tokens | 16 tokens | 128 tokens | 1,024 tokens |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RTX 5090, 575 W | 94 / 91 | 174 / 95 | 293 / 94 | 521 / 248 | 3,835 / 1,742 |
+| RTX 4090, 450 W | 164 / 173 | 285 / 185 | 389 / 187 | 703 / 300 | 5,144 / 2,265 |
+| RTX 3090, 420 W | 221 / 181 | 270 / 196 | 416 / 206 | 1,412 / 640 | 9,806 / 4,747 |
+| A100 SXM4 40 GB, 400 W | 249 / 143 | 233 / 159 | 361 / 178 | 1,124 / 583 | 7,499 / 3,962 |
+| Tesla V100 PCIe, 250 W | 678 / 187 | 4,585 / 751 | 9,128 / 887 | 72,591 / 5,695 | 580,256 / 44,842 |
+| Tesla P40, 250 W | 1,323 / 816 | 8,721 / 1,371 | 17,396 / 1,579 | 138,899 / 12,364 | 1,110,886 / 97,780 |
+
+On the A100 and the RTX 5090 the narrower MLP output matrix (6,656 × 19,968) is slower with INT8
+activations at 2 to 8 tokens: 112 against 143 µs on the A100 and 65 against 70 µs on the RTX 5090 at 8.
 
 ### GGUF blocks
 
@@ -1075,6 +1141,37 @@ recipe moves those whole rows back to the release's order, which changes no bloc
 norms of a layer are FP32 gains 1 + w in the GGUF already. The head and the BF16 token table gain 64
 zero rows. The recipe checks the GGUF's metadata against the release's config and refuses a GGUF
 with learned query or key norms, a token table in a block format, or tensors it would leave out.
+
+### BF16 checkpoints
+
+`muse_glimmer_nvfp4_bf16` quantises a BF16 checkpoint of the release's geometry, such as a fine-tune
+without an NVFP4 release, to the formats of the NVFP4 artifact. The example takes
+[Muse Glimmer 1.5 30B Unbound](https://huggingface.co/nokeepai/Muse-Glimmer-1.5-30B-Unbound):
+
+```bash
+hf download nokeepai/Muse-Glimmer-1.5-30B-Unbound --local-dir Muse-Glimmer-1.5-30B-Unbound
+hf download nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf --local-dir .
+python3.11 -m tools.convert --model Muse-Glimmer-1.5-30B-Unbound --recipe muse_glimmer_nvfp4_bf16 \
+  --device cpu --source dflash2=dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  --components text,vision,dflash2 --name 'Muse Glimmer 1.5 30B Unbound NVFP4' \
+  --out Muse-Glimmer-1.5-30B-Unbound-NVFP4-ninferall-v4.ninfer
+```
+
+The text matrices, the token table, the head and the vision tower's first MLP matrices become NVFP4:
+one FP32 divisor a matrix that brings its largest weight to 2,688, the largest NVFP4 value, one E4M3
+scale per 16 weights from their largest magnitude, and the nearest E2M1 code. The tower's attention
+and second MLP matrices become MXFP8, one power of two per 32 weights. The rounding uses the weights
+alone, without the calibration of Meta's release. The artifact holds no input scales, so its MLPs
+run with BF16 activations on Blackwell too, or in INT8 with `--nvfp4-w4a8-int`.
+
+The Unbound artifact takes 20,477,917,440 bytes (19.07 GiB) with the drafter in Q8_0. On an RTX 4090
+it answered text, image and tool-call requests; DFlash2 had 50 % of its drafts accepted on a coding
+request and 40 % on an image description. Its perplexity has not been compared with the BF16
+checkpoint's.
+
+With every recipe but `muse_glimmer_int4`, `--source dflash2=` also takes a llama.cpp `dflash` GGUF
+of the drafter: its block matrices stay as stored, and its norms, convolution bases and codebooks
+become BF16.
 
 ## Uncensored
 

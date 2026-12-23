@@ -151,7 +151,7 @@ The [FP8 A8 measurements](https://iamwavecut.github.io/ninfer-all/docs/performan
 | | GPU | Memory | Line | Profile | Models run |
 |:-:|---|---:|---|---|---|
 | ✅ | RTX 3090 Ti | 24 GB | GeForce | ✓ | [Four models on Linux](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html), Flash-Next over two cards |
-| ✅ | RTX 3090 | 24 GB | GeForce | ✓ | [Four models](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#compare-gpus-without-drafts), Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, 35B-A3B, Flash-Next, Gemma 4, Flint, DeepSeek-V4.1-Flash (experts in host memory, on disk; the reference card), [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#inkling-2-on-rtx-3090-and-rtx-5090) (experts on the GPU, in host memory, on disk), [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#latency), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#document-summaries) |
+| ✅ | RTX 3090 | 24 GB | GeForce | ✓ | [Four models](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#compare-gpus-without-drafts), Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, 35B-A3B, Flash-Next, Gemma 4, Flint, DeepSeek-V4.1-Flash (experts in host memory, on disk; the reference card) and [its loop adapters](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-3090-deepseek-v41-loop-adapters), [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#inkling-2-on-rtx-3090-and-rtx-5090) (experts on the GPU, in host memory, on disk), [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#latency), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#document-summaries) |
 | ⬜ | RTX 3080 Ti | 12 GB | GeForce | ✓ | |
 | ⬜ | RTX 3080 | 12 / 10 GB | GeForce | 10 GB (68 SMs) | |
 | ✅ | RTX 3070 Ti | 8 GB | GeForce | ✓ | Inkling 2 Mini under Windows 11 (experts in host memory; [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-3070-ti-windows-11)) |
@@ -213,7 +213,7 @@ The [FP8 A8 measurements](https://iamwavecut.github.io/ninfer-all/docs/performan
 | ✅ | Tesla V100-SXM2 | 32 GB | Data center | ✓ | [Four models at 300 W](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html), DeepSeek-V4.1-Flash (experts in host memory, on disk; 16 GB of the card), Edge0 (three-layer slices), Inkling 2 Mini, Qwen4-35B-A3B ([250 W test](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#speed-on-a-tesla-v100)), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#document-summaries) |
 | ⬜ | Tesla V100 PCIe | 32 GB | Data center | ✓ | |
 | ✅ | Tesla V100-FHHL | 16 GB | Data center | ✓ | Bonsai 2.5 |
-| ⬜ | Tesla V100 PCIe | 16 GB | Data center | | |
+| ✅ | Tesla V100 PCIe | 16 GB | Data center | ✓ | [Muse Glimmer IQ3_XXS](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq3_xxs) |
 | ⬜ | Tesla V100S PCIe | 32 GB | Data center | | |
 
 ### Pascal (6.0 / 6.1, build `60` or `61` with CUDA 12.8 or 12.9)

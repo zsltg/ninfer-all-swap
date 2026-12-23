@@ -206,9 +206,11 @@ struct ServeOptions {
     bool fp8_fuse_gated_norm = false;
     bool ada_fp8             = false;
     bool nvfp4_w4a8_int     = false;
+    bool int4_w4a8          = false;
     bool nvfp4_w4a16        = false;
     bool prefill_cublas     = false;
     bool fast_prefill       = false;
+    bool gguf_shared_scales = false;
     bool prefill_cublas_projections = true;
     // Explicit total CUDA Graph driver-state allowance in MiB; 0 keeps the computed allowance.
     std::uint64_t cuda_graph_allowance_mib = 0;
