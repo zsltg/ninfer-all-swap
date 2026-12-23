@@ -29,11 +29,10 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
-      discussions: write
     steps:
-      - name: Test POST /releases with contents:write and discussions:write
+      - name: Test POST /releases with NINFER_RELEASE_TOKEN
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.NINFER_RELEASE_TOKEN || github.token }}
           TARGET_SHA: ${{ inputs.revision }}
         run: |
           set -euo pipefail
@@ -54,7 +53,6 @@ jobs:
     permissions:
       contents: write
       actions: read
-      discussions: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -71,7 +69,7 @@ jobs:
           python-version: '3.11'
       - name: Publish verified assets with command trace
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.NINFER_RELEASE_TOKEN || github.token }}
           TARGET_SHA: ${{ inputs.revision }}
           NINFER_VERSION: ${{ inputs.version }}
         run: GITHUB_SHA="$TARGET_SHA" bash -x .github/scripts/publish-native-release.sh
