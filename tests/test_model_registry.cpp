@@ -351,6 +351,36 @@ void a_client_that_leaves_stops_waiting() {
     running.reset();
     { auto lease = registry.acquire("c"); }
     expect(state_of(registry, "c") == ModelState::Loaded, "the room is free for the next request");
+
+    // Verify RegistryPolicy::client_poll controls the polling interval (distinct from 50 ms).
+    {
+        RegistryPolicy slow_poll;
+        slow_poll.models_max   = 1;
+        slow_poll.switch_after = std::chrono::seconds(0);
+        slow_poll.client_poll  = std::chrono::milliseconds(200);
+        ModelRegistry poll_registry({model("a"), model("b")}, slow_poll, factory(journal), true);
+        auto hold = std::make_unique<ModelRegistry::Lease>(poll_registry.acquire("a"));
+        std::vector<std::chrono::steady_clock::time_point> poll_times;
+        bool slow_cancelled = false;
+        std::thread waiter([&] {
+            try {
+                (void)poll_registry.acquire("b", std::nullopt, {}, [&] {
+                    poll_times.push_back(std::chrono::steady_clock::now());
+                    // acquire() and make_loaded_locked() each check once before entering the
+                    // timed room wait; wait through two timed polls (calls 3 and 4) so the gap
+                    // between them measures RegistryPolicy::client_poll.
+                    return poll_times.size() >= 4;
+                });
+            } catch (const ModelAdmissionCancelled&) { slow_cancelled = true; }
+        });
+        waiter.join();
+        expect(slow_cancelled && poll_times.size() >= 4,
+               "client_poll cancels after timed polls");
+        const auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(
+            poll_times[3] - poll_times[2]);
+        expect(gap >= std::chrono::milliseconds(150),
+               "client_poll controls the disconnect polling interval");
+    }
 }
 
 void sleep_that_fails() {
@@ -1073,11 +1103,20 @@ device-profile = off
     expect(told.size() == 2 && told[0].id == "flat" && told[1].id == "nested",
            "tables are excluded from discovered models");
     const auto served = build_catalog(
-        directory, ninfer::product::parse_config_text("[*]\nmodel-suspend=true\n[nested]\n"
-                                                      "model-suspend=true\n"),
+        directory,
+        ninfer::product::parse_config_text("[*]\nmodel-suspend=true\n"
+                                           "[flat]\nmodel-suspend=auto\n"
+                                           "[nested]\nmodel-suspend=true\n"),
         router, inspector);
     expect(served.size() == 2 && !served[0].needs_suspend && served[1].needs_suspend,
-           "only a model's own section sets needs_suspend");
+           "router-wide or auto model-suspend does not set needs_suspend, while a model's own "
+           "section model-suspend=true does");
+    // Without per-model model-suspend, router-wide --model-suspend still leaves needs_suspend false.
+    const std::vector<ninfer::product::ArgumentLayer> router_suspend = {
+        {.source = "command line", .arguments = {"--model-suspend"}}};
+    const auto served_cli = build_catalog(directory, std::nullopt, router_suspend, inspector);
+    expect(served_cli.size() == 2 && !served_cli[0].needs_suspend && !served_cli[1].needs_suspend,
+           "router command-line --model-suspend does not set needs_suspend");
     std::filesystem::remove_all(directory);
 }
 

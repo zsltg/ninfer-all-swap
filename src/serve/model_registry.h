@@ -301,6 +301,10 @@ private:
     ObservedFn observed_;
 };
 
+struct ModelBusy : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 // The production service: one Engine behind a GenerationService. Sleep is the Engine's suspend,
 // which needs the model started with --model-suspend.
 class EngineModelService final : public ModelService {
@@ -314,7 +318,16 @@ public:
         return service_->engine_options().suspend.enabled;
     }
 
-    void suspend() override;
+    void suspend() override {
+        try {
+            (void)service_->suspend(true);
+        } catch (const ninfer::RequestError& error) {
+            if (error.kind() == ninfer::RequestErrorKind::Overloaded) {
+                throw ModelBusy(error.what());
+            }
+            throw;
+        }
+    }
 
     void resume() override { (void)service_->resume(); }
 
@@ -694,10 +707,6 @@ struct ModelRoomTimeout : std::runtime_error {
 };
 
 struct ModelLoadFailed : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
-struct ModelBusy : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 

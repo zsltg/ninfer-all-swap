@@ -19,7 +19,10 @@ using Clock = std::chrono::steady_clock;
 // Events kept for GET /models/sse subscribers that fall behind.
 constexpr std::size_t kKeptEvents = 256;
 constexpr std::uint64_t kMiB      = std::uint64_t{1} << 20;
-constexpr auto kCancelPollInterval = std::chrono::milliseconds(50);
+
+std::chrono::milliseconds effective_client_poll(std::chrono::milliseconds configured) noexcept {
+    return configured.count() > 0 ? configured : std::chrono::milliseconds(50);
+}
 
 RouterHistogramSnapshot make_duration_histogram() {
     RouterHistogramSnapshot h;
@@ -955,7 +958,8 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
     };
     const auto wait_for_room = [&](Clock::time_point wake) {
         const Clock::time_point step_wake =
-            is_cancelled ? std::min(wake, Clock::now() + kCancelPollInterval) : wake;
+            is_cancelled ? std::min(wake, Clock::now() + effective_client_poll(policy_.client_poll))
+                         : wake;
         const auto status = changed_.wait_until(lock, step_wake);
         check_aborted();
         if (is_cancelled && poll_cancelled_unlocked(lock, is_cancelled)) {
@@ -2098,7 +2102,7 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                     break;
                 }
                 if (is_cancelled) {
-                    changed_.wait_for(lock, kCancelPollInterval);
+                    changed_.wait_for(lock, effective_client_poll(policy_.client_poll));
                     if (slot.load_attempt == attempt && !stopping_ &&
                         !attempt->abort_for_release && !attempt->owner_transferred &&
                         poll_cancelled_unlocked(lock, is_cancelled)) {
@@ -2727,8 +2731,10 @@ ModelRegistry::Lease ModelRegistry::acquire(std::string_view model, std::optiona
         if (slot.state == ModelState::Loaded && slot.draining) {
             // It makes way for a waiting model first, then loads again for this request.
             const auto step_wake =
-                is_cancelled ? std::min(drain_deadline, Clock::now() + kCancelPollInterval)
-                             : drain_deadline;
+                is_cancelled
+                    ? std::min(drain_deadline,
+                               Clock::now() + effective_client_poll(policy_.client_poll))
+                    : drain_deadline;
             if (changed_.wait_until(lock, step_wake) == std::cv_status::timeout &&
                 Clock::now() >= drain_deadline) {
                 throw ModelRoomTimeout("model '" + slot.definition.id +
