@@ -19,6 +19,9 @@ filter = '''
     `^docs/edge0\.md$`,
     `^src/ops/linear(_swiglu)?/nvfp4/`
   ])
+) || (
+  finding["rule_id"] == "generic-credential-uri"
+  && attributes["path"] == "tests/text/test_structured_output.cpp"
 )
 '''
 
@@ -31,5 +34,6 @@ paths = [
   '''^\.local/''',
   '''^build/''',
   '''^build-router/''',
+  '''^site/\.content/''',
   '''^third_party/''',
 ]
