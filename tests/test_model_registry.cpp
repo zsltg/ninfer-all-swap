@@ -398,23 +398,28 @@ void a_client_that_leaves_stops_waiting() {
         expect(wait_for([&] { return state_of(unload_registry, "a") == ModelState::Unloading; },
                         std::chrono::seconds(5)),
                "evicting a enters Unloading while observer holds it");
+        std::atomic<int> polls{0};
         std::atomic<bool> gone{false};
         std::atomic<bool> waiter_done{false};
         bool unload_cancelled = false;
         std::thread waiter([&] {
             try {
-                (void)unload_registry.acquire("a", std::nullopt, {}, [&] { return gone.load(); });
+                (void)unload_registry.acquire("a", std::nullopt, {}, [&] {
+                    ++polls;
+                    return gone.load();
+                });
             } catch (const ModelAdmissionCancelled&) { unload_cancelled = true; }
             waiter_done = true;
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        expect(wait_for([&] { return polls.load() >= 2; }, std::chrono::seconds(5)),
+               "waiter completes initial cancellation checks before unload wait");
         gone = true;
         const bool cancelled_while_held =
             wait_for([&] { return waiter_done.load(); }, std::chrono::milliseconds(1000));
         observer.reset();
         waiter.join();
         evictor.join();
-        expect(cancelled_while_held && unload_cancelled,
+        expect(cancelled_while_held && unload_cancelled && polls.load() >= 3,
                "disconnected request waiting on Unloading model cancels before observer releases");
     }
 }
