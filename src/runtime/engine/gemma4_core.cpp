@@ -170,7 +170,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     }
     // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
     // eight rows, the anchor and seven drafts.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+    const runtime::LookupWidths lookups = runtime::lookup_widths(
         speculative, 7, SpeculativeOptions::kAutomaticLookupDraftTokens, "Gemma 4");
     if (!mtp && !block && speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
         throw std::invalid_argument(
@@ -258,15 +258,15 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     auto instance = std::make_unique<Gemma4Instance>(Gemma4Instance{
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
-            model->resources(),
-            {.chat_template_path       = options.chat_template_path,
-             .architecture             = models::Architecture::Gemma4,
-             .vision_enabled           = options.enable_vision,
-             .max_context              = options.max_context,
-             .media_cache_bytes        = options.media_cache_bytes,
-             .media_live_bytes         = options.media_live_bytes,
-             .media_preprocess_threads = options.media_preprocess_threads,
-             .vision_max_merged_tokens = options.vision_max_merged_tokens}),
+            model->resources(), {.chat_template_path       = options.chat_template_path,
+                                 .architecture             = models::Architecture::Gemma4,
+                                 .vision_enabled           = options.enable_vision,
+                                 .max_context              = options.max_context,
+                                 .media_cache_bytes        = options.media_cache_bytes,
+                                 .media_live_bytes         = options.media_live_bytes,
+                                 .media_preprocess_threads = options.media_preprocess_threads,
+                                 .vision_max_merged_tokens = options.vision_max_merged_tokens,
+                                 .thinking_budget_message  = options.thinking_budget_message}),
         .executor = nullptr,
         .capacity = options.max_context});
     frontend_phase.complete();
@@ -279,7 +279,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens  = mtp || block ? speculative.draft_tokens : 0;
     executor.draft_min_p   = mtp ? floor : 0.0F;
-    executor.lookup_tokens = lookup_drafts;
+    executor.lookup_tokens = lookups.rows;
     executor.dspine        = block;
     executor.kv_cache      = options.kv_cache;
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
@@ -456,10 +456,11 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                            speculative.lookup_ngram != 0 ? " where no context lookup matches" : "",
                            double(instance->executor->memory().dspine_bytes) / 1048576.0);
     }
-    if (lookup_drafts != 0) {
+    if (lookups.copies != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Gemma 4: context lookup, %u-token match, up to %u drafts a round",
-                           speculative.lookup_ngram, lookup_drafts);
+                           "Gemma 4: context lookup, %u-token match, up to %u drafts a round for a copy "
+                           "and %u for a table's rows",
+                           speculative.lookup_ngram, lookups.copies, lookups.rows);
     }
     if ((mtp || block) && speculative.ngram_draft_tokens != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -850,7 +851,7 @@ struct Gemma4Core::Impl {
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
         if (drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             mtp_controller.emplace();
-            mtp_controller->reset(drafts, 1);
+            mtp_controller->reset(drafts);
         }
         if (reuse_prefixes) {
             // The host tier's budget, sized here once the weights and the vision tower are loaded
@@ -875,7 +876,7 @@ struct Gemma4Core::Impl {
                                           : std::string(),
                 cache.host_cache_sharing.value());
             store.configure(
-                context_image_store_options(cache, budget, budget, profile, device,
+                context_image_store_options(cache, budget, budget, profile, device, diagnostics,
                                             [this](std::uint32_t position) {
                                                 return instance.executor->image_stable_bytes(
                                                     position);
@@ -1286,6 +1287,7 @@ struct Gemma4Core::Impl {
             ++(slot.request->decoding ? decoding : prefilling);
         }
         const std::uint64_t kv_tokens    = device_kv_tokens(*this);
+        const std::uint32_t kv_pages     = device_kv_pages(*this);
         const std::uint64_t pending_slot = retained_slot_bytes();
         std::optional<ExpertResidencyStats> expert_snapshot;
         if (instance.executor) {
@@ -1306,6 +1308,7 @@ struct Gemma4Core::Impl {
         stats.prefilling_requests                        = prefilling;
         stats.decode_ready_requests                      = decoding;
         stats.device_kv_occupied_tokens                  = kv_tokens;
+        stats.device_main_kv_occupied_pages              = kv_pages;
         published_residency.pending_state_snapshot_bytes = pending_slot;
         if (expert_snapshot) { stats.experts = *expert_snapshot; }
     }
@@ -2150,9 +2153,17 @@ struct Gemma4Core::Impl {
                 std::vector<TokenId> tokens  = store.images()[image].tokens;
                 std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path   = store.images()[image].path;
+                // What the sequence held is saved only where the chosen image stays; the save may
+                // move it: restore_stored finds it again.
+                const auto guard = store.protect(image);
                 retire(s);
-                // Retiring may have dropped or moved the image: restore_stored finds it again.
-                if (restore_stored(s, tokens, media)) {
+                bool restored = false;
+                try {
+                    restored = restore_stored(s, tokens, media);
+                } catch (const RequestError&) {
+                    forget(slot);
+                } // the prompt computes from its start
+                if (restored) {
                     slot.fed   = std::move(tokens);
                     slot.media = std::move(media);
                     slot.anchor.clear();
@@ -3620,7 +3631,8 @@ struct Gemma4Core::Impl {
                     lookup_steps, max_context - batch[j]->position - 1);
                 const std::uint32_t found = runtime::lookup_draft(
                     ledger, lookup_ngram, room, all_drafts.data() + j * verify_drafts,
-                    slots[batch[j]->slot].lookup_cursor, &batch[j]->lookup_index);
+                    slots[batch[j]->slot].lookup_cursor, &batch[j]->lookup_index,
+                    {&instance.frontend.digit_tokens(), room});
                 ledger.pop_back();
                 if (found != 0) {
                     looked_up[j]     = 1;

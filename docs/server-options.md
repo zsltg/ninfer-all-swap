@@ -42,9 +42,65 @@ The admin credential; register the admin routes, of which `POST /shutdown`, the 
 
 #### `--model-id`
 
-`--model-id ID` · **Default** artifact `identity.model_id`
+`--model-id ID` · **Default** artifact `metadata.name`
 
 Override the public OpenAI model alias.
+
+### Several models and model suspend
+
+#### `--models-dir`
+
+`--models-dir DIR`, `--models-preset FILE` · **Default** unset
+
+Serve the models of a directory or of an INI file at one address, without an artifact path ([several models](https://iamwavecut.github.io/ninfer-all/docs/routing.html#several-models-router)).
+
+#### `--models-max`
+
+`--models-max N` · **Default** `1`; `0` for no limit
+
+Models loaded at once.
+
+#### `--no-models-autoload`
+
+**Default** autoload on (`--models-autoload`)
+
+Fail a request for a model that is not loaded instead of loading it; `?autoload=0|1` overrides it per request.
+
+#### `--models-switch-seconds`
+
+`--models-switch-seconds N` · **Default** `30`; `0` never drains a model
+
+How long a request waits for room before the least recently used busy model drains.
+
+#### `--models-hold-seconds`
+
+`--models-hold-seconds N` · **Default** `60`
+
+How long a model stays loaded before it may drain for another.
+
+#### `--sleep-idle-seconds`
+
+`--sleep-idle-seconds N`, `--unload-idle-seconds N` · **Default** `0` (off)
+
+Put a model idle for `N` seconds to sleep (needs `--model-suspend`), or unload it; both also without a router.
+
+#### `--model-suspend`
+
+**Default** off
+
+Qwen3.5-core models: let an idle server give its device memory back and take it again ([model suspend](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#model-suspend)). `--no-auto-resume` makes a request to a suspended model fail instead of resuming it.
+
+#### `--suspend-snapshot`
+
+`--suspend-snapshot pageable|pinned` · **Default** `pageable`
+
+Where the suspended state waits: host memory allocated at the suspend, or a pinned block reserved at startup.
+
+#### `--suspend-weights`
+
+`--suspend-weights artifact|host` · **Default** `artifact`
+
+Where a resume reads the weights from: the artifact's files, or a host copy taken at the suspend.
 
 ### Context length and KV allocation
 
@@ -70,7 +126,7 @@ YaRN at a fixed factor in `[1,4]` for every position whatever `--max-context` is
 
 `--rope-scaling-factor F` · **Default** `1` (off)
 
-Instead of YaRN, linear position interpolation for the Qwen3.5 text and MTP layers: a position past `--rope-scaling-original-context` rotates at original + (position - original) / F, so positions up to it keep their exact angles; `[1,32]`, excludes `--rope-yarn` and `--rope-yarn-factor`, and raises neither the four-times-native window cap nor the KV pool. The DFlash adapter keeps its plain RoPE; Qwen3.8-Flash-Next and Gemma 4 refuse it and take YaRN only, Flint, Inkling 2 and Muse Glimmer refuse both.
+Instead of YaRN, linear position interpolation for the Qwen3.5 text and MTP layers: a position past `--rope-scaling-original-context` rotates at original + (position - original) / F, so positions up to it keep their exact angles; `[1,32]`, excludes `--rope-yarn` and `--rope-yarn-factor`, and raises neither the four-times-native window cap nor the KV pool. The DFlash adapter keeps its plain RoPE; Qwen3.8-Flash-Next and Gemma 4 refuse it and take YaRN only, Flint, Inkling 2, DeepSeek-V4.1, Hy4-Flash, Mistral 5 Nano and Muse Glimmer refuse both.
 
 #### `--rope-scaling-original-context`
 
@@ -102,7 +158,7 @@ Qwen3.5 family on one device under Linux: continue the KV pool into N MiB of pin
 
 `--max-concurrency N|auto` · **Default** `1`
 
-Maximum admitted requests, `1..64`; `auto` admits as many as fit once the weights are loaded, each with its recurrent state and one `--max-context` KV window (with an explicit `--kv-capacity`, as many as its pages hold whole windows), and logs the count with each request's state and KV. With `--spec mtp` up to 64: a round of more than 8 requests (32 on Qwen3.8-Flash-Next's family with device experts) decodes without drafts (a Qwen3.5-core model runs MTP over each request's new token, so it keeps pace) and drafting resumes once no more remain; with a block drafter (`dmtp`, `dflash`, `dflash2`, `dspark`, `dspine`), at most 8 (`auto` stops there); Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Muse Glimmer and Qwen3.8-Flash-Next refuse `auto`. One lane is the fastest for a single client ([Execution behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)).
+Maximum admitted requests, `1..64`; `auto` admits as many as fit once the weights are loaded, each with its recurrent state and one `--max-context` KV window (with an explicit `--kv-capacity`, as many as its pages hold whole windows), and logs the count with each request's state and KV. With `--spec mtp` up to 64: a round of more than 8 requests (32 on Qwen3.8-Flash-Next's family with device experts) decodes without drafts (a Qwen3.5-core model runs MTP over each request's new token, so it keeps pace) and drafting resumes once no more remain; with a block drafter (`dmtp`, `dflash`, `dflash2`, `dspark`, `dspine`), at most 8 (`auto` stops there); Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano, Muse Glimmer and Qwen3.8-Flash-Next refuse `auto`. One lane is the fastest for a single client ([Execution behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)).
 
 #### `--max-pending-requests`
 
@@ -124,7 +180,7 @@ A broken internal invariant in the Engine worker fails the active and materializ
 
 #### `--prefill-chunk`
 
-`--prefill-chunk N` · **Default** `1024`; `4096` for native MoE experts in host memory or files; up to `4096` for one sequence of Qwen4 or Qwen3.8-Flash-Next with every expert and the KV on one GPU and room for it ([prompt steps](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#prompt-steps-of-one-sequence)); `2048` for Qwen3.8-Flash-Next with `--tensor-parallel` when every device has room ([prompt pieces](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-qwen38-flash-next)); `2048` for DeepSeek-V4.1, which takes at most `4096` and a narrower chunk where the card lacks room ([its prompt chunks](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans)); `8192` for Mistral 5 Nano with device experts and `2048` with host or disk experts, each at most the context and halved down to `256` where the card lacks room ([Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution))
+`--prefill-chunk N` · **Default** `1024`; `4096` for native MoE experts in host memory or files; up to `4096` for one sequence of Qwen4 or Qwen3.8-Flash-Next with every expert and the KV on one GPU and room for it ([prompt steps](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#prompt-steps-of-one-sequence)); `2048` for Qwen3.8-Flash-Next with `--tensor-parallel` when every device has room ([prompt pieces](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-qwen38-flash-next)); `2048` for DeepSeek-V4.1, which takes at most `4096` and a narrower chunk where the card lacks room ([its prompt chunks](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans)); `2048` for Gemma 4, Flint, Inkling 2 and Hy4-Flash, whatever the option says, and for Muse Glimmer, which takes 512 to 4096, each narrower where the card lacks room; `8192` for Mistral 5 Nano with device, host or disk experts, at most the context and halved down to `256` where the card lacks room ([Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution))
 
 Text-prefill chunk; with an `int8` or `rk*` KV cache a Qwen3.5-core model runs the nearby multiple of 128 that best fills the GPU's prompt-attention waves, up to 256 tokens more (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 
@@ -220,7 +276,7 @@ Layers per stage, in `--devices` order; omitted means a split chosen from each d
 
 **Default** off
 
-The `--devices` share every layer instead of dividing the layers: GDN heads, KV heads with their query heads and cache, and dense FFN rows or MoE experts per device, the head, the shared expert and MTP on the first; Qwen3.5-core models in every weight format, MoE experts on the devices ([tensor parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism)); Qwen3.8-Flash-Next by GDN key heads, sparse-attention KV heads and GGUF expert banks on the devices ([its tensor parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-qwen38-flash-next)); Gemma 4, Flint, Inkling 2 and Mistral 5 Nano divide only their routed experts on the devices, DeepSeek-V4.1-Flash and Mistral 5 Nano their host or disk experts ([expert parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)). Muse Glimmer splits attention heads, their KV and MLP rows across GPUs ([Muse tensor parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-muse-glimmer)).
+The `--devices` share every layer instead of dividing the layers: GDN heads, KV heads with their query heads and cache, and dense FFN rows or MoE experts per device, the head, the shared expert and MTP on the first; Qwen3.5-core models in every weight format, MoE experts on the devices ([tensor parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism)); Qwen3.8-Flash-Next by GDN key heads, sparse-attention KV heads and GGUF expert banks on the devices ([its tensor parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-qwen38-flash-next)); Gemma 4, Flint, Inkling 2, Hy4-Flash and Mistral 5 Nano divide only their routed experts on the devices, DeepSeek-V4.1-Flash and Mistral 5 Nano their host or disk experts ([expert parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)). Muse Glimmer splits attention heads, their KV and MLP rows across GPUs ([Muse tensor parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-muse-glimmer)).
 
 #### `--tensor-split`
 
@@ -238,19 +294,19 @@ With `--tensor-parallel` on a Qwen3.5-core model, how attention divides: `heads`
 
 `--expert-placement contiguous|hot` · **Default** `contiguous`
 
-With `--tensor-parallel` over Gemma 4, Flint, Inkling 2 or Mistral 5 Nano device experts, which routed experts each device holds: `contiguous` a run of consecutive experts per device, the same for every layer; `hot` each layer's most routed experts on the first device, the next most routed on the next, by the `--expert-profile` counts, embedded v4 counts or the family's built-in profile. Each device holds as many experts either way (`--tensor-split`), and the results do not change. For Gemma 4, Flint and Inkling 2, `hot` decodes faster where the split gives the first device a small share and slower at an even split ([measurements](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)); Mistral 5 Nano decoded slower with `hot` at both an even split and `1,4` ([measurements](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-parallelism)).
+With `--tensor-parallel` over Gemma 4, Flint, Hy4-Flash, Inkling 2 or Mistral 5 Nano device experts, which routed experts each device holds: `contiguous` a run of consecutive experts per device, the same for every layer; `hot` each layer's most routed experts on the first device, the next most routed on the next, by the `--expert-profile` counts, embedded v4 counts or the family's built-in profile. Each device holds as many experts either way (`--tensor-split`), and the results do not change. For Gemma 4, Flint and Inkling 2, `hot` decodes faster where the split gives the first device a small share and slower at an even split ([measurements](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)); Mistral 5 Nano decoded slower with `hot` at both an even split and `1,4` ([measurements](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-parallelism)).
 
 #### `--tensor-parallel-transport`
 
 `--tensor-parallel-transport auto|host|peer-read|peer-write` · **Default** `auto`
 
-With `--tensor-parallel` on a Qwen3.5-core model or Qwen3.8-Flash-Next, how the devices exchange their partial sums: through pinned host memory (`host`, any cards), by reading or by writing each other's memory (`peer-read`, `peer-write`, which need peer access between every pair of devices), or `auto`: each exchange size takes whichever route was fastest when the engine timed them on these devices at startup, which the startup log lists ([choosing a route](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism)).
+With `--tensor-parallel` on a Qwen3.5-core model, Qwen3.8-Flash-Next or Muse Glimmer, how the devices exchange their partial sums: through pinned host memory (`host`, any cards), by reading or by writing each other's memory (`peer-read`, `peer-write`, which need peer access between every pair of devices), or `auto`: each exchange size takes whichever route was fastest when the engine timed them on these devices at startup, which the startup log lists ([choosing a route](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism)).
 
 #### `--tensor-parallel-prompt-partials`
 
 `--tensor-parallel-prompt-partials fp32|bf16|int8` · **Default** `fp32`
 
-With `--tensor-parallel` on a Qwen3.5-core model or Qwen3.8-Flash-Next, how a prompt chunk's partial sums cross between the GPUs: as computed (`fp32`), rounded to BF16 (`bf16`, half their bytes) or to 8-bit blocks of 32 values with a scale (`int8`, 9/32 of their bytes). Rounding speeds up prefill where host transfers bound it, but rounds each device's partial, so prompt outputs and perplexity differ slightly ([rounded prompt partials](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism)); decode and verification keep FP32.
+With `--tensor-parallel` on a Qwen3.5-core model, Qwen3.8-Flash-Next or Muse Glimmer, how a prompt chunk's partial sums cross between the GPUs: as computed (`fp32`), rounded to BF16 (`bf16`, half their bytes) or to 8-bit blocks of 32 values with a scale (`int8`, 9/32 of their bytes). Rounding speeds up prefill where host transfers bound it, but rounds each device's partial, so prompt outputs and perplexity differ slightly ([rounded prompt partials](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism)); decode and verification keep FP32.
 
 #### `--invariant-attention`
 
@@ -314,13 +370,13 @@ Host experts the pinned block does not hold: keep at most `N` MiB of them, in th
 
 `--expert-misses staged|mapped` · **Default** `staged`
 
-Qwen3.8-Flash-Next only, GGUF host experts: copy each missing expert to the device while the cached experts run, into a cache slot when the [expert tier](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache) admits it (`staged`), or let the expert kernels read the missing ones across the bus (`mapped`).
+Qwen3.8-Flash-Next only, GGUF host experts: copy each missing expert to the device while the cached experts run, into a slot of the [expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache) (`staged`), or let the expert kernels read the missing ones across the bus (`mapped`).
 
 #### `--expert-dma-share`
 
 `--expert-dma-share F|auto` · **Default** `auto`
 
-Host or disk experts: the GPU's share of a call's cache misses, `0..1`; the CPU computes the rest (GGUF and Qwen3.5/3.6 MoE experts: the GPU's results bit for bit); `auto` splits each such call by the copy and CPU times measured on earlier calls and copies every miss of Flash-Next native experts. Flash-Next host experts' calls of 9 to 64 tokens give the CPU only missing experts with at most eight pairs, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 decode and verification calls of 9 to 64 tokens only when their experts take the vector kernels ([GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); wider Flash-Next calls, other Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 calls of more than eight tokens, and Qwen3.5/3.6 prompt calls at or past the codec's prefill frontier and calls of more than 64 tokens always use the GPU ([the CPU share](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-cpu-share)); DeepSeek-V4.1's `auto` copies every miss of disk experts ([its CPU share](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-cpu-share)).
+Flash-Next, Qwen4-35B-A3B and Edge0 compute all disk experts on the GPU. For their host experts and other families' host or disk experts, this sets the GPU's share of cache misses, `0..1`; the CPU computes the rest (GGUF and Qwen3.5/3.6 MoE experts: the GPU's results bit for bit); `auto` splits each such call by the copy and CPU times measured on earlier calls and copies every miss of Flash-Next native experts. Flash-Next host experts' calls of 9 to 64 tokens give the CPU only missing experts with at most eight pairs, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 decode and verification calls of 9 to 64 tokens only when their experts take the vector kernels ([GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); wider Flash-Next calls, other Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 calls of more than eight tokens, and Qwen3.5/3.6 prompt calls at or past the codec's prefill frontier and calls of more than 64 tokens always use the GPU ([the CPU share](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-cpu-share)); DeepSeek-V4.1's `auto` copies every miss of disk experts ([its CPU share](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-cpu-share)).
 
 For partially pinned Qwen4-35B-A3B GGUF, an explicit `1` with automatic cache size selects [shared stream slots](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit) for single-request decode where the cache would hold less than half of the experts. Long prompts run more slowly there.
 
@@ -329,6 +385,12 @@ For partially pinned Qwen4-35B-A3B GGUF, an explicit `1` with automatic cache si
 `--iq1m-experts matrix|vector` · **Default** `matrix`
 
 DeepSeek-V4.1 and Qwen3.8-Flash-Next: IQ1_M routed experts of calls past eight tokens on the integer matrix kernel once a call routes more than 16 rows to each expert on average for their gate and up products and 6 for their down products (the vector kernel below), or always on the vector kernel in groups of eight columns; the two round the sums differently, so outputs differ slightly ([IQ1_M experts](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#iq1_m-experts-in-prompt-chunks)).
+
+#### `--bos-expert-guard`
+
+`--bos-expert-guard` · **Default** off
+
+DeepSeek-V4.1-Flash-1214: keeps the 22 routed experts that amplify the first token of a text for that token, against broken answers to short prompts. Lossy: other tokens route to other experts. A model with other routers is refused ([short prompts of 1214](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#short-prompts-of-1214)).
 
 #### `--expert-tail-skip`
 
@@ -350,7 +412,7 @@ Qwen3.8-Flash-Next only, GGUF host experts: device buffers a long prompt's uncac
 
 #### `--expert-cpu-threads`
 
-`--expert-cpu-threads N` · **Default** one per physical core of the process's affinity mask, under a container's CPU quota as many cores as the quota's share of the mask's CPUs covers, and one usable CPU in eight stays free. A 16-core/32-thread desktop gives 16 threads, a 30-CPU quota on such cores 15, a 24-core processor without hyper-threading 21
+`--expert-cpu-threads N` · **Default** one per physical core of the process's affinity mask, under a CPU quota (a container's or a systemd unit's) as many cores as the quota's share of the mask's CPUs covers, and one usable CPU in eight stays free. A 16-core/32-thread desktop gives 16 threads, a 30-CPU quota on such cores 15, a 24-core processor without hyper-threading 21
 
 Host or disk experts with a CPU share: `1..256` CPU threads including the caller. On Windows the pool uses at most one thread per physical core in the allowed affinity mask of the calling group, even with an explicit count.
 
@@ -396,25 +458,25 @@ Supply a separate n-gram or Engram table. Use the table for the model and releas
 
 `--ngram-residency disk|ram|ram-hot` · **Default** `disk`
 
-Qwen3.8-Flash-Next: where the n-gram rows come from: the table's file, 16 rows per token, which Linux hosts with the memory to spare read into the page cache after the start; all of the table in RAM; or the rows a hot-row profile ranks first in RAM and the rest from the file (see [the n-gram rows](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#the-n-gram-rows)); DeepSeek-V4.1 reads its Engram rows the same three ways (24 per token in each of its two Engram blocks; [the Engram table](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-engram-table)).
+Qwen3.8-Flash-Next: where the n-gram rows come from: the table's file, 16 rows per token, which Linux hosts with the memory to spare read into the page cache after the start; all of the table in RAM; or the rows a hot-row profile ranks first in RAM and the rest from the file (see [the n-gram rows](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#the-n-gram-rows)); DeepSeek-V4.1 reads its Engram rows the same three ways (24 per token in each of its two Engram blocks; [the Engram table](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-engram-table)), as [Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#serving-and-placements) does its own.
 
 #### `--ngram-io`
 
 `--ngram-io buffered|direct|mmap` · **Default** `buffered`
 
-Qwen3.8-Flash-Next: how rows are read from the file: through the OS page cache, past it, or out of a mapping.
+How the rows of an n-gram or Engram table are read from the file: through the OS page cache, past it, or out of a mapping ([the n-gram rows](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#the-n-gram-rows)).
 
 #### `--ngram-io-depth`
 
 `--ngram-io-depth N` · **Default** `64`
 
-Qwen3.8-Flash-Next: row reads in flight, `1..1024`.
+Rows read from the file: reads in flight, `1..1024`.
 
 #### `--ngram-dedupe`
 
 `--ngram-dedupe on|off` · **Default** `on`
 
-Qwen3.8-Flash-Next and DeepSeek-V4.1, rows read from the file: a pass that addresses one row several times (a repeated n-gram) reads it once and copies it to the others; the rows are the same either way.
+Rows read from the file: a pass that addresses one row several times (a repeated n-gram) reads it once and copies it to the others; the rows are the same either way.
 
 #### `--ngram-read-ahead`
 
@@ -472,7 +534,7 @@ Optional runtime context-cost preset registry.
 
 `--max-request-mib N` · **Default** `384`
 
-Body-size limit before JSON parsing.
+Body-size limit before JSON parsing. The JSON of a request may nest 128 levels of arrays and objects, and so may the JSON in its strings (the arguments of a history call, a schema); a deeper one gets HTTP 400.
 
 #### `--media-cache-mib`
 
@@ -536,7 +598,7 @@ Total local Response envelope/Item/context budget.
 
 `--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|sk4v4|sk4v2|sk2v2|mxfp8` · **Default** `bf16`; `mxfp8` for Inkling 2; `fp8` for Mistral 5 Nano
 
-KV-cache storage. `fp16` is [native FP16 for Flash-Next and Edge0](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#native-fp16-kv), with FP32 K/V production and one FP16 rounding; other families retain their existing profiles. `rk8v4` is opt-in RotorQuant, `rk4v4` opt-in Lloyd-Max 4-bit keys, `rk4v4-e8` opt-in E8-lattice INT4 keys and `rk2v4-e8` opt-in E8 root-code keys; those nine are accepted on every build target; `bf16p` is opt-in BF16 packed losslessly into 23% fewer bytes, for Qwen3.5 and Qwen3.8-Flash-Next from sm_75, without `--tensor-attention positions` (see [Context and memory](https://iamwavecut.github.io/ninfer-all/docs/memory.html#context-and-memory)); for Qwen3.8-Flash-Next it is the storage of the sparse-attention layers' KV; Flint stores its 14 full-attention blocks and Muse Glimmer its 13 full-attention layers in `int8`, `rk8v4`, `rk4v4`, `fp8`, `nvfp4`, `k8v4`, `mxfp8`, `rk4v4-e8` or `rk2v4-e8` (the rk4v4 and E8 keys Hadamard-rotated), or keep F16 (`bf16`, `fp16`), their sliding rings F16 in each, and refuse `bf16p` ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#kv-cache)); Inkling 2 stores its full-attention visits in `mxfp8` (its default), `int8`, `rk8v4`, `rk4v4`, `fp8`, `nvfp4`, `k8v4`, `rk4v4-e8` or `rk2v4-e8`, all unrotated, or keeps F16 (`bf16`, `fp16`), its windowed rings F16 in each, and refuses `bf16p` ([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)). Mistral 5 Nano keeps its target layers' keys, values and index keys in E4M3 rows (`fp8`, its default; `int8`, `mxfp8` and `bf16p` select them too) or BF16 rows (`bf16`, `fp16`), or codes the keys and values in `k8v4`, `nvfp4`, `rk8v4`, `rk4v4`, `rk4v4-e8` or `rk2v4-e8` with the index keys exact ([Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution)). `sk4v4`, `sk4v2` and `sk2v2` are opt-in [sealed pages](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv): four or two bits a key and a value, trellis-coded a 64-token page at a time, for every family but Gemma 4, DeepSeek-V4.1 and Hy4-Flash, on every build target (Mistral 5 Nano: its keys and values, the index keys exact).
+KV-cache storage. `fp16` is [native FP16 for Flash-Next and Edge0](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#native-fp16-kv), with FP32 K/V production and one FP16 rounding; for Gemma 4, Flint, Inkling 2, Muse Glimmer and Hy4-Flash it names the F16 cache that `bf16` selects; Qwen3.5-core models and DeepSeek-V4.1 refuse it. `rk8v4` is opt-in RotorQuant, `rk4v4` opt-in Lloyd-Max 4-bit keys, `rk4v4-e8` opt-in E8-lattice INT4 keys and `rk2v4-e8` opt-in E8 root-code keys; those nine are accepted on every build target; `bf16p` is opt-in BF16 packed losslessly into 23% fewer bytes, for Qwen3.5 and Qwen3.8-Flash-Next from sm_75, without `--tensor-attention positions` (see [Context and memory](https://iamwavecut.github.io/ninfer-all/docs/memory.html#context-and-memory)); for Qwen3.8-Flash-Next it is the storage of the sparse-attention layers' KV; Flint stores its 14 full-attention blocks and Muse Glimmer its 13 full-attention layers in `int8`, `rk8v4`, `rk4v4`, `fp8`, `nvfp4`, `k8v4`, `mxfp8`, `rk4v4-e8` or `rk2v4-e8` (the rk4v4 and E8 keys Hadamard-rotated), or keep F16 (`bf16`, `fp16`), their sliding rings F16 in each, and refuse `bf16p` ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#kv-cache)); Inkling 2 stores its full-attention visits in `mxfp8` (its default), `int8`, `rk8v4`, `rk4v4`, `fp8`, `nvfp4`, `k8v4`, `rk4v4-e8` or `rk2v4-e8`, all unrotated, or keeps F16 (`bf16`, `fp16`), its windowed rings F16 in each, and refuses `bf16p` ([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)). Mistral 5 Nano keeps its target layers' keys, values and index keys in E4M3 rows (`fp8`, its default; `int8`, `mxfp8` and `bf16p` select them too) or BF16 rows (`bf16`, `fp16`), or codes the keys and values in `k8v4`, `nvfp4`, `rk8v4`, `rk4v4`, `rk4v4-e8` or `rk2v4-e8` with the index keys exact ([Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution)). `sk4v4`, `sk4v2` and `sk2v2` are opt-in [sealed pages](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv): four or two bits a key and a value, trellis-coded a 64-token page at a time, for every family but Gemma 4, DeepSeek-V4.1 and Hy4-Flash, on every build target (Mistral 5 Nano: its keys and values, the index keys exact).
 
 #### `--qsa-indexer-dtype`
 
@@ -585,7 +647,7 @@ LoopCD's form: `hidden` extrapolates the last pass's state before the coda; `log
 
 #### `--loop-cd-omega`
 
-`--loop-cd-omega X|auto` · **Default** `auto`: the adapter's with three or more passes (0.15 for Looped Qwen3.8-27B, 0 for Looped Qwen3.8-Flash-Next and Looped Qwen4-35B-A3B), a DeepSeek-V4.1 adapter's from two (0 for `r5a-000300`, 0.3 for `r5a-000250` and both 1214 adapters), else 0; Inkling 2 off
+`--loop-cd-omega X|auto` · **Default** `auto`: the adapter's with three or more passes (0.15 for Looped Qwen3.8-27B, 0 for Looped Qwen3.8-Flash-Next and Looped Qwen4-35B-A3B), a DeepSeek-V4.1 adapter's from two (0 for the 1017 release's, 0.3 for both 1214 adapters), else 0; Inkling 2 off
 
 LoopCD weight (`adaptive`: its largest), 0 off; a [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html#running) runs a request with thinking off without it; Inkling 2 ([LoopCD-Hidden](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#loopcd-hidden), [LoopCD-Logits](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#loopcd-logits)) applies it to every request, and `logits` and `adaptive` need it.
 
@@ -617,9 +679,9 @@ DeepSeek-V4.1 with a loop adapter: the generated tokens its passes apply to. `th
 
 #### `--spec`
 
-`--spec none|mtp|dmtp|dflash|dflash2|dspark|dspine` · **Default** for Flash-Next artifacts with host experts `dflash2` with 4 drafts (with `--draft-min-p 0.7`) on one device when they carry the DFlash2 drafter (not Qwen4-35B-A3B's), else (over pipeline stages too) `mtp` with 3 drafts (with `--draft-min-p 0.5`) when they carry the MTP block, a round of several requests with a CPU share verifying at most 64 tokens ([MTP with several requests](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#mtp-with-several-requests)); for [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#drafting) artifacts also with device experts and `--max-concurrency 1`; `mtp` with 6 drafts (with `--draft-min-p 0.9`) for [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#running) artifacts with host experts and, at `--max-concurrency` 1 to 32 on one device, with device experts, plain steps for the counts of requests whose plain steps decode faster ([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)), also where they carry the DFlash2 drafter; beside Qwen4-35B-A3B's MTP at `--max-concurrency 1` on one device, with device or host experts, a [context lookup](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#context-lookup) of 8 tokens (`--lookup-ngram 8`); `mtp` for Gemma 4 artifacts with their assistant, with 3 drafts with host or disk experts and, on 26B-A4B with device weights at `--max-concurrency 1` on one device, with 6 drafts (with `--draft-min-p 0.9`) beside a [context lookup](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#speculative-decoding-with-the-assistant) of 8 tokens; `dspark` with 3 drafts adapting (`--adaptive-mtp`, with `--draft-min-p 0.5`) for Inkling 2 artifacts with their drafter at `--max-concurrency 1`; `mtp` with 2 drafts for [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#prompts-and-generation) at `--max-concurrency 1` with device experts, with host experts on Volta and newer cards (up to `--max-concurrency 2`) and with disk experts on those with at least 30 GiB of memory, both with `--draft-min-p 0.5` (0.8 on Turing), beside a context lookup of 8 tokens (`--lookup-ngram 8`); `dflash2` for [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafting) artifacts with their drafter up to `--max-concurrency 2` (7 drafts at `--max-concurrency 1` on a single Volta or newer GPU, with a GGUF's text blocks 1 to 15 adapting (`--adaptive-mtp`) on Ampere and newer and 3 on older cards, 4 otherwise), at `--max-concurrency 1` beside a context lookup of 8 tokens (`--lookup-ngram 8`), which drafts alone for Muse Glimmer artifacts without one; a context lookup of 8 tokens (`--lookup-ngram 8`) for Flint at `--max-concurrency 1`; for Qwen3.5-core artifacts at `--max-concurrency 1` on one Volta or newer card, [`dflash2` with 5 drafts](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#drafter-choice) for the dense Qwen3.8-27B on Ampere and newer cards (7 drafts on Volta, except for a GGUF's blocks) when its artifact carries the DFlash2 drafter and the official vocabulary, else `mtp` with 3 drafts when it carries the MTP block (Qwen3.6-35B-A3B too), with the copy proposals `--spec` gives them; [`dspark`](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-dspark-drafter) for DeepSeek-V4.1 artifacts with their drafter at `--max-concurrency 1` on Volta and newer cards, with device experts or with host experts that the CPU shares (with `--draft-confidence 0.7`), unless `--lookup-ngram` is set; otherwise off. A drafter chosen this way that leaves the requests' state, KV and workspace too little device memory gives way: the engine warns and loads again without drafts
+`--spec none|mtp|dmtp|dflash|dflash2|dspark|dspine` · **Default** for Flash-Next artifacts with host experts `dflash2` with 4 drafts (with `--draft-min-p 0.7`) on one device when they carry the DFlash2 drafter (not Qwen4-35B-A3B's), else (over pipeline stages too) `mtp` with 3 drafts (with `--draft-min-p 0.5`) when they carry the MTP block, a round of several requests with a CPU share verifying at most 64 tokens ([MTP with several requests](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#mtp-with-several-requests)); both also with device experts at `--max-concurrency 1` ([speeds](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#drafting-with-every-expert-on-the-gpu)), `mtp` on one device alone; for [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#drafting) artifacts `mtp` also with device experts and, on one card with at least 40 GiB of memory, with disk experts, at `--max-concurrency 1`; `mtp` with 6 drafts (with `--draft-min-p 0.9`) for [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#running) artifacts with host experts and, at `--max-concurrency` 1 to 32 on one device, with device experts, plain steps for the counts of requests whose plain steps decode faster ([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)), also where they carry the DFlash2 drafter; beside Qwen4-35B-A3B's MTP on one device, with device experts up to `--max-concurrency 32` and with host experts at `--max-concurrency 1`, a [context lookup](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#context-lookup) of 8 tokens (`--lookup-ngram 8`); `mtp` with 6 drafts (with `--draft-min-p 0.9`) for Gemma 4 26B-A4B artifacts with their assistant, with host or disk experts and, at `--max-concurrency 1` on one device, with device experts, there beside a [context lookup](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#speculative-decoding-with-the-assistant) of 8 tokens; for [Gemma 4 31B](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#drafting-by-default) at `--max-concurrency 1` on one device `mtp`, or `dspark` for an artifact with that drafter and no assistant, with 7 drafts (with `--draft-min-p 0.7`), 3 on Volta and Turing; `dspark` with 3 drafts adapting (`--adaptive-mtp`, with `--draft-min-p 0.5`) for Inkling 2 artifacts with their drafter at `--max-concurrency 1`; `mtp` with 2 drafts for [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#prompts-and-generation) at `--max-concurrency 1` with device experts, with host experts on Volta and newer cards (up to `--max-concurrency 2`) and with disk experts on those with at least 30 GiB of memory, both with `--draft-min-p 0.5` (0.8 on Turing), beside a context lookup of 8 tokens (`--lookup-ngram 8`); `dflash2` for [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafting) artifacts with their drafter up to `--max-concurrency 8` (up to 7 drafts on a single Volta or newer GPU, with a GGUF's text blocks 1 to 15 adapting (`--adaptive-mtp`) on Ampere and newer and 3 on older cards, up to 4 otherwise; the engine [plans the drafts](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots) of requests that decode together), beside a context lookup of 8 tokens (`--lookup-ngram 8`), which drafts alone for Muse Glimmer artifacts without one; a context lookup of 8 tokens (`--lookup-ngram 8`) for Flint at `--max-concurrency 1`; for Qwen3.5-core artifacts at `--max-concurrency 1` on one Volta or newer card, [`dflash2` with 5 drafts](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#drafter-choice) for the dense Qwen3.8-27B on Ampere and newer cards (7 drafts on Volta, except for a GGUF's blocks) when its artifact carries the DFlash2 drafter and the official vocabulary, else `mtp` with 3 drafts when it carries the MTP block (Qwen3.6-35B-A3B too), and at `--max-concurrency` 2 to 8 `mtp` with one to three drafts adapting ([several slots](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#drafts-with-several-slots)), all with the copy proposals `--spec` gives them; [`dspark`](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-dspark-drafter) for DeepSeek-V4.1 artifacts with their drafter on Volta and newer cards, at `--max-concurrency 1` with device experts and up to `--max-concurrency 2` with host experts that the CPU shares or, on a card with at least 30 GiB of memory, with disk experts; otherwise off. A drafter chosen this way that leaves the requests' state, KV and workspace too little device memory gives way: the engine warns and loads again without drafts
 
-[DMTP](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html#dmtp-drafting) requires Qwen4-35B-A3B with MTP and a companion file. Qwen3.8-Flash-Next takes `mtp` from an artifact converted with its MTP block (see [MTP speculative decoding](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#mtp-speculative-decoding)) and `dflash2` from one carrying its DFlash2 drafter (see [DFlash2 speculative decoding](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#dflash2-speculative-decoding)), Gemma 4 from one converted with its assistant, and the 31B `dflash` or `dspark` from one converted with that drafter (see [DFlash and DSpark drafters](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#dflash-and-dspark-drafters-for-the-31b)); DeepSeek-V4.1 takes `dspark` from an artifact converted with its DSpark drafter (see [the DSpark drafter](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-dspark-drafter)), as Inkling 2 does (see [Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#what-runs)), which also takes `dflash2` from an artifact converted with incoai's DFlash2 drafter (see [DFlash2 on Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#inkling-2)); Muse Glimmer takes `dflash2` from an artifact converted with Meta's DFlash2 assistant (see [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafting)); every family but Muse Glimmer takes `dspine` with `--draft-model` (see [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html)); Flint has no drafter of its own and takes `--lookup-ngram` without `--spec`.
+[DMTP](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html#dmtp-drafting) requires Qwen4-35B-A3B with MTP and a companion file. Qwen3.8-Flash-Next takes `mtp` from an artifact converted with its MTP block (see [MTP speculative decoding](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#mtp-speculative-decoding)) and `dflash2` from one carrying its DFlash2 drafter (see [DFlash2 speculative decoding](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#dflash2-speculative-decoding)), Gemma 4 from one converted with its assistant, and the 31B `dflash` or `dspark` from one converted with that drafter (see [DFlash and DSpark drafters](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#dflash-and-dspark-drafters-for-the-31b)); DeepSeek-V4.1 takes `dspark` from an artifact converted with its DSpark drafter (see [the DSpark drafter](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-dspark-drafter)), as Inkling 2 does (see [Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#what-runs)), which also takes `dflash2` from an artifact converted with incoai's DFlash2 drafter (see [DFlash2 on Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#inkling-2)); Muse Glimmer takes `dflash2` from an artifact converted with Meta's DFlash2 assistant (see [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafting)); every family but Hy4-Flash, Mistral 5 Nano and Muse Glimmer takes `dspine` with `--draft-model` (see [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html)); Flint has no drafter of its own and takes `--lookup-ngram` without `--spec`.
 
 #### `--draft-model`
 
@@ -632,6 +694,17 @@ DMTP or DSpine drafter artifact trained for the model.
 `--draft-tokens N` · **Default** unset (DSpark: its block, 5 or 7; Inkling 2's DFlash2: 7; Muse Glimmer with explicit `--spec dflash2`: 15); refused without `--spec`
 
 DMTP takes 2 to 7 drafts including the first MTP token (default 7). `1..15` for MTP, DFlash and DFlash2; `1..7` for the DFlash2 drafters of Qwen3.8-Flash-Next and Inkling 2 (their block of 8), Gemma 4's assistant and its DFlash and DSpark drafters; DSpark up to its block, `1..5` on DeepSeek-V4.1 and `1..7` on Inkling 2 and Gemma 4; for DSpine up to its block less one and at most 15, or 7 on Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2; `1..3` for Mistral 5 Nano's MTP block.
+
+#### `--batch-draft-tokens`
+
+`--batch-draft-tokens A,B,...` · **Default** `--draft-tokens` for every round. Each value 0 to 15.
+
+For [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots)
+with explicit `--spec dflash2`: caps the drafts a request takes in a round of two requests, of three
+and so on; the last value holds for every larger round, `0` leaves those to plain steps. Within the
+caps the engine plans how many drafts each request verifies. A request alone keeps `--draft-tokens`,
+which also bounds the list. A round verifies at most 64 tokens, the anchors included, for at most 8
+requests.
 
 #### `--no-draft-probes`
 
@@ -662,7 +735,7 @@ and `--adaptive-mtp`. Changing the verification width can change the output.
 
 #### `--draft-min-p`
 
-`--draft-min-p P` · **Default** `0` (off) with `--spec`; `0.5` when the engine chooses Flash-Next MTP or Inkling 2's DSpark, `0.9` when it chooses Qwen4-35B-A3B's MTP or the Gemma 4 26B-A4B's with device experts, `0.7` when it chooses Flash-Next's DFlash2 and `0.5` when it chooses Mistral 5 Nano's MTP beside host or disk experts, `0.8` on Turing (no `--spec`), unless set
+`--draft-min-p P` · **Default** `0` (off) with `--spec`; `0.5` when the engine chooses Flash-Next MTP or Inkling 2's DSpark, `0.9` when it chooses Qwen4-35B-A3B's or Gemma 4 26B-A4B's MTP, `0.7` when it chooses Flash-Next's DFlash2 or the seven drafts of Gemma 4 31B and `0.5` when it chooses Mistral 5 Nano's MTP beside host or disk experts, `0.8` on Turing (no `--spec`), unless set
 
 Gemma 4 MTP, Mistral 5 Nano MTP, Flash-Next MTP and DFlash2, Inkling 2's DSpark and DFlash2, Muse Glimmer's DFlash2, the Gemma 4 31B's DSpark, and DSpine on every family but the Qwen3.5 core, Hy4-Flash and Mistral 5 Nano: verify a round's drafts through the first at or below this probability (MTP: the proposed token’s absolute probability; DFlash2 and DSpine: the drafter's confidence; Inkling 2's DSpark: the drafter's probability of its draft; the Gemma 4 31B's DSpark: the drafter's confidence; Inkling 2's DFlash2: the selector's confidence, as Flash-Next's); see [MTP](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#mtp-speculative-decoding), [DFlash2](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#dflash2-speculative-decoding) and [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html#verification-by-family).
 
@@ -674,7 +747,7 @@ DSpark only: each drafter block keeps its `N` most routed experts on the GPU and
 
 #### `--draft-confidence`
 
-`--draft-confidence C` · **Default** `0.5`
+`--draft-confidence C` · **Default** `0.5`; `0.7` with disk experts of which the GPU caches fewer than half
 
 DSpark only: verify a round's drafts up to the first its confidence head scores below `C` (`0..1`); `0` verifies every draft.
 
@@ -706,15 +779,15 @@ MTP only: the draft head attends to the first 64 keys and the newest `N` before 
 
 #### `--lookup-ngram`
 
-`--lookup-ngram N` · **Default** `0` (off); without `--spec` `8` for Flint at `--max-concurrency 1`, and on one device beside the automatic MTP of Qwen4-35B-A3B (with device experts up to `--max-concurrency 32`, with host experts at `1`) and of Gemma 4 26B-A4B with device experts at `--max-concurrency 1`, and beside Mistral 5 Nano's automatic MTP and Muse Glimmer's automatic DFlash2 at `--max-concurrency 1` (alone for a Muse Glimmer artifact without its drafter)
+`--lookup-ngram N` · **Default** `0` (off); without `--spec` `8` for Flint at `--max-concurrency 1`, and on one device beside the automatic MTP of Qwen4-35B-A3B (with device experts up to `--max-concurrency 32`, with host experts at `1`) and of Gemma 4 26B-A4B with device experts at `--max-concurrency 1`, beside Mistral 5 Nano's automatic MTP, beside Muse Glimmer's automatic DFlash2 (alone for an artifact without its drafter), and, for the [rows of tables](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) alone, at `--max-concurrency 1` beside Inkling 2's automatic DSpark and, on one device, Qwen3.8-Flash-Next's automatic drafter
 
-Context-lookup drafting alongside `--spec` (Qwen3.8-Flash-Next: `--spec mtp` or `dflash2`; Flint, which has no drafter, Inkling 2, DeepSeek-V4.1, Mistral 5 Nano and Muse Glimmer without it): the last `N` tokens are matched against the sequence so far and what followed is proposed (up to `--lookup-draft-tokens`), from the occurrence the sequence was already copying while it still matches, for 64 tokens past an edit from the nearest occurrence of its last four tokens within 64 positions of that copy (`N` above 4), else from the newest; exact, since verification rejects a wrong guess.
+Context-lookup drafting alongside `--spec` (Qwen3.8-Flash-Next: `--spec mtp` or `dflash2`; Flint, which has no drafter, Inkling 2, DeepSeek-V4.1, Mistral 5 Nano and Muse Glimmer without it): the last `N` tokens are matched against the sequence so far and what followed is proposed (up to `--lookup-draft-tokens`), from the occurrence the sequence was already copying while it still matches, for 64 tokens past an edit from the nearest occurrence of its last four tokens within 64 positions of that copy (`N` above 4), else from the newest. Where the sequence is a table, a numbered list or an array of records, the [next rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) are proposed with their numbers counted on. Exact, since verification rejects a wrong guess.
 
 #### `--lookup-draft-tokens`
 
 `--lookup-draft-tokens N` · **Default** `7`; `31` on Qwen3.8-Flash-Next's family on one device with device-resident GGUF experts; `3` on Inkling 2, DeepSeek-V4.1 and Hy4-Flash
 
-The drafts a context lookup proposes a round, apart from the drafter's `--draft-tokens`: `1..63` on Qwen3.8-Flash-Next's family (above 31 only for full copies from the prompt after a fully accepted round of at least 31, more than 15 only on one device with device-resident GGUF experts, whose verification of up to 64 columns keeps the text of decoding without drafts; several requests share those columns), `1..7` on Gemma 4, Inkling 2, Flint, DeepSeek-V4.1, Hy4-Flash and Mistral 5 Nano; `1..127` on Muse Glimmer (up to 63 with sealed KV). Above 15, a single Muse request can also extend a full DFlash2 proposal with a matching continuation from the context. The combined proposal stays within the lookup limit. Needs `--lookup-ngram`; Qwen3.5-core models refuse it (their lookup stays within the drafter's round, and `--ngram-draft-tokens` copies past it).
+The drafts a context lookup proposes a round, apart from the drafter's `--draft-tokens`: `1..63` on Qwen3.8-Flash-Next's family (above 31 only for full copies from the prompt after a fully accepted round of at least 31, more than 15 only on one device with device-resident GGUF experts, whose verification of up to 64 columns keeps the text of decoding without drafts; several requests share those columns), `1..7` on Gemma 4, Inkling 2, Flint, DeepSeek-V4.1, Hy4-Flash and Mistral 5 Nano; `1..127` on Muse Glimmer (up to 63 with sealed KV). Above 15, a single Muse request can also extend a full DFlash2 proposal with a matching continuation from the context. The combined proposal stays within the lookup limit. Without the option the [rows of a table](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) take up to 31 drafts on Muse Glimmer and 7 on the families that default to 3. Needs `--lookup-ngram`; Qwen3.5-core models refuse it (their lookup stays within the drafter's round, and `--ngram-draft-tokens` copies past it).
 
 #### `--ngram-draft-tokens`
 
@@ -752,7 +825,7 @@ With the archive, also recognize the session identities Kilo, Codex and Claude s
 
 **Default** off
 
-Run the lossy prompt routes a family offers beyond its defaults; decode is unchanged. Qwen3.5-core models take `--prefill-cublas`: Qwen3.8-27B on an RTX 3090 reached the first token of a 68,622-token prompt in 45.1 s instead of 56.2 s and of a 4,235-token one in 1.85 s instead of 2.58 s, for +0.156% perplexity. Mistral 5 Nano and Flash multiply a prompt's text-layer matrices on the integer kernels, the weights rounded to Q8_0 once a layer and the inputs to Q8_1, except on Volta and Turing cards, which keep their FP16 tensor cores, and A100-class cards, which keep their BF16 ones: the integer kernels were not faster there (a 64,000-token prompt on an A100 PCIe took 14.6 s with them instead of 11.5 s). A prompt's routed experts run as E4M3 products as well on cards with E4M3 tensor cores (the RTX 40 series and Blackwell) and as int8 products on the RTX 30 series and A100-class cards. With RAM experts a 64,000-token prompt reached the first token in 4.7 s instead of 5.8 s on an RTX 5090, in 7.2 s instead of 8.8 s on an RTX 4090 and in 14.6 s instead of 17.8 s on an RTX 3090, and with disk experts in 119 s instead of 146 s on a Tesla P40, as fast as without it at 4,096 tokens; perplexity rose by 0.083% on the RTX 5090 and fell by 0.036% on the RTX 3090, and the expert cache gives up 0.19 GiB to the workspace (see [quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)). Muse Glimmer on Ada cards (`sm_89`) runs a prompt's NVFP4 blocks on the int8 tensor cores, as `--nvfp4-w4a8-int` runs every pass: an RTX 4090 reached the first token of a 64,000-token prompt in 22.7 s instead of 28.9 s and of a 4,097-token one in 1.3 s instead of 1.7 s, for +0.017% perplexity. Other cards keep its default routes, which were faster on an RTX 3090 (49.6 s against 52.7 s) and, as W4A4, on Blackwell ([details](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#fast-prefill)). Other families keep their routes; the GGUF families' prompts already round their inputs to Q8_1.
+Run the lossy prompt routes a family offers beyond its defaults; decode is unchanged. Qwen3.5-core models take `--prefill-cublas`: Qwen3.8-27B on an RTX 3090 reached the first token of a 68,622-token prompt in 45.1 s instead of 56.2 s and of a 4,235-token one in 1.85 s instead of 2.58 s, for +0.156% perplexity. Mistral 5 Nano and Flash multiply a prompt's text-layer matrices on the integer kernels, the weights rounded to Q8_0 once a layer and the inputs to Q8_1, except on Volta and Turing cards, which keep their FP16 tensor cores, and A100-class cards, which keep their BF16 ones: the integer kernels were not faster there (a 64,000-token prompt on an A100 PCIe took 14.6 s with them instead of 11.5 s). A prompt's routed experts run as E4M3 products as well on cards with E4M3 tensor cores (the RTX 40 series and Blackwell) and as int8 products on the RTX 30 series and A100-class cards. With RAM experts a 64,000-token prompt reached the first token in 4.7 s instead of 5.8 s on an RTX 5090, in 7.2 s instead of 8.8 s on an RTX 4090 and in 14.6 s instead of 17.8 s on an RTX 3090, and with disk experts in 119 s instead of 146 s on a Tesla P40, as fast as without it at 4,096 tokens; perplexity rose by 0.083% on the RTX 5090 and fell by 0.036% on the RTX 3090, and the expert cache gives up 0.19 GiB to the workspace (see [quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)). Muse Glimmer on RTX 20 and 30 series, RTX A5000 and A100-class cards takes `--prefill-cublas`, a prompt's NVFP4 blocks as int8 matrices with int8 inputs: an RTX 3090 reads a 15,995-token prompt at 2,570 tok/s instead of 1,240, an RTX A5000 at 1,890 instead of 1,360 and a Quadro RTX 6000 at 1,100 instead of 689, for +0.12% perplexity, or +0.04% and 2,270, 1,800 and 1,020 tok/s with `--no-prefill-cublas-projections`. On RTX 40 series cards it takes the int8 tensor cores: an RTX 4090 reads 4,080 tokens at 3,020 tok/s instead of 2,500 for +0.03%, and `--prefill-cublas` reads them there at 4,890 for +0.12%. Pascal, Volta and Blackwell cards keep the default routes ([details](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#fast-prefill)). Other families keep their routes; the GGUF families' prompts already round their inputs to Q8_1.
 
 #### `--gguf-shared-scales`
 
@@ -764,7 +837,7 @@ Round the activations of GGUF weights' dense matrix products with one scale per 
 
 **Default** off
 
-Hand wide prefill GEMMs to cuBLAS: a large prefill speedup for a small perplexity cost, and it wants a larger `--prefill-chunk` to pay (see [quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html)).
+Hand wide prefill GEMMs to cuBLAS: a large prefill speedup for a small perplexity cost, and it wants a larger `--prefill-chunk` to pay (see [quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html)). Muse Glimmer's NVFP4 blocks take it at the default chunk on cards from Turing to Ada, Volta apart; [`--fast-prefill`](#--fast-prefill) includes it but on RTX 40 series cards.
 
 #### `--nvfp4-w4a8-int`
 
@@ -776,7 +849,7 @@ Run NVFP4 weights on the int8 tensor cores (W4A8), prefill and decode alike: act
 
 **Default** off: BF16 activations (W4A16)
 
-Multiply packed INT4 weights (Muse Glimmer's [INT4 release](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#packed-int4)) by INT8 activations, one scale a token, in the text model's blocks and head at every width. Meta trained the release with these activations. On an RTX 4090 a 64,000-token document reads in 18.1 s instead of 35.1, for +0.36% perplexity (see [quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html)). The drafter's own matrices keep BF16 activations. Under `--tensor-parallel` each rank scales its own part of a split input. Other weights ignore the option; Muse Glimmer says so at startup.
+Multiply packed INT4 weights (Muse Glimmer's [INT4 release](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#packed-int4)) by INT8 activations, one scale a token, in the text model's blocks and head at every width. Meta trained the release with these activations. On an RTX 4090 a 64,000-token document reads in 18.1 s instead of 35.1, for +0.36% perplexity (see [quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html)). Cards before Ampere (`sm_60` to `sm_75`) need it for a usable prompt speed: without it they multiply a prompt one token at a time. The drafter's own matrices keep BF16 activations. Under `--tensor-parallel` each rank scales its own part of a split input. Other weights ignore the option; Muse Glimmer says so at startup.
 
 #### `--nvfp4-w4a16`
 
@@ -788,7 +861,7 @@ On an RTX 50-series card, run NVFP4 weights on the dequantising BF16-activation 
 
 **Default** projections on
 
-With `--prefill-cublas`, keep the attention and GDN input projections off that route.
+With `--prefill-cublas` or `--fast-prefill`, keep the attention and GDN input projections off the int8 cuBLAS route.
 
 #### `--no-prefill-a8`
 
@@ -940,7 +1013,7 @@ Continue a Chat Completions request's trailing assistant message in place, as `/
 
 Accept assistant text or reasoning after a `function_call` in the same Responses input turn. The template renders the text and reasoning before the calls. By default this order fails with `invalid_assistant_history`.
 
-This option also accepts Responses reasoning Items with only a summary or `encrypted_content`. The server retains the metadata in the input Items. Only raw `reasoning_text` enters the prompt. Malformed content still fails validation.
+This option also accepts Responses reasoning Items with only a summary or another server's `encrypted_content`. The server retains the metadata in the input Items. Only raw `reasoning_text`, or the `encrypted_content` this server wrote, enters the prompt. Malformed content still fails validation.
 
 #### `--lenient-image-detail`
 
@@ -1050,7 +1123,7 @@ Disable compatible-prefix caching.
 
 **Default** default
 
-The hybrid prefix cache ([spec](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html)), the default: content-addressed 64-token KV blocks shared across requests plus sparse state snapshots. It configures itself: `--kv-capacity` defaults to `auto` (free VRAM becomes Device block cache) and `--host-cache-mib` sizes the one pinned Host pool that blocks and snapshots share. Without this flag or `--use-original-prefix-caching`, an option only the checkpoint catalog serves selects the catalog instead: its capacities (`--device-state-slots`, `--host-state-slots`, `--host-kv-mib`, `--max-private-continuations`, `--max-shared-prefixes`, `--max-long-anchors-per-continuation`), its anchors and policies (`--auto-long-anchors`, `--long-anchor-spacing`, `--branch-anchors`, `--no-endpoint-anchors`, `--progress-anchor-tokens`, `--auto-prefix-grid`, `--derive-session-keys`, `--context-cache-policy`, `--release-diverged-checkpoints`, `--thorough-admission-search`, `--recency-eviction`, `--value-aware-demote`), the disk tier, slot files, several `--devices`, `--no-prefix-reuse` or a `--graft`. Named, the flag keeps the hybrid cache over several `--devices` (pipeline stages or `--tensor-parallel`) and rejects the other options instead. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next keep their own context caches, which the catalog options configure; they refuse this flag, the hybrid options below other than `--prefix-cache-file`, and `--graft` at startup. Requests that share a new prefix with one still prefilling wait for its snapshot instead of prefilling the prefix again, which uses concurrent prefill (on by default) to admit them meanwhile. On an RTX 3090 with Qwen3.8-27B (`rk4v4`, 131K context) the agentic replay of `bench/agentic_ab` (seed 42, half scale) ran with an average time to first token of 55.6 s instead of 97.9 s on the catalog, served 84 % of prompt tokens from the cache instead of 46 %, and finished in 43.6 instead of 60.2 minutes; its one history-edit turn took 389 s instead of 183 s, and decode ran 1.4 % slower.
+The hybrid prefix cache ([spec](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html)), the default: content-addressed 64-token KV blocks shared across requests plus sparse state snapshots. It configures itself: `--kv-capacity` defaults to `auto` (free VRAM becomes Device block cache) and `--host-cache-mib` sizes the one pinned Host pool that blocks and snapshots share. Without this flag or `--use-original-prefix-caching`, an option only the checkpoint catalog serves selects the catalog instead: its capacities (`--device-state-slots`, `--host-state-slots`, `--host-kv-mib`, `--max-private-continuations`, `--max-shared-prefixes`, `--max-long-anchors-per-continuation`), its anchors and policies (`--auto-long-anchors`, `--long-anchor-spacing`, `--branch-anchors`, `--no-endpoint-anchors`, `--progress-anchor-tokens`, `--auto-prefix-grid`, `--derive-session-keys`, `--context-cache-policy`, `--release-diverged-checkpoints`, `--thorough-admission-search`, `--recency-eviction`, `--value-aware-demote`), the disk tier, slot files, several `--devices`, `--no-prefix-reuse` or a `--graft`. Named, the flag keeps the hybrid cache over several `--devices` (pipeline stages or `--tensor-parallel`) and rejects the other options instead. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano, Muse Glimmer and Qwen3.8-Flash-Next keep their own context caches, which the catalog options configure; they refuse this flag, the hybrid options below other than `--prefix-cache-file`, and `--graft` at startup. Requests that share a new prefix with one still prefilling wait for its snapshot instead of prefilling the prefix again, which uses concurrent prefill (on by default) to admit them meanwhile. On an RTX 3090 with Qwen3.8-27B (`rk4v4`, 131K context) the agentic replay of `bench/agentic_ab` (seed 42, half scale) ran with an average time to first token of 55.6 s instead of 97.9 s on the catalog, served 84 % of prompt tokens from the cache instead of 46 %, and finished in 43.6 instead of 60.2 minutes; its one history-edit turn took 389 s instead of 183 s, and decode ran 1.4 % slower.
 
 #### `--use-original-prefix-caching`
 
@@ -1164,6 +1237,12 @@ Engine-wide shared stable-prefix descriptor capacity.
 
 Private long-anchor limit per continuation; with `--auto-long-anchors`, `--host-cache-mib` raises it within the state inventory it funds and never lowers it.
 
+#### `--auto-prefix-grid`
+
+**Default** off
+
+Offer shared-prefix candidates on a token grid, so callers whose prompts start alike share a prefix without a client hint; a grid point is published once two callers ask for it. Selects the checkpoint catalog; not with `--no-prefix-reuse`.
+
 #### `--derive-session-keys`
 
 **Default** off
@@ -1230,7 +1309,8 @@ Disk tier under the Host tier; see [Disk tier](https://iamwavecut.github.io/ninf
 
 `--disk-kv-gib N` · **Default** `64`
 
-Disk tier budget in GiB.
+Disk tier budget in GiB of the running model and profile; the files of others under `DIR` do not
+count and are never deleted.
 
 #### `--disk-kv-restore`
 
@@ -1296,11 +1376,18 @@ A private checkpoint of one cache session whose next request diverges from it at
 
 Disable thinking by default.
 
+#### `--chat-template`
+
+`--chat-template FILE` · **Default** artifact template
+
+Replace the artifact's chat template at startup with a local Jinja file. The template must write the images and videos of a message in the order of the input.
+
 #### `--preserve-thinking`
 
-**Default** off
+**Default** the model's template
 
-Preserve closed-turn assistant reasoning by default.
+Keep the reasoning of closed assistant turns in later prompts; `--no-preserve-thinking` removes it.
+Without either, the template decides: Qwen3.8 and Mistral 5 keep it, Qwen3.6 removes it.
 
 #### `--graft`
 
@@ -1500,7 +1587,7 @@ checkpoint. A start whose KV capacity does not fit beside them drops them and lo
 turn's next turn then resumes from the prompt's checkpoint. Host State and Host KV are independent startup-fixed
 pinned-memory capacities; Host KV is shared by Main and the selected Backend pool and is consumed in
 physical page extents. `--no-prefix-reuse` selects root-only Engine mode and cannot be combined with
-any of the seven explicit context-cache capacity flags, including zero-valued flags.
+any option that sizes or shapes the context cache, including zero-valued flags.
 
 Run `./build/apps/ninfer-serve --help` for the exact option contract.
 

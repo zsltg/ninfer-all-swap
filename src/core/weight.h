@@ -25,7 +25,13 @@ enum class QuantLayout : std::uint16_t {
     RowInterleaved = 6,
     // Rows of whole blocks of this project's own formats.
     RowBlocks = 7,
+    // GGUF_MXFP4 blocks in tiles of kColumnTileRows rows whose code bytes lie together by column,
+    // so that a product reads only the columns whose inputs are not zero. A tile takes the bytes
+    // its rows take in GgufBlocks, at the same offset.
+    ColumnTiles = 8,
 };
+
+inline constexpr int kColumnTileRows = 64;
 
 // Rows per stored panel. Four 32-byte records is exactly one 128-byte line, which is all the
 // prefill kernels need (measured flat from 2 to 64 in tools/w4a8_marlin_probe.cu), and it is the
@@ -83,6 +89,10 @@ struct Weight {
     // the GGUF vector kernels of the block types other than PTQ1_0 read it, in calls of at most
     // gguf::kWideVectorColumns columns; every other route refuses it. Null for every other matrix.
     const std::int32_t* output_rows = nullptr;
+
+    // A GGUF NVFP4 matrix's own FP32 factor (`<name>.scale`): its products are multiplier * (W x).
+    // The GGUF kernels multiply every FP32 row sum by it; 1 for every other matrix.
+    float multiplier = 1.0F;
 };
 
 } // namespace ninfer

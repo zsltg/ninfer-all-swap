@@ -112,11 +112,10 @@ GGUF, byte for byte, and nothing is requantized. The one exception is the GDN co
 (`ssm_alpha`, `ssm_beta`), which the Engine takes in BF16: an export that stores them as Q8_0
 blocks, as Underdog-Saluki's releases do, has their values rounded to BF16.
 `--source mtp=HEAD.safetensors` replaces the file's MTP head with another one, such as the looped
-release's calibrated head, whose projections take the official recipe's Q8 rows. An untied BF16
-output head, which some community builds keep beside their blocks, is stored as `bf16` with the same
-words; no other unquantized type is accepted. All eighteen `gguf_*` block types are supported:
-Q8_0, Q2_0, Q4_0, Q5_0, Q2_K to Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL
-and IQ4_XS ([GGUF block formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html)). The recipe undoes llama.cpp's Qwen3.5 exporter
+release's calibrated head, whose projections take the official recipe's Q8 rows. BF16, F16
+and F32 matrices, such as the untied BF16 output head of some community builds, are stored as
+`bf16`; an F16 or F32 value that BF16 does not hold stops the conversion. Every block type that llama.cpp multiplies is supported
+([GGUF block formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)). The recipe undoes llama.cpp's Qwen3.5 exporter
 conventions the same way `bonsai2_27b_ternary` does, by row gathers and exact small-tensor
 transforms. The one convention a row copy cannot undo is the tiled value-head order of the GDN
 output projection's (`ssm_out`) input columns. Its stored blocks keep that order, and importing
@@ -159,6 +158,41 @@ def configure(model, recipe, sources):
     qwen3_8_27b_gguf(model, recipe, sources)
     recipe.assign("text/layers/*/gdn/output", format="q6_g64_fp16", method="grouped_absmax")
 ```
+
+### A rotated ternary GGUF
+
+Some releases ternarize a Qwen3.8-27B after rotating its text projections with the Hadamard
+transform, as [Loyal 6GB](https://huggingface.co/LoyalAI/loyal-6gb) does with 400 `TQ1_0` matrices.
+llama.cpp needs the release's patch for them; `qwen3_8_27b_gguf` reads the rotation from the file's
+`prism.hadamard.*` metadata. The matrices are stored as `gguf_ptq1_0` (1.75 bits a weight) with the
+same ternary values and scales, and their Uses carry the `hadamard_signs` auxiliary, so the runtime
+rotates the activations as it does for Ternary Bonsai. Where the release signs the transform's
+output instead of its input (`explicit-post`), the converter moves the signs into the matrix, which
+changes the sign of its ternary values and rounds nothing. The token table and the output head, which these
+releases leave unrotated, keep their blocks.
+
+Loyal 6GB has no MTP head, drafter or Vision tower of its own, and Qwen3.8-27B's fit it:
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen3.8-27B \
+  --recipe qwen3_8_27b_gguf \
+  --source gguf=/path/to/loyal-6gb.gguf \
+  --source mtp=/path/to/Qwen3.8-27B/model-00018-of-00018.safetensors \
+  --source dflash2=/path/to/Qwen3.8-27B-DFlash2 \
+  --components text,mtp,dflash2 \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
+  --name loyal-6gb \
+  --out models/loyal-6gb.ninfer
+```
+
+On an RTX 3090 (370 W, one request, greedy, 256 new tokens) it decodes 104.8 tok/s after a prompt of
+4,082 tokens and 66.3 after 63,822, with `--spec dflash2 --draft-tokens 7` 323.7 and 239.3; the
+release's llama.cpp decodes 39.5 tok/s after an empty prompt. The same 14 WikiText windows of 2,048
+tokens score within 0.005 nats a token of that llama.cpp.
+
+A file whose token table is rotated too is a Ternary Bonsai release: its recipe is
+[`bonsai2_27b_ternary`](#ternary-bonsai-2-and-25-27b).
 
 ### A condensed vocabulary
 
@@ -225,8 +259,8 @@ model shard of a Qwen3.8-Flash-Next GSQ-RCO release the same way: every matrix k
 the 512-expert banks stay expert-major (one expert is one contiguous byte range), and the exporter's
 conventions are undone by row gathers and exact small-tensor transforms. The release's second
 shard, the n-gram table, is the `ngram` component: the model always records the table's hash
-constants, row format and SHA-256. BF16, IQ4_NL and Q8_0 (Q8PLE) table rows keep their
-stored bytes; the larger formats are the recommended ones
+constants, row format and SHA-256. BF16, IQ4_NL, Q8_0 (Q8PLE) and other block-coded table rows keep
+their stored bytes; the larger formats are the recommended ones
 ([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)). `--components` decides where the
 rows go -- `text,ngram` (the default) into the model's artifact, `text` nowhere (the model reads a
 table artifact at run time), `ngram` into a table artifact without a model. The runtime reads only
@@ -243,8 +277,7 @@ runtime options and measurements:
 
 `qwen3_8_flash_next_gguf` reads Unsloth's Qwen4-35B-A3B GGUFs with the release's `config.json` and
 `tokenizer-compat` files as `--model`. Each quantized release is two shards, the model and the
-n-gram table (IQ4_NL, Q5_1 or Q8_0 rows of 128 values; the runtime decodes IQ4_NL and Q8_0 rows,
-not Q5_1). A BF16 table GGUF, as ISTA-DASLab and Unsloth publish it, converts with `--components ngram`
+n-gram table (IQ4_NL, Q5_1 or Q8_0 rows of 128 values, all of which the runtime decodes). A BF16 table GGUF, as ISTA-DASLab and Unsloth publish it, converts with `--components ngram`
 and is the recommended table ([the n-gram tables](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables)). The model
 shard holds the MTP block after the 40 layers (`nextn_predict_layers` 1), which the `mtp` component
 reads without `--source mtp`, and llama.cpp's concatenated matrices (`attn_qkv_gate`,
@@ -318,6 +351,8 @@ GGUF's metadata against the config (the block geometry, the sliding-window and r
 the RoPE base, sigmoid gating with normalized weights, the expert widths) and imports every row as
 stored: llama.cpp keeps the experts' gate and up projections as two banks, which the artifact
 interleaves per expert ([gate rows; up rows] of expert 0, then expert 1), moving whole rows only.
+Where the two have different block types, as in many of bartowski's files, they stay two banks; so do
+Hy4-Flash's and DeepSeek-V4.1's.
 Commands, runtime defaults and measurements: [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html).
 
 ## DeepSeek-V4.1-Flash GGUF releases
@@ -332,8 +367,8 @@ earlier layout of ISTA-DASLab's llama.cpp branch. It checks the GGUF's metadata 
 (the block geometry, the compression ratios, the hyper-connections, the expert widths and scale,
 the Engram blocks and the ranges of their hash constants) and imports every row as stored. A build
 with fewer routed experts per block than the release, such as the Coder, converts with its GGUF's
-expert count. The release ships no Jinja chat
-template: the recipe stores its own transcription of the release's encoder and generation defaults
+expert count. The release's own `chat_template.jinja`
+is not NInfer's: the recipe stores its own transcription of the release's encoder and generation defaults
 ([`templates/deepseek_v41`](../tools/convert/templates/deepseek_v41)) unless `--model` or
 `--resource` provides them. `--components text` stores the model alone, naming its table by the
 SHA-256 of its rows, and `engram` that table artifact, the layout the published conversions use;

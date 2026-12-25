@@ -111,7 +111,7 @@ NVFP4 weight divisor belongs to its parent; an activation divisor belongs to a m
 
 ### Ada FP8 prefill
 
-On an [sm_89 build with FP8 enabled](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html#ada-fp8-89), `--ada-fp8` keeps the
+On a [build that lists `89`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html#ada-fp8-89), `--ada-fp8` keeps the
 artifact's A8 activation permissions on Ada ranks. It applies to registered
 `FP8_E4M3FN_ROW_BF16` projections in the Qwen3.5 family. The projection uses A16 below its
 measured token widths. Unregistered tensor-parallel shapes use A16 on Ada. A Blackwell
@@ -303,9 +303,9 @@ re-encoded.
 The persistent cache (`--expert-cache-mib`, default: what is free after startup) holds the experts
 that decode and verification route most, by the expert tier every MoE family with host or disk
 experts shares (`core/expert_tier`; [the expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)):
-a narrow call's miss takes a free slot, or the slot of the coldest expert the call does not route
-when its routes beat that expert's, and every four decode passes a round swaps the most routed
-missing experts in, copied behind the calls. A routing profile (`--expert-profile`, else the
+a narrow call's miss takes a free slot, or the slot of the coldest expert the call does not route,
+by routes and age, and every four decode passes a round swaps in the warmest missing experts, as far
+as the misses did not enter themselves, copied behind the calls. A routing profile (`--expert-profile`, else the
 built-in one of the model family where the build has one) fills the slots at startup. On one
 device the CPU computes a share of the misses of a call on the Small-T arithmetic, narrow or wide,
 from their host bytes (a disk expert's read for the call) while the GPU runs the cached experts and
@@ -319,8 +319,8 @@ cache, and its routes join the tier's counts scaled down to the sum a decode set
 (`ExpertTier::prompt`), so the first narrow call after it swaps in the experts the prompt calls for
 (`ExpertTier::settle`) and a long prompt does not flush the decode working set. `--expert-cache-mib 0` keeps the banks
 only. Between prompts the layer banks serve as cache slots (`core/expert_delivery`): once two
-passes have run without a wide call, a narrow call's miss that the tier does not admit enters a free
-slot of a lent bank, else the slot of its least routed expert the call does not route, and stays
+passes have run without a wide call, a narrow call's miss that finds no free cache slot enters a free
+slot of a lent bank, else the slot of the coldest expert of both that the call does not route, and stays
 there for later calls; a lent slot hits only in narrow calls, and the next wide call reads its
 entries as misses and takes back the bank it fills. A call that routes every expert without
 CPU operands also takes back the other bank for prefetch when an earlier pass identified
@@ -385,7 +385,7 @@ stored rotated is converted back to the primal basis by the converter.
 An artifact converted with `qwen3_8_27b_gguf` stores its text projections, token table, output head
 and MTP head in `gguf_*` formats, one ggml type per tensor, so the parts of a fused projection can
 differ in type. The execution layer keeps each GGUF part as its own weight
-(`ops::GgufProjectionWeights`): the GDN input projection lands q/k/v (output 0) and z (output 1)
+(`ops::PartProjectionWeights`): the GDN input projection lands q/k/v (output 0) and z (output 1)
 rows, the attention projection query, gate, key and value, and parts that are contiguous rows of one
 parent run as one product. FFN gate and up run as one `[gate; up]` product when they are one
 parent, otherwise the gate writes an FP32 plane that the up product's epilogue multiplies by
@@ -576,7 +576,12 @@ rows are not assumed zero and do not become public tokens.
 Token spelling, special-token roles and EOS are derived from loaded resources. The frontend checks
 the tokenizer's supported BPE/normalization semantics and token-domain agreement. The chat
 template runs in NInfer's Jinja engine (`third_party/llama-jinja`), compiled once when the model
-loads. Mode sampling presets are architecture-owned, with explicit application/request overrides.
+loads. An official Qwen3.6 or Qwen3.8 text, recognized by its SHA-256, has the maintained text
+compiled beside it (`frontend/maintained_template.cpp.in`), which renders only the conversations that
+the official one refuses. An earlier state of the converter's DeepSeek-V4.1 template, recognized the
+same way, is replaced by the current one: a change to that template adds the SHA-256 of the state
+that artifacts store to `kStoredTexts`. Mode sampling presets are architecture-owned, with explicit
+application/request overrides.
 Resource loading does not infer execution identity from tokenizer filenames, release names or
 sampling values.
 

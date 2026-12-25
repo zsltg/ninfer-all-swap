@@ -320,28 +320,39 @@ void attention_output(const __nv_bfloat16* o, int tokens, int heads, int groups,
 // The router: scores s = sqrt(softplus(logits)), the top_k experts by s + bias (lower id first on
 // equal values), plus held.bias for an expert the device holds (core/expert_route_bias.h), each
 // weighted s / (sum of the chosen s + 1e-20) * scale. ids/weights [T][top_k]. With `image` (a flag
-// per token), an image token's bias is image_bias.
+// per token), an image token's bias is image_bias. With `guard`, a row whose token is not the first
+// token takes guard.bias in place of bias, an image row guard.image_bias in place of image_bias.
+struct RouteGuard {
+    const float* bias          = nullptr; // [experts]; null: off
+    const float* image_bias    = nullptr;
+    const std::int32_t* tokens = nullptr; // the rows' tokens
+    std::int32_t first_token   = 0;
+};
+
 void route(const float* logits, const float* bias, int tokens, int experts, int top_k, float scale,
            std::int32_t* ids, float* weights, cudaStream_t stream,
            const float* image_bias = nullptr, const std::uint8_t* image = nullptr,
-           const ExpertRouteBias& held = {});
+           const ExpertRouteBias& held = {}, const RouteGuard& guard = {});
 
 // out[r][i] = bf16(silu(min(g, limit)) * clamp(u, -limit, limit)) for rows of [g (width);
 // u (width)] FP32 x, `x_stride` apart, g and u first multiplied by scale[r / per_token] (when
-// given) and rounded to BF16; out rows `out_stride` apart.
+// given) and rounded to BF16; out rows `out_stride` apart. With `split`, x holds the g rows of
+// every row and then their u rows, `rows` rows of x_stride values each.
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
-                    cudaStream_t stream);
-// The same middles of `pairs` rows (x_stride = 2 width, per_token pairs a token) as the down
-// product's matrix activation `out` of plan `plan` (gguf::moe_matrix_activation of the down type
-// over width): the bytes gguf::quantize_moe_matrix_activation writes from them in `routing`'s
-// order.
+                    cudaStream_t stream, bool split = false);
+// The same middles of `pairs` rows (x_stride = 2 width, or width with `split`; per_token pairs a
+// token) as the down product's matrix activation `out` of plan `plan` (gguf::moe_matrix_activation
+// of the down type over width): the bytes gguf::quantize_moe_matrix_activation writes from them in
+// `routing`'s order.
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
-                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
+                           bool split = false);
 // Fused clamped_swiglu + quantize_vector_activation (non-transposed planar q8_1) for decode.
 void clamped_swiglu_vector(const float* x, std::int64_t x_stride, int rows, int width, float limit,
-                           const float* scale, int per_token, void* out_q8, cudaStream_t stream);
+                           const float* scale, int per_token, void* out_q8, cudaStream_t stream,
+                           bool split = false);
 
 // y[t] += the routed experts' output: sum_k weights[t * top_k + k] rows[t * top_k + k], or the
 // 2^-32 fixed-point sums fixed[t].
@@ -360,9 +371,6 @@ void moe_combine(const MoeCombineArgs& args, cudaStream_t stream);
 // theirs, modulo 2^64.
 void add_fixed(unsigned long long* sums, const void* products, const std::int32_t* flag,
                std::int64_t n, cudaStream_t stream);
-
-// IQ4_NL rows of 256 values (144 bytes each) as BF16.
-void engram_rows(const std::uint8_t* rows, int count, __nv_bfloat16* out, cudaStream_t stream);
 
 // The Engram's addition to each stream: key[s] and value from bf16(kv[t]) ([S][H] keys, then H
 // values),

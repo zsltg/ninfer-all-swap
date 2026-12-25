@@ -162,12 +162,13 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                                reader.directory().expert_counts);
         }
     }
+    const models::ExpertPinning pinning = models::expert_pinning(options);
     auto model = load(reader, options.artifact_path, options.expert_residency,
                       {.files_after_bytes  = hybrid.host_bytes,
-                       .later_pins_bytes   = models::expert_pinning(options).later_pins_bytes,
+                       .later_pins_bytes   = pinning.later_pins_bytes,
                        .locked_after_bytes = hybrid.locked_bytes},
-                      mtp, draft_head, options.enable_vision, stream_vision, host_embedding,
-                      device, &options.startup_observer, split, counts);
+                      pinning, mtp, draft_head, options.enable_vision, stream_vision,
+                      host_embedding, device, &options.startup_observer, split, counts);
     device.synchronize();
     materialize.complete();
     // --lora: the adapters' directions for the executor, and what the frontend resolves a
@@ -201,6 +202,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                  .media_live_bytes         = options.media_live_bytes,
                                  .media_preprocess_threads = options.media_preprocess_threads,
                                  .vision_max_merged_tokens = cells,
+                                 .thinking_budget_message  = options.thinking_budget_message,
                                  .steering                 = steering}),
         .executor           = nullptr,
         .capacity           = options.max_context,
@@ -216,8 +218,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
     run.mtp_tokens    = spec.draft_tokens;
-    run.lookup_tokens = lookup_round_width(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
-                                           "Mistral 5");
+    run.lookup_tokens = lookup_widths(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
+                                      "Mistral 5")
+                            .rows;
     run.trail_rows = verification_rows(run.sequences, std::max(run.lookup_tokens, run.mtp_tokens));
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.image_blocks = options.context_cache.host_cache_sharing.value();

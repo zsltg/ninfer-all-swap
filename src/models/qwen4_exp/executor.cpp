@@ -10,6 +10,7 @@
 #include "core/device_wait.h"
 #include "core/elastic_buffer.h"
 #include "core/gdn_replay_records.h"
+#include "core/host_copy.h"
 #include "core/host_worker_pool.h"
 #include "core/image_blocks.h"
 #include "core/layout.h"
@@ -187,9 +188,10 @@ std::size_t projection_workspace(const Projection& p, std::int32_t tokens, bool 
 [[nodiscard]] bool gguf_projection(const Projection& p);
 
 // The most columns of one call of a projection that is not all GGUF which give every column the
-// bits of a call of that column alone (ops::linear_columns_alone), at most kVectorTokens.
+// bits of a call of that column alone (ops::linear_columns_alone): the head's Q6 takes up to 32,
+// the other formats up to kVectorTokens.
 [[nodiscard]] std::int32_t alone_columns(const Projection& p) {
-    for (std::int32_t n = kVectorTokens; n > 1; n /= 2) {
+    for (std::int32_t n = 32; n > 1; n /= 2) {
         if (std::all_of(p.pieces.begin(), p.pieces.end(), [&](const Projection::Piece& piece) {
                 return ops::linear_columns_alone(piece.weight.weight, n);
             })) {
@@ -205,15 +207,16 @@ std::size_t projection_workspace(const Projection& p, std::int32_t tokens, bool 
 void project(const Projection& p, const Tensor& x, Tensor& out, WorkspaceArena& workspace,
              cudaStream_t stream) {
     const std::int32_t t = x.ne[1];
-    if (t > kVectorTokens && ops::detail::gguf_columns_alone() && !gguf_projection(p)) {
-        const std::int32_t step = alone_columns(p);
-        for (std::int32_t c = 0; c < t; c += step) {
-            const std::int32_t n = std::min(step, t - c);
-            const Tensor xc = x.slice(1, c, n);
-            Tensor oc       = out.slice(1, c, n);
-            project(p, xc, oc, workspace, stream);
+    if (t > 1 && ops::detail::gguf_columns_alone() && !gguf_projection(p)) {
+        if (const std::int32_t step = alone_columns(p); step < t) {
+            for (std::int32_t c = 0; c < t; c += step) {
+                const std::int32_t n = std::min(step, t - c);
+                const Tensor xc = x.slice(1, c, n);
+                Tensor oc       = out.slice(1, c, n);
+                project(p, xc, oc, workspace, stream);
+            }
+            return;
         }
-        return;
     }
     if (p.pieces.size() == 1) {
         ops::linear(x, p.pieces.front().weight.weight, out, p.pieces.front().weight.policy,
@@ -714,6 +717,7 @@ struct LatentPlan {
 struct MoePlan {
     Tensor router, shared_gate;
     Tensor expert_scales;
+    Tensor input_signs, middle_signs; // TextConfig::expert_rotation
     ExpertTable gate, up, down, shared_gate_table, shared_up_table, shared_down_table;
     std::optional<NativeMoePlan> native;
     std::optional<LatentPlan> latent;
@@ -762,6 +766,8 @@ struct MoePlan {
         }
         out.top = top;
         out.tensor_core = nvfp4_tc;
+        out.input_signs  = static_cast<const float*>(input_signs.data);
+        out.middle_signs = static_cast<const float*>(middle_signs.data);
         return out;
     }
     // The latent call over `routed`'s routed and shared tables (banks(), pooled() or cached()).
@@ -2996,6 +3002,12 @@ struct Executor::Impl {
             plan.moe.expert_scales = direct(model, *lw.moe.expert_scales,
                                             {3, static_cast<std::int32_t>(experts)}, DType::FP32);
         }
+        if (lw.moe.input_signs) {
+            plan.moe.input_signs = direct(model, *lw.moe.input_signs, {h}, DType::FP32);
+            plan.moe.middle_signs =
+                direct(model, *lw.moe.middle_signs,
+                       {static_cast<std::int32_t>(config.moe_intermediate_size)}, DType::FP32);
+        }
         if (banks != nullptr) {
             plan.moe.share           = true;
             plan.moe.expert_begin    = share.expert_begin;
@@ -3022,6 +3034,9 @@ struct Executor::Impl {
                                    /*expert_bank=*/true).qtype)) {
             const auto width = static_cast<std::int32_t>(config.moe_intermediate_size);
             const auto shared_width = static_cast<std::int32_t>(config.shared_expert_intermediate_size);
+            if (config.expert_rotation) {
+                throw std::invalid_argument("rotated routed experts run from GGUF blocks");
+            }
             NativeMoePlan native;
             native.gate = make_native_table(model, lw.moe.gate, width, h);
             native.up = make_native_table(model, lw.moe.up, width, h);
@@ -3042,6 +3057,9 @@ struct Executor::Impl {
         // expert stays device-resident and is bound through the usual native path.
         if (lw.moe.gate.empty() && !lw.moe.located_gate.empty() &&
             lw.moe.located_gate.front().format == QType::FP8_E4M3FN_ROW_BF16) {
+            if (config.expert_rotation) {
+                throw std::invalid_argument("rotated routed experts run from GGUF blocks");
+            }
             const auto shared_width =
                 static_cast<std::int32_t>(config.shared_expert_intermediate_size);
             // The streamed tables retain the same FP8 operands as the device banks.
@@ -3223,14 +3241,16 @@ struct Executor::Impl {
         if (!config.dense()) {
             bytes = std::max({bytes,
                               ops::moe_experts_gguf_workspace_bytes(
-                                  hidden, experts, t, config.expert_output_scales, top),
+                                  hidden, experts, t, config.expert_output_scales, top,
+                                  config.expert_rotation),
                               ops::moe_route_workspace_bytes(t, experts, hidden)});
         }
         if (tensor() && !config.dense()) {
             // A rank's experts' fixed-point part, held beside the part's own workspace.
             bytes = std::max(
                 bytes, ops::moe_experts_gguf_part_workspace_bytes(hidden, experts, t,
-                                                                  config.expert_output_scales, top) +
+                                                                  config.expert_output_scales, top,
+                                                                  config.expert_rotation) +
                            round_up(std::uint64_t(config.hidden_size) * t * 8));
         }
         if (chunks > 1) { bytes = std::max(bytes, group_workspace(group_tokens(chunks))); }
@@ -3478,12 +3498,14 @@ struct Executor::Impl {
                                                projection_workspace(p.down, t, true), updates});
     }
 
+    // Whether the widest prompt chunk runs in pieces (tensor_pieces).
+    [[nodiscard]] bool prompt_pieces() const {
+        return tensor() && options.prefill_chunk > std::uint32_t(kTensorPieceColumns);
+    }
+
     void allocate_ranks() {
         const std::uint64_t t     = options.prefill_chunk;
-        // Prompt pieces (tensor_pieces) exchange FP32 prompt partials; BF16 and 8-bit partials
-        // cross the bus fast enough that a whole chunk prefilled faster than its pieces.
-        const bool pieces = tensor() && t > std::uint64_t(kTensorPieceColumns) &&
-                            options.tensor_parallel_prompt_partials == TensorParallelPartials::Fp32;
+        const bool pieces         = prompt_pieces();
         const std::uint64_t h     = config.hidden_size;
         const std::uint64_t width = std::uint64_t(config.hc_count) * h;
         // Flash-Next FP32 K/V plus BF16 index projections occupy 5,376 bytes/column;
@@ -3668,6 +3690,7 @@ struct Executor::Impl {
         tensor_exchange         = std::make_unique<TensorParallelExchange>(
             device, TensorParallelExchangeOptions{.slot_bytes = bytes,
                                                   .transport  = options.tensor_parallel_transport,
+                                                  .stage_pieces = prompt_pieces(),
                                                   .rounded_partials =
                                                       options.tensor_parallel_prompt_partials});
         for (std::size_t r = 0; r < device.size(); ++r) {
@@ -5764,6 +5787,13 @@ struct Executor::Impl {
                 layer.expert_scales.resize(std::size_t(plan->moe.expert_scales.numel()));
                 CUDA_CHECK(cudaMemcpy(layer.expert_scales.data(), plan->moe.expert_scales.data,
                                       layer.expert_scales.size() * sizeof(float),
+                                      cudaMemcpyDeviceToHost));
+            }
+            if (plan->moe.middle_signs.data != nullptr) {
+                RankBinding bind(device, plan->rank);
+                layer.middle_signs.resize(std::size_t(plan->moe.middle_signs.numel()));
+                CUDA_CHECK(cudaMemcpy(layer.middle_signs.data(), plan->moe.middle_signs.data,
+                                      layer.middle_signs.size() * sizeof(float),
                                       cudaMemcpyDeviceToHost));
             }
             layer.gate_table = static_cast<const void* const*>(plan->moe.gate.table_p());
@@ -8299,12 +8329,21 @@ struct Executor::Impl {
                 run_latent_misses(m, rank, t, layer, mixed, ids, weights, shared, y);
                 return;
             }
-            const auto call = misses->begin(layer, ids, mixed, t, m.banks(), s);
+            // The CPU's experts read what the device's read.
+            Tensor read = mixed;
+            const Tensor* rotated = nullptr;
+            if (m.input_signs.data != nullptr) {
+                read = ws.alloc(DType::BF16, {h, t});
+                ops::moe_experts_rotate(mixed, static_cast<const float*>(m.input_signs.data), read, s);
+                rotated = &read;
+            }
+            const auto call = misses->begin(layer, ids, read, t, m.banks(), s);
             if (t > kVectorTokens) {
                 // As over device banks: the cached experts' slots while the missing experts
                 // cross the bus, then each round of them, and the CPU's products of the few-pair
                 // experts it took (stage_wide).
-                const auto stage = ops::moe_experts_gguf_begin(mixed, ws, s, top);
+                const auto stage = ops::moe_experts_gguf_begin(
+                    mixed, ws, s, top, m.banks().input_signs, rotated);
                 ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
                                           m.cached(), ws, s);
                 const std::int32_t computed =
@@ -8330,7 +8369,8 @@ struct Executor::Impl {
                                                     call.products, call.pairs, call.count, y, s);
                 return;
             }
-            const auto stage = ops::moe_experts_gguf_begin(mixed, ws, s, top);
+            const auto stage = ops::moe_experts_gguf_begin(mixed, ws, s, top, m.banks().input_signs,
+                                                           rotated);
             ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
                                       m.banks(), ws, s);
             misses->await(layer, s);
@@ -8374,12 +8414,17 @@ struct Executor::Impl {
             return;
         }
         // A verification past kVectorTokens, or a step that keeps a decode step's bits, runs the
-        // fused decode kernels in calls of up to that many columns: on an RTX 4090 (Qwen4-35B-A3B
-        // GSQ-RCO IQ3_S) a round of 14 columns took 17.4 ms so and 20.7 ms through one wide call.
+        // decode kernels: calls of the wide form where the device takes it, else of up to
+        // kVectorTokens columns. On an RTX 4090 (Qwen4-35B-A3B GSQ-RCO IQ3_S) a round of 14 columns
+        // took 17.4 ms in the latter and 20.7 ms through one call of the matrix kernels.
         if ((verifying || exact_wide) && t > kVectorTokens && t <= ops::kGgufMoeSplitTokens &&
             m.banks().device_resident &&
             ops::moe_experts_gguf_decode_supported(m.banks(), kVectorTokens)) {
-            const std::int32_t groups = (t + kVectorTokens - 1) / kVectorTokens;
+            const std::int32_t widest =
+                ops::moe_experts_gguf_wide_supported(m.banks(), kVectorTokens + 1)
+                    ? ops::kGgufMoeWideTokens
+                    : kVectorTokens;
+            const std::int32_t groups = (t + widest - 1) / widest;
             for (std::int32_t g = 0, first = 0; g < groups; ++g) {
                 const std::int32_t n = (t - first + groups - g - 1) / (groups - g);
                 auto group_scope     = ws.scope();
@@ -8389,13 +8434,19 @@ struct Executor::Impl {
                                            {top, n});
                 const Tensor group_shared(columns(shared.data, 1, first, 4), DType::FP32, {n});
                 Tensor group_y(columns(rank.y, h, first, 4), DType::FP32, {h, n});
+                first += n;
+                if (n > kVectorTokens) {
+                    ops::moe_experts_gguf_wide(group_mixed, group_ids, group_weights,
+                                               with_shared != nullptr ? &group_shared : nullptr,
+                                               m.banks(), ws, group_y, s, &rank.side);
+                    continue;
+                }
                 const auto state = ops::moe_experts_gguf_decode_begin(
                     group_mixed, group_ids, with_shared != nullptr ? &group_shared : nullptr,
                     m.banks(), ws, s, &rank.side, nullptr);
                 ops::moe_experts_gguf_decode_finish(state, group_ids, nullptr, group_weights,
                                                     m.banks(), nullptr, nullptr, nullptr, nullptr,
                                                     group_y, s);
-                first += n;
             }
             return;
         }
@@ -8466,8 +8517,7 @@ struct Executor::Impl {
 
     // The calls over `t` columns of an Op whose route changes with the width: f(first, count). An
     // exact wide pass (exact_wide) takes kVectorTokens columns a call, each column on a decode
-    // step's route: a wider hyper-connection call multiplies BF16 activations on the tensor cores,
-    // a wider recurrence takes the prompt kernels.
+    // step's route: a wider recurrence takes the prompt kernels.
     template <typename F>
     void step_columns(std::int32_t t, F&& f) const {
         if (!exact_wide || t <= kVectorTokens) {
@@ -8479,43 +8529,27 @@ struct Executor::Impl {
         }
     }
 
-    // ops::hyper_connection_write of a stack [h, hc, t] over step_columns.
-    void hc_write(const Tensor& stack, const Tensor& y, const Tensor& inject,
-                  cudaStream_t s) const {
-        step_columns(stack.ne[2], [&](std::int32_t c, std::int32_t n) {
-            Tensor part = stack.slice(2, c, n);
-            ops::hyper_connection_write(part, y.slice(1, c, n), inject.slice(1, c, n), s);
-        });
-    }
-
     // A second sequence entering a decode round must not change how the first
-    // sequence sums its hyper-connections. Target verification follows decode.
+    // sequence sums its hyper-connections. Target verification follows decode, and the columns of
+    // an exact wide pass (exact_wide) do in one call.
     [[nodiscard]] ops::HyperConnectionOrder hc_order() const {
-        return !prompt_weights()
-                   ? ops::HyperConnectionOrder::Decode
-                   : ops::HyperConnectionOrder::Profiled;
+        return exact_wide          ? ops::HyperConnectionOrder::DecodeColumns
+               : !prompt_weights() ? ops::HyperConnectionOrder::Decode
+                                   : ops::HyperConnectionOrder::Profiled;
     }
 
     // ops::hyper_connection_read of a stack [h, hc, t] into `mixed`, after the pending write of
     // `y` with `inject`'s old values when given (ops::hyper_connection_write_read, which needs
-    // `inject`), over step_columns.
-    void hc_read(const Tensor& stack, const Tensor* y, const ops::HyperConnectionWeights& weights,
+    // `inject`).
+    void hc_read(Tensor& stack, const Tensor* y, const ops::HyperConnectionWeights& weights,
                  WorkspaceArena& ws, Tensor& mixed, Tensor* inject, cudaStream_t s) const {
-        step_columns(stack.ne[2], [&](std::int32_t c, std::int32_t n) {
-            Tensor part = stack.slice(2, c, n);
-            Tensor out  = mixed.slice(1, c, n);
-            std::optional<Tensor> inject_part;
-            if (inject != nullptr) { inject_part = inject->slice(1, c, n); }
-            Tensor* const into = inject_part ? &*inject_part : nullptr;
-            if (y != nullptr) {
-                ops::hyper_connection_write_read(part, y->slice(1, c, n), inject_part.value(),
-                                                 weights, config.rms_norm_eps, ws, out, into, s,
-                                                 hc_order());
-            } else {
-                ops::hyper_connection_read(part, weights, config.rms_norm_eps, ws, out, into, s,
-                                           hc_order());
-            }
-        });
+        if (y != nullptr) {
+            ops::hyper_connection_write_read(stack, *y, *inject, weights, config.rms_norm_eps, ws,
+                                             mixed, inject, s, hc_order());
+        } else {
+            ops::hyper_connection_read(stack, weights, config.rms_norm_eps, ws, mixed, inject, s,
+                                       hc_order());
+        }
     }
 
     // Queues one segment of the pass for the parts' `t` tokens on its rank's stream; with `head`,
@@ -8583,12 +8617,12 @@ struct Executor::Impl {
             const bool ahead      = reads_ahead && !kv_only && read_ahead(i);
             // The loop adapter works on the completed stack.
             if (loop_enters(plan)) {
-                if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
+                if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
                 pending = false;
                 loop_enter(plan, rank, rank.stack, t, rank.loop);
             }
             if (plan.ple) {
-                if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
+                if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
                 pending = false;
                 for (std::size_t k = 0; k < parts.size(); ++k) {
                     LayerState& state = parts[k].sequence->layers[i];
@@ -8636,19 +8670,19 @@ struct Executor::Impl {
             rank.side.read_ahead = false;
             pending              = true;
             if (loop_exits(plan)) {
-                hc_write(stack, moe_out, inject, rank.stream);
+                ops::hyper_connection_write(stack, moe_out, inject, rank.stream);
                 pending = false;
                 loop_exit(plan, rank, rank.stack, t, rank.loop, pass_lanes(rank, 0, t));
             }
             if (taps(i)) {
                 // The DFlash2 tap reads the completed stack, which takes the deferred write's
                 // rounding now.
-                if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
+                if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
                 pending = false;
                 capture_tap(rank, rank.stack, i);
             }
         }
-        if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
+        if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
         for (std::size_t lane = 0; lane < rank.ahead.size(); ++lane) {
             // A capture ends with every stream it forked joined.
             if (!ahead_forked[lane]) { continue; }
@@ -8915,7 +8949,7 @@ struct Executor::Impl {
             }
         }
         const std::size_t first_row = branch_origin != nullptr ? 0 : std::size_t(t - n);
-        const Tensor last(rank.stack + std::size_t(hc) * h * first_row, DType::FP32, {h, hc, n});
+        Tensor last(rank.stack + std::size_t(hc) * h * first_row, DType::FP32, {h, hc, n});
         Tensor head_mixed(rank.mixed, DType::BF16, {h, n});
         auto scope = rank.workspace->scope();
         hc_read(last, nullptr, mixer.weights(), *rank.workspace, head_mixed, nullptr, rank.stream);
@@ -9155,8 +9189,8 @@ struct Executor::Impl {
 
     // The pieces of a tensor-parallel pass over one prompt chunk of `t` columns: kTensorPieceColumns
     // each from the chunk's first column, the last one the rest. None for a chunk no wider than one
-    // piece, BF16 or 8-bit prompt partials (no mixer_out plane), several parts, a verification, a
-    // branch pass or a media prompt (whose three-axis positions hold the whole chunk).
+    // piece, several parts, a verification, a branch pass or a media prompt (whose three-axis
+    // positions hold the whole chunk).
     [[nodiscard]] std::vector<ColumnRun> tensor_pieces(std::span<const Part> parts,
                                                        std::int32_t t) const {
         if (parts.size() != 1 || verifying || branch_origin != nullptr ||
@@ -9249,11 +9283,8 @@ struct Executor::Impl {
                         take_back(r, rank, p);
                         const bool contributes = r < contributors;
                         compute(r, rank, p, contributes ? exchange.partial(r, slot) : nullptr);
-                        const cudaStream_t side = exchange.side_stream(r);
-                        CUDA_CHECK(cudaEventRecord(exchange.piece_ready(r, p), rank.stream));
-                        CUDA_CHECK(cudaStreamWaitEvent(side, exchange.piece_ready(r, p), 0));
-                        exchange.publish(r, slot, contributes ? std::size_t(values) * 4 : 0,
-                                         out(rank, run), side, sum, fence, partials);
+                        exchange.publish_piece(r, slot, contributes ? std::size_t(values) * 4 : 0,
+                                               out(rank, run), rank.stream, sum, fence, partials);
                     });
                 }
                 for (std::size_t r = 0; r < n; ++r) {
@@ -9920,7 +9951,8 @@ struct Executor::Impl {
                                     static_cast<std::int32_t>(config.hidden_size),
                                     static_cast<std::int32_t>(config.num_experts),
                                     static_cast<std::int32_t>(tokens), config.expert_output_scales,
-                                    static_cast<std::int32_t>(config.num_experts_per_tok))
+                                    static_cast<std::int32_t>(config.num_experts_per_tok),
+                                    config.expert_rotation)
                               : 0;
     }
 
@@ -11082,10 +11114,8 @@ struct Executor::Impl {
         if (mtp) {
             RankBinding bind(device, model.head_rank());
             const cudaStream_t stream = ranks[model.head_rank()].stream;
-            CUDA_CHECK(cudaMemcpyAsync(at.mtp[0].p, sequence.mtp.tail.p, at.mtp[0].bytes,
-                                       cudaMemcpyDefault, stream));
-            CUDA_CHECK(cudaMemcpyAsync(at.mtp[1].p, sequence.mtp_pending.p, at.mtp[1].bytes,
-                                       cudaMemcpyDefault, stream));
+            copy_kept(at.mtp[0].p, sequence.mtp.tail.p, at.mtp[0].bytes, stream);
+            copy_kept(at.mtp[1].p, sequence.mtp_pending.p, at.mtp[1].bytes, stream);
         }
         synchronize_ranks();
         at.position          = position + prompt;
@@ -11109,8 +11139,7 @@ struct Executor::Impl {
         auto& kept         = branch_capture->layers.at(slot).buffers;
         for (std::size_t k = 0; k < regions.size(); ++k) {
             if (!which[k] || regions[k].first == nullptr || kept[k].bytes == 0) { continue; }
-            CUDA_CHECK(cudaMemcpyAsync(kept[k].p, regions[k].first, kept[k].bytes,
-                                       cudaMemcpyDefault, rank.stream));
+            copy_kept(kept[k].p, regions[k].first, kept[k].bytes, rank.stream);
         }
     }
 
@@ -11121,8 +11150,7 @@ struct Executor::Impl {
         const auto& kept   = branch_origin->layers.at(slot).buffers;
         for (std::size_t k = 0; k < regions.size(); ++k) {
             if (!which[k] || regions[k].first == nullptr || kept[k].bytes == 0) { continue; }
-            CUDA_CHECK(cudaMemcpyAsync(regions[k].first, kept[k].p, kept[k].bytes,
-                                       cudaMemcpyDefault, rank.stream));
+            copy_kept(regions[k].first, kept[k].p, kept[k].bytes, rank.stream);
         }
     }
 
@@ -13961,43 +13989,56 @@ struct Executor::Impl {
     }
 
     // Copies between a sequence image's regions and host pages (to the host when `save`), from
-    // page `first_page` on, on the regions' streams, and waits for the copies. The image runs
-    // through the pages in order, each holding `page_bytes` of it.
+    // page `first_page` on, on the regions' streams, and waits for the copies, also where the
+    // driver refuses one (HostCopyRefused). The image runs through the pages in order, each
+    // holding `page_bytes` of it.
     std::uint64_t copy_image(const std::vector<ImageRegion>& regions, std::span<std::byte* const> pages,
                     std::size_t page_bytes, bool save, std::size_t first_page = 0) {
         const std::uint64_t total = region_bytes(regions);
         if (page_bytes == 0 || pages.size() < (total + page_bytes - 1) / page_bytes) {
             throw std::invalid_argument("qwen4_exp image: the pages do not hold the image");
         }
+        const auto settle = [&] {
+            for (auto& rank : ranks) {
+                RankBinding bind(device, rank.rank);
+                CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+            }
+        };
         const std::uint64_t begin = std::uint64_t(first_page) * page_bytes;
         std::uint64_t at = 0, skipped = 0;
-        for (const ImageRegion& region : regions) {
+        const auto copy_region = [&](const ImageRegion& region) {
             if (!region.device) {
                 at += region.bytes;
                 skipped += region.bytes;
-                continue;
+                return;
             }
             const auto held = static_cast<std::size_t>(
                 std::min<std::uint64_t>(region.bytes, begin > at ? begin - at : 0));
             at += held;
-            if (held == region.bytes) { continue; }
+            if (held == region.bytes) { return; }
             RankBinding bind(device, region.rank);
-            auto* device_bytes = static_cast<std::byte*>(region.device) + held;
+            const cudaStream_t stream = ranks[region.rank].stream;
+            auto* state               = static_cast<std::byte*>(region.device) + held;
             for (std::size_t left = region.bytes - held; left > 0;) {
                 const std::size_t in_page = std::min<std::size_t>(left, page_bytes - at % page_bytes);
                 std::byte* host           = pages[at / page_bytes] + at % page_bytes;
-                CUDA_CHECK(cudaMemcpyAsync(save ? static_cast<void*>(host) : device_bytes,
-                                           save ? static_cast<void*>(device_bytes) : host, in_page,
-                                           cudaMemcpyDefault, ranks[region.rank].stream));
-                device_bytes += in_page;
+                // The state itself may lie in host memory (--kv-resident).
+                queue_host_copy(stream, [&] {
+                    return cudaMemcpyAsync(save ? host : state, save ? state : host, in_page,
+                                           cudaMemcpyDefault, stream);
+                });
+                state += in_page;
                 left -= in_page;
                 at += in_page;
             }
+        };
+        try {
+            for (const ImageRegion& region : regions) { copy_region(region); }
+        } catch (const HostCopyRefused&) {
+            settle();
+            throw;
         }
-        for (auto& rank : ranks) {
-            RankBinding bind(device, rank.rank);
-            CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
-        }
+        settle();
         return total - skipped;
     }
 
@@ -14051,14 +14092,21 @@ struct Executor::Impl {
         return copied;
     }
 
+    // A copy between a sequence's state and a snapshot's buffer, which may lie in pinned host
+    // memory (ExecutorOptions::host_snapshots): throws HostCopyRefused where the driver has no
+    // memory for it.
+    static void copy_kept(void* to, const void* from, std::size_t bytes, cudaStream_t stream) {
+        queue_host_copy(
+            stream, [&] { return cudaMemcpyAsync(to, from, bytes, cudaMemcpyDefault, stream); });
+    }
+
     // A layer's recurrent state into a snapshot's layer, on `stream`.
     static void keep_layer(const LayerState& state, SequenceSnapshot::Layer& kept,
                            cudaStream_t stream) {
         const auto regions = recurrent_regions(state);
         for (std::size_t k = 0; k < regions.size(); ++k) {
             if (regions[k].first == nullptr || kept.buffers[k].bytes == 0) { continue; }
-            CUDA_CHECK(cudaMemcpyAsync(kept.buffers[k].p, regions[k].first, kept.buffers[k].bytes,
-                                       cudaMemcpyDefault, stream));
+            copy_kept(kept.buffers[k].p, regions[k].first, kept.buffers[k].bytes, stream);
         }
     }
 
@@ -14072,8 +14120,7 @@ struct Executor::Impl {
             {{sequence.mtp.tail.p, &snapshot.mtp[0]}, {sequence.mtp_pending.p, &snapshot.mtp[1]}}};
         for (const auto& [live, kept] : pairs) {
             if (live == nullptr || kept->bytes == 0) { continue; }
-            CUDA_CHECK(cudaMemcpyAsync(save ? kept->p : live, save ? live : kept->p, kept->bytes,
-                                       cudaMemcpyDefault, stream));
+            copy_kept(save ? kept->p : live, save ? live : kept->p, kept->bytes, stream);
         }
     }
 
@@ -14093,40 +14140,46 @@ struct Executor::Impl {
                  lane.v_layer_bytes},
             }};
             for (const auto& [live, bytes] : planes) {
-                CUDA_CHECK(cudaMemcpyAsync(save ? kept : live, save ? live : kept, bytes,
-                                           cudaMemcpyDefault, stream));
+                copy_kept(save ? kept : live, save ? live : kept, bytes, stream);
                 kept += bytes;
             }
         }
     }
 
     // Copies the recurrent state between a sequence and a snapshot on the layers' streams, and
-    // waits for the copies: the paged KV and the indexer's pooled keys stay where they are, since
-    // a sequence only writes positions at or past its own. The MTP block's tail and kept stack
-    // go with them.
+    // waits for the copies, also where the driver refuses one (HostCopyRefused): the paged KV and
+    // the indexer's pooled keys stay where they are, since a sequence only writes positions at or
+    // past its own. The MTP block's tail and kept stack go with them.
     void copy_state(SequenceState& sequence, SequenceSnapshot& snapshot, bool save) {
         const auto copy = [&](void* live, SnapshotBuffer& kept, cudaStream_t stream) {
             if (live == nullptr || kept.bytes == 0) { return; }
-            CUDA_CHECK(cudaMemcpyAsync(save ? kept.p : live, save ? live : kept.p, kept.bytes,
-                                       cudaMemcpyDefault, stream));
+            copy_kept(save ? kept.p : live, save ? live : kept.p, kept.bytes, stream);
         };
-        std::size_t kept = 0;
-        for (std::size_t i = 0; i < layers.size(); ++i) {
-            each_part(sequence, i, [&](std::size_t r, const LayerPlan&, LayerState& state) {
-                RankBinding bind(device, r);
-                const auto regions = recurrent_regions(state);
-                for (std::size_t k = 0; k < regions.size(); ++k) {
-                    copy(regions[k].first, snapshot.layers[kept].buffers[k], ranks[r].stream);
-                }
-                ++kept;
-            });
+        const auto settle = [&] {
+            for (auto& rank : ranks) {
+                RankBinding bind(device, rank.rank);
+                CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+            }
+        };
+        try {
+            std::size_t kept = 0;
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                each_part(sequence, i, [&](std::size_t r, const LayerPlan&, LayerState& state) {
+                    RankBinding bind(device, r);
+                    const auto regions = recurrent_regions(state);
+                    for (std::size_t k = 0; k < regions.size(); ++k) {
+                        copy(regions[k].first, snapshot.layers[kept].buffers[k], ranks[r].stream);
+                    }
+                    ++kept;
+                });
+            }
+            copy_mtp(sequence, snapshot, save);
+            copy_ring(sequence, snapshot, save);
+        } catch (const HostCopyRefused&) {
+            settle();
+            throw;
         }
-        copy_mtp(sequence, snapshot, save);
-        copy_ring(sequence, snapshot, save);
-        for (auto& rank : ranks) {
-            RankBinding bind(device, rank.rank);
-            CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
-        }
+        settle();
     }
 };
 

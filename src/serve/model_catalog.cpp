@@ -263,6 +263,10 @@ build_catalog(const std::optional<std::filesystem::path>& models_dir,
             }
             model->layers.push_back({.source = "preset [" + section.name + "]", .arguments = {}});
             for (const auto& [key, value] : section.entries) {
+                if (key == "model-suspend") {
+                    model->needs_suspend =
+                        value != "auto" && parse_bool(section.name, key, value);
+                }
                 if (key == "model" || key == "artifact") {
                     model->artifact = value;
                 } else if (key == "alias") {

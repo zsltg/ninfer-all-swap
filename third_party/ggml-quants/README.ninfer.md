@@ -20,6 +20,12 @@ Both apply the scale to each 32-value dot before the activation scale. NInfer ru
 dense products only. Up to 20 tokens on Ampere and newer (eight on older GPUs) use NInfer's own
 PTQ1_0 kernel (`src/ops/linear/gguf/ggml_bridge_ptq1.cuh`).
 
+Agention's trellis types TQ2_T, TQK6, TQK7, TQP5, TQP6 and TQP7 (GGML types 144 to 149) come from
+[its llama.cpp](https://gitlab.com/agentionai-group/llama.cpp), commit `c33ceb8`, under the same license: the block structs,
+the state definitions and the int8 codebook in `ggml-common.h` and the lane decoder in `ggml-cuda/tq.cuh`.
+NInfer keeps none of its encoders. The matrix tile loader (`ggml_cuda_mmq_load_tiles_tq`) and the Ampere and
+Pascal config entries, copied from IQ2_XXS's, are NInfer's. They run for routed experts only.
+
 NInfer compiles ggml's integer tensor-core matrix multiplication (`ggml-cuda/mmq.cuh`) and its
 dequantizers through the bridge in `src/ops/linear/gguf/`, as a separate archive, and keeps only the
 headers that code includes. Products of up to eight tokens use NInfer's own kernel
@@ -56,13 +62,14 @@ The tile loop has an asynchronous form at each column tile the bridge launches (
 are staged through `cp.async` while the current one is multiplied, the weights unpack from shared
 memory, and the loop takes three barriers an iteration instead of four. The values are unchanged. It
 covers the formats whose 256-value step is a whole number of 8-byte words
-(`ggml_cuda_mmq_async_row_bytes`): Q4_0, Q5_0, Q8_0, IQ4_NL, Q4_K, Q5_K and NVFP4 copy 16 bytes at a time,
+(`ggml_cuda_mmq_async_row_bytes`): Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, Q4_K, Q5_K and NVFP4 copy 16 bytes at a time,
 Q2_0, PTQ1_0, IQ4_XS and IQ1_M 8 bytes at a time (`cp_async_ca_8`, added to `cp-async.cuh` with a `#pragma
 once` so the kernel header can include it). Rows that start on 4 bytes only, whose value count is
 not a whole number of 256-value steps (Gemma 4's 704- and 2112-wide rows in the 32-value formats),
 copy 4 bytes at a time (`cp_async_ca_4`); the copy width is the kernel's `async_tiles` argument, 0
 for the synchronous loop. Q6_K (210-byte blocks), Q3_K, Q2_K, IQ1_S, IQ2_*, IQ3_* and Q1_0 steps
-start on 2- or 4-byte boundaries and keep the synchronous loop. The form needs `cp.async` (sm_80 and
+start on 2- or 4-byte boundaries and keep the synchronous loop, in which Q6_K's tiles of up to 64
+columns stage their activations alone on Ampere and Ada (`ggml_cuda_mmq_async_y_only`). The form needs `cp.async` (sm_80 and
 later builds), the format's step bytes of shared memory per row on top of the loop's own (Q4_K takes
 92.5 KiB at J = 128; Q8_0 fits the 99 KiB of an RTX 3090 only at J = 64 and narrower), and a row
 count that is a whole number of row tiles, since the copy has no row clamp. The bridge selects it

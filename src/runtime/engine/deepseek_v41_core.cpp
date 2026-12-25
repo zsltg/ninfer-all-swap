@@ -79,9 +79,23 @@ double seconds(Clock::time_point from, Clock::time_point to) {
     return std::chrono::duration<double>(to - from).count();
 }
 
-// A DSpark round verifies the drafts while each one's confidence is at least this (Strata's
-// default for the release's drafter), unless --draft-confidence sets another floor.
-constexpr float kDSparkConfidenceFloor = 0.5F;
+// The decoding requests DSpark drafts for at most: four at once decoded 206.7 tok/s together on an
+// RTX PRO 6000 with rounds for all of them and 203.9 with the plain steps they take past two.
+constexpr std::size_t kDSparkRequests = 2;
+
+// A DSpark round verifies the drafts while each one's confidence is at least this, unless
+// --draft-confidence sets another floor: Strata's default for the release's drafter, or a higher
+// one where most routed experts are read from the artifact's files, whose reads a failed draft adds.
+// Seven greedy answers of the 1214 GSQ-RCO IQ1_M: with host experts an RTX PRO 6000 decoded 1.6 to
+// 17.6% and an RTX 5090 1.6 to 22.8% faster with 0.5 than with 0.7, and an RTX 4090 as fast (-6.8 to
+// 7.8%); with disk experts the RTX PRO 6000, whose cache held 72% of them, up to 16.9% faster (-0.4%
+// once) and the RTX 5090, whose cache held 13%, 3.0 to 10.6% slower.
+float dspark_confidence_floor(const EngineOptions& options, const ExpertDeliveryMemory& experts) {
+    constexpr float kFloor = 0.5F, kReadingFloor = 0.7F;
+    const bool reads = options.expert_residency == ExpertResidency::Disk &&
+                       2ULL * experts.cache_slots < experts.experts;
+    return options.speculative.draft_confidence.value_or(reads ? kReadingFloor : kFloor);
+}
 
 bool request_error(const std::exception_ptr& error) {
     try {
@@ -141,8 +155,8 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     }
     // A speculative round verifies what the release's DSpark drafter proposes (--spec dspark, an
     // artifact converted with it), what a standalone DSpine drafter does (--spec dspine
-    // --draft-model, where no context lookup matches) or what a context lookup does
-    // (--lookup-ngram).
+    // --draft-model) or what a context lookup does (--lookup-ngram), which proposes first where it
+    // matches beside a drafter.
     const SpeculativeOptions& speculative = options.speculative;
     const bool dspark = speculative.backend == SpeculativeBackend::DSpark;
     const bool dspine = speculative.backend == SpeculativeBackend::DSpine;
@@ -151,12 +165,9 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                                     "DSpine drafter (--spec dspine --draft-model) or by context "
                                     "lookup (--lookup-ngram)");
     }
-    if (dspark && speculative.lookup_ngram != 0) {
-        throw std::invalid_argument("DeepSeek-V4.1: --spec dspark and --lookup-ngram exclude each other");
-    }
     // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
     // eight rows, the anchor and seven drafts. Three by default, the width measured on it.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+    const runtime::LookupWidths lookups = runtime::lookup_widths(
         speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "DeepSeek-V4.1");
     if (dspine && (speculative.draft_tokens == 0 || speculative.draft_tokens > 7)) {
         throw std::invalid_argument("DeepSeek-V4.1 verifies 1 to 7 drafts a round (--draft-tokens)");
@@ -246,6 +257,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     // The Engram table, and the hot-row profile of a ram-hot table, are located before anything
     // loads, so a model without them fails at once.
     std::optional<models::qwen4_exp::NgramTableLayout> engram;
+    QType engram_format = QType::GGUF_IQ4_NL;
     std::vector<std::uint32_t> hot_rows;
     if (!table.disabled) {
         const bool ram_hot = table.residency == NgramResidency::RamHot;
@@ -262,7 +274,8 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                                         "table artifact or --ngram-hot-profile PATH "
                                         "(ninfer-ngram-profile makes one)");
         }
-        engram = std::move(source.layout);
+        engram        = std::move(source.layout);
+        engram_format = source.row_format;
     }
     inspect.complete();
     install_device_route_profile_for(options, device);
@@ -339,6 +352,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
              .media_live_bytes         = options.media_live_bytes,
              .media_preprocess_threads = options.media_preprocess_threads,
              .vision_max_merged_tokens = options.vision_max_merged_tokens,
+             .thinking_budget_message  = options.thinking_budget_message,
              .steering                 = directions ? steering : nullptr,
              .loop_cd = text.loop && text.loop->looping() && text.loop->cd_omega != 0}),
         .executor = nullptr,
@@ -358,7 +372,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.sequences          = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs        = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens       = drafts;
-    executor.lookup_tokens      = lookup_drafts;
+    executor.lookup_tokens      = lookups.rows;
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.dspine             = dspine;
     executor.sampled_drafts     = dspark && options.gumbel_sampling;
@@ -382,6 +396,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     // device's room for its expert cache and its bus speed.
     if (options.tensor_parallel) { executor.expert_split = options.tensor_split; }
     executor.engram_table       = std::move(engram);
+    executor.engram_format      = engram_format;
     // ram-hot holds the profile's leading rows in 4 GiB unless --ngram-ram-mib says otherwise.
     executor.engram_read = {
         .residency    = table.residency,
@@ -397,6 +412,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.prefill_tail       = options.prefill_tail;
     executor.prefill_tail_rows  = options.prefill_tail_rows;
     executor.iq1m_matrix        = options.iq1m_expert_matrix;
+    executor.first_token_expert_guard = options.first_token_expert_guard;
     // A span of `budget` positions holds rows x (columns + 1) + 2 of them, so its rows x columns
     // aligner cells, of r x r patches each, are at most budget - 3.
     if (vision_budget >= 4) {
@@ -637,12 +653,13 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                            double(memory.vision_encode_bytes) / 1048576.0, vision_budget);
     }
     instance->record_profile = hybrid.record_profile;
-    if (lookup_drafts != 0) {
+    if (lookups.copies != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "DeepSeek-V4.1: context-lookup speculative decoding, %u-token match, up "
-                           "to %u drafts a round",
-                           speculative.lookup_ngram, lookup_drafts);
+                           "to %u drafts a round for a copy and %u for a table's rows",
+                           speculative.lookup_ngram, lookups.copies, lookups.rows);
     }
+    const char* const where = lookups.copies != 0 ? " where no context lookup matches" : "";
     if (dspark) {
         const auto& kept = model->dspark_kept();
         const std::string experts =
@@ -653,20 +670,19 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                                std::to_string(instance->executor->memory().drafter_expert_bytes >> 20) +
                                " MiB), the rest in pinned memory";
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "DeepSeek-V4.1: DSpark speculative decoding, up to %u drafts a round "
-                           "while their confidence is at least %.2f, one decoding request at a "
-                           "time, %s",
-                           drafts,
-                           double(speculative.draft_confidence.value_or(kDSparkConfidenceFloor)),
-                           experts.c_str());
+                           "DeepSeek-V4.1: DSpark speculative decoding%s, up to %u drafts a round "
+                           "while their confidence is at least %.2f, for up to %u decoding "
+                           "requests, %s",
+                           where, drafts,
+                           double(dspark_confidence_floor(options, memory.experts)),
+                           unsigned(kDSparkRequests), experts.c_str());
     }
     if (dspine) {
         const auto& drafter = *model->dspine();
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "DeepSeek-V4.1: DSpine drafter %s, up to %u drafts a round%s, ring of "
                            "%u positions; weights %.0f MiB, ring, table and workspace %.0f MiB",
-                           drafter.name().c_str(), drafts,
-                           lookup_drafts != 0 ? " where no context lookup matches" : "",
+                           drafter.name().c_str(), drafts, where,
                            models::dspine::ring_capacity(drafter.config(), options.max_context + 1),
                            double(drafter.device_bytes()) / 1048576.0,
                            double(instance->executor->memory().dspine_bytes) / 1048576.0);
@@ -940,7 +956,8 @@ struct DeepSeekV41Core::Impl {
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
     // A context lookup's drafts a round (--lookup-draft-tokens) and the drafter's (--draft-tokens;
     // DSpark's keep to dspark_block too).
-    const std::uint32_t lookup_drafts, drafter_drafts;
+    // A context lookup's drafts a round: the most, which a table's rows take, and a copy's.
+    const std::uint32_t lookup_drafts, copy_drafts, drafter_drafts;
     const std::uint32_t dspark_block; // --spec dspark: the drafter's block; 0 is off
     const float dspark_floor;         // the confidence a kept draft reaches
     const bool dspine;                // --spec dspine: the drafter proposes where no lookup does
@@ -1040,8 +1057,10 @@ struct DeepSeekV41Core::Impl {
           holds_ready(i.executor->options().checkpoints), drafts(i.executor->verify_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
+          copy_drafts(runtime::copy_drafts(options.speculative, lookup_drafts,
+                                           SpeculativeOptions::kNarrowLookupDraftTokens)),
           drafter_drafts(i.executor->draft_tokens()), dspark_block(i.executor->dspark_block()),
-          dspark_floor(options.speculative.draft_confidence.value_or(kDSparkConfidenceFloor)),
+          dspark_floor(dspark_confidence_floor(options, i.executor->memory().experts)),
           dspine(options.speculative.backend == SpeculativeBackend::DSpine),
           draft_floor(options.speculative.draft_min_p.value_or(0.0F)),
           diagnostics(options.diagnostic_observer), slots(i.executor->options().sequences),
@@ -1087,6 +1106,7 @@ struct DeepSeekV41Core::Impl {
                 }
                 if (options.loop_depth.scope == LoopScope::Thinking) { loop += "-think"; }
             }
+            if (options.first_token_expert_guard) { loop += "-bosguard"; }
             const std::string profile = context_image_profile(
                 "deepseek_v41", i.model->info().artifact_id, options.kv_cache,
                 executor->image_bytes(0),
@@ -1095,7 +1115,7 @@ struct DeepSeekV41Core::Impl {
                     loop,
                 cache.host_cache_sharing.value());
             store.configure(
-                context_image_store_options(cache, budget, budget, profile, device,
+                context_image_store_options(cache, budget, budget, profile, device, diagnostics,
                                             [executor](std::uint32_t position) {
                                                 return executor->image_stable_bytes(position);
                                             }),
@@ -1443,13 +1463,15 @@ struct DeepSeekV41Core::Impl {
             ++(slot.request->decoding ? decoding : prefilling);
         }
         const std::uint64_t kv_tokens = device_kv_tokens(*this);
+        const std::uint32_t kv_pages  = device_kv_pages(*this);
         std::lock_guard lock(queue_mutex);
         std::lock_guard stats_lock(stats_mutex);
         stats.waiting_requests      = static_cast<std::uint32_t>(pending.size());
         stats.running_requests      = running;
         stats.prefilling_requests   = prefilling;
         stats.decode_ready_requests = decoding;
-        stats.device_kv_occupied_tokens = kv_tokens;
+        stats.device_kv_occupied_tokens     = kv_tokens;
+        stats.device_main_kv_occupied_pages = kv_pages;
         if (engram) { stats.ngram_table = *engram; }
     }
 
@@ -1905,9 +1927,17 @@ struct DeepSeekV41Core::Impl {
                 std::vector<TokenId> tokens  = store.images()[image].tokens;
                 std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path   = store.images()[image].path;
+                // What the sequence held is saved only where the chosen image stays; the save may
+                // move it: restore_stored finds it again.
+                const auto guard = store.protect(image);
                 retire(s);
-                // Retiring may have dropped or moved the image: restore_stored finds it again.
-                if (restore_stored(s, tokens, media, r.lora_key)) {
+                bool restored = false;
+                try {
+                    restored = restore_stored(s, tokens, media, r.lora_key);
+                } catch (const RequestError&) {
+                    forget(slot);
+                } // the prompt computes from its start
+                if (restored) {
                     slot.fed   = std::move(tokens);
                     slot.media = std::move(media);
                     slot.anchor.clear();
@@ -3137,10 +3167,18 @@ struct DeepSeekV41Core::Impl {
     // decode at once. Each verified row routes to its own experts, so the rows a round adds cost
     // more as requests join; Gemma 4's measurement of this on an RTX 3090 (two requests gain with
     // one draft each and lose with three, four lose with one) sets the same bounds here, for context
-    // lookups and DSpine proposals alike. The DSpark drafter drafts for one request at a time.
+    // lookups and DSpine proposals alike. The DSpark drafter drafts for up to two requests, as many
+    // as their share of a verification's rows holds, while the batch gate finds their rounds faster
+    // than plain steps.
     [[nodiscard]] std::uint32_t round_drafts(std::size_t decoding,
                                              std::uint32_t widest) const noexcept {
-        if (dspark_block != 0) { return decoding == 1 ? widest : 0U; }
+        if (dspark_block != 0) {
+            return decoding == 0 || decoding > kDSparkRequests
+                       ? 0U
+                       : std::min(widest, models::deepseek_v41::Executor::kMaximumVerifiedRows /
+                                                  static_cast<std::uint32_t>(decoding) -
+                                              1U);
+        }
         return decoding == 1 ? widest : decoding <= 3 ? std::min(widest, 1U) : 0U;
     }
 
@@ -3151,37 +3189,42 @@ struct DeepSeekV41Core::Impl {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
         const std::uint32_t found = runtime::lookup_draft(
-            ledger, lookup_ngram, steps, out, slots[r.slot].lookup_cursor, &r.lookup_index);
+            ledger, lookup_ngram, std::min(steps, copy_drafts), out, slots[r.slot].lookup_cursor,
+            &r.lookup_index, {&instance.frontend.digit_tokens(), steps});
         ledger.pop_back();
         return found;
     }
 
-    // The drafter's drafts after the request's anchor while their confidence holds (the floor
-    // Strata's DSpark rounds use), at most `steps`; or a context lookup's. The count proposed.
-    // The chain draws them with the keys the verification columns draw the target's tokens with
+    // DSpark's drafts after the request's anchor while their confidence holds (the floor Strata's
+    // DSpark rounds use), at most `steps` and as many as the context has room for. The chain draws
+    // them with the keys the verification columns draw the target's tokens with
     // (runtime::draft_sampling).
-    std::uint32_t propose(Request& r, std::uint32_t steps, TokenId* out) {
-        if (dspark_block == 0) { return lookup(r, steps, out); }
-        if (r.position + dspark_block > max_context) { return 0; }
+    std::vector<TokenId> confident_drafts(Request& r, std::uint32_t steps) {
         std::vector<std::int32_t> drafted(dspark_block);
         std::vector<float> confidence(dspark_block);
         const ops::SamplingConfig sampler = runtime::draft_sampling(*sample_row(r).params);
         instance.executor->draft(r.slot, r.feed.front(), drafted, confidence, &sampler,
                                  static_cast<std::int32_t>(r.position));
         NINFER_CUDA_STAGE("draft");
-        std::uint32_t kept = 0;
-        while (kept < steps && confidence[kept] >= dspark_floor &&
-               drafted[kept] >= 0 && std::uint32_t(drafted[kept]) < domain) {
-            out[kept] = drafted[kept];
-            ++kept;
+        const std::uint32_t room = std::min(steps, max_context - r.position - 1);
+        std::vector<TokenId> out;
+        while (out.size() < room && confidence[out.size()] >= dspark_floor &&
+               drafted[out.size()] >= 0 && std::uint32_t(drafted[out.size()]) < domain) {
+            out.push_back(drafted[out.size()]);
         }
-        return kept;
+        return out;
     }
 
-    // DSpine proposals of `steps` drafts for each request of `rows` at once, each cut after its
-    // first draft at or below the floor.
+    // The drafter's proposals of at most `steps` drafts for each request of `rows`: DSpark's one
+    // request after another, DSpine's at once, each cut after its first draft at or below the
+    // floor.
     std::vector<std::vector<TokenId>> drafter_proposals(
         const std::vector<std::shared_ptr<Request>>& rows, std::uint32_t steps) {
+        if (dspark_block != 0) {
+            std::vector<std::vector<TokenId>> out;
+            for (const auto& request : rows) { out.push_back(confident_drafts(*request, steps)); }
+            return out;
+        }
         std::vector<std::uint32_t> sequences;
         std::vector<std::int32_t> anchors;
         for (const auto& request : rows) {
@@ -3246,24 +3289,22 @@ struct DeepSeekV41Core::Impl {
                 continue;
             }
             if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
-                // DSpark proposes alone, a context lookup otherwise; the lookup keeps to the
-                // context's room.
-                const std::uint32_t room =
-                    dspark_block != 0
-                        ? std::min<std::uint32_t>(steps, max_context - request->position - 1)
-                        : std::min<std::uint32_t>(lookup_steps,
-                                                  max_context - request->position - 1);
+                // A context lookup proposes first, where it runs, within the context's room.
+                const std::uint32_t room = std::min<std::uint32_t>(
+                    lookup_steps, max_context - request->position - 1);
                 std::vector<TokenId> proposal(room);
                 const std::uint32_t found =
-                    room != 0 ? propose(*request, room, proposal.data()) : 0;
+                    room != 0 ? lookup(*request, room, proposal.data()) : 0;
                 if (found != 0) {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
                     speculative.push_back(request);
-                    looked_up.push_back(dspark_block == 0 ? 1 : 0);
+                    looked_up.push_back(1);
                     continue;
                 }
-                if (steps > 0 && dspine && request->position + steps + 1 <= max_context) {
+                if (steps > 0 &&
+                    request->position + (dspark_block != 0 ? dspark_block : steps + 1) <=
+                        max_context) {
                     drafting.push_back(request);
                     continue;
                 }
@@ -3298,7 +3339,16 @@ struct DeepSeekV41Core::Impl {
         const auto start = Clock::now();
         if (!drafting.empty()) {
             auto drafted = drafter_proposals(drafting, steps);
+            // A request whose first draft DSpark does not trust verifies its next token alone in
+            // the others' round; without any draft the step is a plain one.
+            const bool proposed =
+                !speculative.empty() ||
+                std::ranges::any_of(drafted, [](const auto& drafts) { return !drafts.empty(); });
             for (std::size_t j = 0; j < drafting.size(); ++j) {
+                if (!proposed) {
+                    batch.push_back(drafting[j]);
+                    continue;
+                }
                 proposals.push_back(std::move(drafted[j]));
                 speculative.push_back(drafting[j]);
                 looked_up.push_back(0);

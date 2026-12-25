@@ -97,14 +97,19 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   tok/s on an RTX 5090 and from 99.8-99.9 to 100.1 on an RTX A5000, both orders, with the same
   tokens.
 - **Verification experts.** The routed experts of a call of two to eight tokens run in [even
-  shares](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products) of their rows. Greedy decode with DSpark, 14 prompts of up to 400 tokens on an
-  RTX 3090 (`mxfp8` KV, December 8, 2026), went from 116.3 to 125.1 tok/s. Without drafts the same builds decoded at
-  108.6 and 108.5 tok/s. On the RTX 5090 the same comparison gave 264.4 and 264.7 tok/s with
-  DSpark and 241.1 and 241.2 without drafts. The reasoning and answer bytes matched on every prompt
-  in each comparison. Their `NVFP4` down products, and those of one token, read their rows through
-  a [shared-memory ring](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products) on sm_80 and newer: on an RTX 3090 (`mxfp8` KV, a
-  2,825-token prompt and 256 greedy tokens, December 12, 2026) decode went from 118.2 to 119.4
-  tok/s without drafts and from 169.3 to 170.2 with DSpark, with the same tokens.
+  shares](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products) of their rows, or one token a pass where the card's
+  [device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#what-is-calibrated) chooses that. Greedy decode with
+  DSpark, 14 prompts of up to 400 tokens on an RTX 3090 (`mxfp8` KV, December 8, 2026), went from
+  116.3 tok/s with a block per expert to 125.1 with the shares; without drafts the same builds
+  decoded at 108.6 and 108.5 tok/s. The reasoning and answer bytes matched on every prompt. On an
+  RTX 5090 the alternative is one token a pass. With the shares in its place for the `NVFP4` banks
+  (UD-IQ4_XS, 575 W, 384 greedy tokens an answer, December 24, 2026), four prompts decoded at 241.6–315.1 instead of 238.4–309.9 tok/s
+  with the automatic drafts and from 4.1% slower to 2.3% faster with seven drafts (means of two
+  runs); four requests at once without drafts were 0.7–0.8% slower (one run). The answers were the
+  same. The `NVFP4` down products, those of one token too, read their rows through a
+  [shared-memory ring](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products) on sm_80 and newer: on an RTX 3090 (`mxfp8` KV, a
+  2,825-token prompt and 256 greedy tokens, December 12, 2026) decode went from 118.2 to 119.4 tok/s
+  without drafts and from 169.3 to 170.2 with DSpark, with the same tokens.
 - **A prompt chunk's MoE update.** A row's residual update convolves its routed-expert output with
   the three rows before it, which in a prompt chunk are rows of the same call. The chunk forms each
   row's weighted sum of its pairs once, in pair order from zero as the update would, in the place
@@ -192,9 +197,9 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   strings, causal scoring (`ninfer-perplexity`), and the model's tool calls: a block whose header
   names the function and whose JSON body (`<|content_invoke_tool_json|>{"name":...,"args":{...}}`)
   becomes an OpenAI tool call. A body the model closes with `<|end_message|>` while it lacks only
-  the closing braces or brackets after its last whole value is read with them appended (the
-  request log counts it as a recovered call); a body that ends inside a value, or that the output
-  limit cuts off, returns as text. With
+  the closing braces or brackets after its last whole value, or the opening quote of a declared
+  parameter's name, is read with them supplied (the request log counts it as a recovered call); a
+  body that ends inside a value, or that the output limit cuts off, returns as text. With
   `--structured-output`, a response format and strict tool arguments hold under their grammars: a
   strict call's JSON names a declared function with its arguments under the tool's schema, and
   beside a response format the turn's call blocks come before the text block that holds the
@@ -203,7 +208,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   reasoning block arrives as `reasoning_content`. The chat template states a thinking effort level
   in a system block: `reasoning_effort` `none`, `minimal`, `low`, `medium`, `high` or `xhigh` (0,
   0.1, 0.2, 0.7, 0.9, 0.99; `high` without one). `enable_thinking: false` sets `none`, the
-  model's own lowest level, which the release notes do not fully disable reasoning. A thinking
+  model's own lowest level, which by the release notes does not fully disable reasoning. A thinking
   budget (`--thinking-budget`, `--default-thinking-budget`, a request's) counts the tokens of the
   thinking blocks the model opens, at `none` too (which a forced tool call also sets); once
   reached, the engine closes the open block with Qwen's early-close guidance and `<|end_message|>`,
@@ -229,8 +234,9 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   0.5 (`--draft-min-p`); the request decodes plainly while its timed rounds commit tokens slower
   than plain steps do, trying the other mode every 64 steps
   ([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)). The target keeps a draft only while it equals the token
-  it draws itself, so the output is plain decoding's. Context lookup (`--lookup-ngram`, up to
-  `--lookup-draft-tokens` drafts, 3 by default, at most 7) also drafts, and so does a [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) drafter trained
+  it draws itself, so the output is plain decoding's. Beside that drafter a context lookup proposes the next
+  [rows of a table](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table), up to 7 tokens a round, and no copies. Context lookup (`--lookup-ngram`, up to
+  `--lookup-draft-tokens` drafts, at most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) also drafts, and so does a [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) drafter trained
   for this model (`--spec dspine --draft-model PATH`; none is published), which taps the visits'
   states; with a random drafter of this geometry the text equals plain decoding's, greedy and
   sampled. incoai's [DFlash2 drafter](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#inkling-2) (an artifact's optional
@@ -260,8 +266,8 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   and DSpark drafts there by default too ([measurements](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#measurements)).
 
 Not built for this family: MTP, DFlash, n-gram copy drafts and their archive, `--draft-confidence`,
-rotation scaling (the attention has no rotation), video, pipeline stages, and of
-the context cache the shared paged KV pool; the server refuses their options at startup ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Of the
+rotation scaling (the attention has no rotation), video and
+pipeline stages; the server refuses their options at startup ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Of the
 `--kv-dtype` formats, all but `bf16p` are built ([KV cache](#kv-cache)): its packing keeps BF16
 values, and the cache holds F16 ones. DSpark drafts for one request at a
 time; with several requests decoding, each decodes a token a step.
@@ -308,7 +314,7 @@ is refused, and the Engine refuses an artifact converted from it; convert again 
 current artifact (`--spec none` runs such an artifact without the drafter).
 
 IsValorum's APEX-I MiniPlus V2.1 converts the same way with its own Q8_0 mmproj and Unsloth's
-drafter, which its repository does not carry:
+drafter, which its repository carries as the same file:
 
 ```bash
 hf download IsValorum/Inkling-2-Mini-APEX-I-MiniPlus-V2.1-GGUF \

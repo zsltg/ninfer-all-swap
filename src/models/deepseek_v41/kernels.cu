@@ -2,6 +2,7 @@
 #include "models/deepseek_v41/kernels.h"
 
 #include "core/device_launch.h"
+#include "ops/common/cublas_call.h"
 #include "ops/common/radix_select.cuh"
 #include "ops/common/rope_angle.cuh"
 #include "ops/common/route_order.cuh"
@@ -10,7 +11,6 @@
 #include "ops/linear/gguf/matrix_activation.cuh"
 #include "ops/linear/gguf/q8_1_value.cuh"
 
-#include <cublas_v2.h>
 #include <cuda/atomic>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -341,23 +341,6 @@ void check_blas(cublasStatus_t status, const char* what) {
         throw std::runtime_error(std::string("deepseek_v41: cuBLAS ") + what + " failed (" +
                                  std::to_string(static_cast<int>(status)) + ")");
     }
-}
-
-// One handle per device, created on first use and kept: the stream is set per call.
-cublasHandle_t blas_handle() {
-    static constexpr int kMaxDevices = 16;
-    static cublasHandle_t handles[kMaxDevices]{};
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    if (device < 0 || device >= kMaxDevices) {
-        throw std::runtime_error("deepseek_v41: device index out of range");
-    }
-    if (handles[device] == nullptr) {
-        check_blas(cublasCreate(&handles[device]), "create");
-        // FP32 products: no TF32.
-        check_blas(cublasSetMathMode(handles[device], CUBLAS_PEDANTIC_MATH), "math mode");
-    }
-    return handles[device];
 }
 
 // ---- Hyper-connections ------------------------------------------------------------------------
@@ -1553,13 +1536,19 @@ constexpr int kMaxTopK    = kMaxExpertsPerToken;
 __global__ void route_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
                              int experts, int top_k, float scale, std::int32_t* __restrict__ ids,
                              float* __restrict__ weights, const float* __restrict__ image_bias,
-                             const std::uint8_t* __restrict__ image, ExpertRouteBias held) {
+                             const std::uint8_t* __restrict__ image, ExpertRouteBias held,
+                             RouteGuard guard) {
     __shared__ float cand[kMaxExperts / 32 * kMaxTopK];
     __shared__ int cand_id[kMaxExperts / 32 * kMaxTopK];
     __shared__ float chosen_s[kMaxTopK];
     __shared__ int chosen_id[kMaxTopK];
     const int t = blockIdx.x, e = threadIdx.x;
-    if (image != nullptr && image[t]) { bias = image_bias; }
+    const bool pictured = image != nullptr && image[t];
+    if (guard.bias != nullptr && guard.tokens[t] != guard.first_token) {
+        bias = pictured ? guard.image_bias : guard.bias;
+    } else if (pictured) {
+        bias = image_bias;
+    }
     float s = 0.0f, mine = -INFINITY;
     if (e < experts) {
         const float x  = logits[std::int64_t(t) * experts + e];
@@ -1591,15 +1580,16 @@ __global__ void route_kernel(const float* __restrict__ logits, const float* __re
     }
 }
 
-__global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t x_stride, int width,
+__global__ void clamped_swiglu_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                      std::int64_t x_stride, int width,
                                       float limit, const float* __restrict__ scale, int per_token,
                                       __nv_bfloat16* __restrict__ out, std::int64_t out_stride) {
     const std::int64_t r = blockIdx.y;
     const int i          = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) { return; }
     const float sc = scale != nullptr ? scale[r / per_token] : 1.0f;
-    const float g  = bf16r(x[r * x_stride + i] * sc);
-    const float u  = bf16r(x[r * x_stride + width + i] * sc);
+    const float g  = bf16r(gate[r * x_stride + i] * sc);
+    const float u  = bf16r(up[r * x_stride + i] * sc);
     out[r * out_stride + i] =
         __float2bfloat16(ops::portable_silu(fminf(g, limit)) * fminf(fmaxf(u, -limit), limit));
 }
@@ -1607,17 +1597,17 @@ __global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t 
 // clamped_swiglu_kernel's middles of pair p, values i0 .. i0 + 3, for
 // quantize_moe_glu_activation.
 struct ClampedSwigluMiddle {
-    const float* __restrict__ x;
-    int width;
+    const float* __restrict__ gate;
+    const float* __restrict__ up;
+    std::int64_t stride;
     float limit;
     const float* __restrict__ scale;
     int per_token;
 
     __device__ __forceinline__ float4 operator()(int p, int i0) const {
         const float sc  = scale != nullptr ? scale[p / per_token] : 1.0f;
-        const float* row = x + std::int64_t(p) * 2 * width;
-        const float4 g4  = *reinterpret_cast<const float4*>(row + i0);
-        const float4 u4  = *reinterpret_cast<const float4*>(row + width + i0);
+        const float4 g4  = *reinterpret_cast<const float4*>(gate + p * stride + i0);
+        const float4 u4  = *reinterpret_cast<const float4*>(up + p * stride + i0);
         const auto one   = [this, sc](float a, float b) {
             const float g = bf16r(a * sc);
             const float u = bf16r(b * sc);
@@ -1650,26 +1640,6 @@ __global__ void add_fixed_kernel(unsigned long long* sums, const unsigned long l
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n || *flag == 0) { return; }
     sums[i] += products[i];
-}
-
-// ---- Engram -------------------------------------------------------------------------------------
-
-__constant__ signed char kIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                       1,    13,   25,  38,  53,  69,  89,  113};
-
-// Thread per value: block b of 32 values is 18 bytes (F16 d, then 16 bytes of nibbles: value j
-// the low nibble of byte j, value j + 16 its high nibble).
-__global__ void engram_rows_kernel(const std::uint8_t* __restrict__ rows, std::int64_t values,
-                                   __nv_bfloat16* __restrict__ out) {
-    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= values) { return; }
-    const std::int64_t block = i / 32;
-    const int j              = int(i % 32);
-    const std::uint8_t* b    = rows + block * 18;
-    const float d            = __half2float(__ushort_as_half(std::uint16_t(b[0] | (b[1] << 8))));
-    const std::uint8_t q     = b[2 + (j % 16)];
-    const int code           = j < 16 ? (q & 15) : (q >> 4);
-    out[i]                   = __float2bfloat16(d * float(kIq4nl[code]));
 }
 
 // Block (t, s).
@@ -1718,16 +1688,16 @@ __global__ void guard_columns_kernel(__nv_bfloat16* __restrict__ x, int rows, fl
 }
 
 __global__ void __launch_bounds__(256)
-    clamped_swiglu_vector_kernel(const float* __restrict__ x, std::int64_t x_stride, int width,
+    clamped_swiglu_vector_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                 std::int64_t x_stride, int width,
                                  float limit, const float* __restrict__ scale, int per_token,
                                  std::int8_t* __restrict__ qs, half2* __restrict__ ds) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) { return; }
     const int row  = blockIdx.y;
     const float sc = scale != nullptr ? scale[row / per_token] : 1.0f;
-    const float* p = x + std::int64_t(row) * x_stride;
-    const float g  = bf16r(p[i] * sc);
-    const float u  = bf16r(p[width + i] * sc);
+    const float g  = bf16r(gate[std::int64_t(row) * x_stride + i] * sc);
+    const float u  = bf16r(up[std::int64_t(row) * x_stride + i] * sc);
     const float y  = bf16r(ops::portable_silu(fminf(g, limit)) * fminf(fmaxf(u, -limit), limit));
     ops::gguf::quantize_q8_1_value<true>(y, i, row, qs, ds, width, false);
 }
@@ -1936,10 +1906,11 @@ void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, c
         check_launch("gemv");
         return;
     }
-    const cublasHandle_t handle = blas_handle();
-    check_blas(cublasSetStream(handle, stream), "set stream");
+    // FP32 products: no TF32.
+    const ops::detail::CublasCall blas(stream, {.math = CUBLAS_PEDANTIC_MATH});
     const float one = 1.0f, zero = 0.0f;
-    check_blas(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, w, k, x, k, &zero, out, m),
+    check_blas(cublasSgemm(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, w, k, x, k, &zero,
+                           out, m),
                "SGEMM");
 }
 
@@ -2217,43 +2188,53 @@ void attention_output(const __nv_bfloat16* o, int tokens, int heads, int groups,
 
 void route(const float* logits, const float* bias, int tokens, int experts, int top_k, float scale,
            std::int32_t* ids, float* weights, cudaStream_t stream, const float* image_bias,
-           const std::uint8_t* image, const ExpertRouteBias& held) {
+           const std::uint8_t* image, const ExpertRouteBias& held, const RouteGuard& guard) {
     if (experts > kMaxExperts || top_k > kMaxTopK || top_k > experts) {
         throw std::invalid_argument("deepseek_v41 route: at most 16 of 512 experts");
     }
     if (image != nullptr && image_bias == nullptr) {
         throw std::invalid_argument("deepseek_v41 route: image tokens need the image bias");
     }
+    if (guard.bias != nullptr &&
+        (guard.tokens == nullptr || (image != nullptr && guard.image_bias == nullptr))) {
+        throw std::invalid_argument(
+            "deepseek_v41 route: a guard needs the rows' tokens, and beside "
+            "image tokens its image bias");
+    }
     if (tokens <= 0) { return; }
-    route_kernel<<<tokens, (experts + 31) / 32 * 32, 0, stream>>>(logits, bias, experts, top_k, scale,
-                                                                  ids, weights, image_bias, image,
-                                                                  held);
+    route_kernel<<<tokens, (experts + 31) / 32 * 32, 0, stream>>>(
+        logits, bias, experts, top_k, scale, ids, weights, image_bias, image, held, guard);
     check_launch("route");
 }
 
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, bool split) {
     if (rows <= 0 || width <= 0) { return; }
     clamped_swiglu_kernel<<<dim3(blocks_for(width, 256), rows), 256, 0, stream>>>(
-        x, x_stride, width, limit, scale, std::max(per_token, 1), out, out_stride);
+        x, x + (split ? std::int64_t(rows) * x_stride : std::int64_t(width)), x_stride, width, limit, scale, std::max(per_token, 1), out, out_stride);
     check_launch("clamped_swiglu");
 }
 
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
-                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream) {
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
+                           bool split) {
     if (width % 32 != 0 || plan.k != width) {
         throw std::invalid_argument("deepseek_v41 clamped_swiglu_matrix: whole 32-value groups");
     }
     if (pairs <= 0) { return; }
     ops::gguf::quantize_moe_glu_activation(
         plan, routing, pairs,
-        ClampedSwigluMiddle{x, width, limit, scale, std::max(per_token, 1)}, out, stream);
+        ClampedSwigluMiddle{x, x + (split ? std::int64_t(pairs) * width : std::int64_t(width)),
+                            std::int64_t(split ? 1 : 2) * width, limit, scale,
+                            std::max(per_token, 1)},
+        out, stream);
 }
 
 void clamped_swiglu_vector(const float* x, std::int64_t x_stride, int rows, int width, float limit,
-                           const float* scale, int per_token, void* out_q8, cudaStream_t stream) {
+                           const float* scale, int per_token, void* out_q8, cudaStream_t stream,
+                           bool split) {
     if (width % 32 != 0) {
         throw std::invalid_argument("deepseek_v41 clamped_swiglu_vector: width % 32 != 0");
     }
@@ -2262,7 +2243,7 @@ void clamped_swiglu_vector(const float* x, std::int64_t x_stride, int rows, int 
     auto* ds = reinterpret_cast<half2*>(static_cast<std::uint8_t*>(out_q8) +
                                         ops::gguf::vector_activation_scales_offset(width, rows));
     clamped_swiglu_vector_kernel<<<dim3(blocks_for(width, 256), rows), 256, 0, stream>>>(
-        x, x_stride, width, limit, scale, std::max(per_token, 1), qs, ds);
+        x, x + (split ? std::int64_t(rows) * x_stride : std::int64_t(width)), x_stride, width, limit, scale, std::max(per_token, 1), qs, ds);
     check_launch("clamped_swiglu_vector");
 }
 
@@ -2278,13 +2259,6 @@ void moe_combine(const MoeCombineArgs& args, cudaStream_t stream) {
     if (args.tokens <= 0) { return; }
     moe_combine_kernel<<<dim3(blocks_for(args.hidden, 256), args.tokens), 256, 0, stream>>>(args);
     check_launch("moe_combine");
-}
-
-void engram_rows(const std::uint8_t* rows, int count, __nv_bfloat16* out, cudaStream_t stream) {
-    if (count <= 0) { return; }
-    const std::int64_t values = std::int64_t(count) * 256;
-    engram_rows_kernel<<<blocks_for(values, 256), 256, 0, stream>>>(rows, values, out);
-    check_launch("engram_rows");
 }
 
 void engram_gate(float* h, const float* kv, const float* w, int tokens, int streams, int hidden,

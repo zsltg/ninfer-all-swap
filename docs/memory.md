@@ -78,9 +78,10 @@ A value that is not a whole number of seconds fails startup.
 
 ## Context and memory
 
-The registered model IDs have a native context limit of 262,144 tokens. `--max-context` accepts up
-to four times that, 1,048,576 tokens, with plain RoPE or YaRN (`--rope-yarn`) past the native
-window. Every family rotates by the exact product of a position and its FP32 frequency, which a
+The Qwen models and Gemma 4 have a native context limit of 262,144 tokens, and their
+`--max-context` goes up to four times that, 1,048,576 tokens, with plain RoPE or YaRN
+(`--rope-yarn`) past the native window. Mistral 5 Nano's native limit is 1,048,576 tokens. It and
+Muse Glimmer refuse a context past their native window. Every family rotates by the exact product of a position and its FP32 frequency, which a
 rounded FP32 product misses by up to 0.03 radians at a million positions. What fits depends on the
 card, the artifact, the media workload, the output budget and the KV format. The artifact describes
 its model configuration and weight representations;
@@ -160,12 +161,15 @@ each device free for the kernels CUDA loads on their first launch. `--kv-capacit
 selected weights, measures the remaining GPU memory, and directly chooses the largest legal page
 capacity for the complete enabled runtime layout. This includes the selected speculative backend,
 fixed sequence state, unified workspace, and CUDA Graph allowance, while leaving the default 1 GiB
-automatic headroom unallocated. The allowance prices each MTP or DFlash graph class at 24 MiB per 64
-text layers on compute 8.6 (RTX 30 series) and 12.0 (RTX 50 series, RTX PRO 6000 Blackwell), from
-startup measurements of at most 14.5 MiB a class; other cards keep 64 to 96 MiB a class. Qwen3.8-27B
-with `rk8v4` KV on an RTX 3090 holds 250,368 KV tokens instead of 142,464 with DFlash2 5 and four
-requests, and 353,536 instead of 328,704 with MTP 3; an RTX 5070 Ti now starts MTP 3 with four
-requests at `--max-context 40960`. It does not probe allocations or resize the pool at request time.
+automatic headroom unallocated. The allowance prices each MTP or DFlash graph class per 64 text
+layers above what the captures at startup took on each architecture, which differs by driver:
+6 MiB on compute 12.0 (RTX 50 series, RTX PRO 6000 Blackwell), 16 MiB on 8.0, 8.6 and 8.9
+(A100, RTX 30 and RTX 40 series), 16 MiB on 7.5 (Turing) beside 64 MiB with the first graph, and on
+7.0 (Volta) 12 MiB for up to four requests in a round and 40 MiB for more. Pascal, not measured,
+keeps 64 to 96 MiB a class. Drafts that the Engine chose without `--spec` for several requests give
+way when they would leave the pool less than half of the tokens it holds without them and less than
+every request's whole context: the Engine warns with both sizes and loads again without drafts, which
+`--spec mtp` keeps. It does not probe allocations or resize the pool at request time.
 The single-request CLI normally leaves the option omitted so it follows
 `--max-context`; the distinction matters primarily to a concurrent Engine or server.
 
@@ -303,7 +307,7 @@ before the current one stay INT8, so what the model reads most loses least.
 | `sk4v2` | 4 / 2 | 214 | -24% |
 | `sk2v2` | 2 / 2 | 150 | -46% |
 
-Each sequence state also holds its INT8 rows: 129 KiB a layer and KV head, 8.3 MiB in all on
+Each sequence state also holds its INT8 rows: 129 KiB a layer and KV head, 8.1 MiB in all on
 Qwen3.8-27B (16 layers of 4 KV heads).
 
 Measured with Qwen3.8-27B GSQ-RCO IQ3_S on an RTX 3090, one run each (2026-12-16). The perplexities

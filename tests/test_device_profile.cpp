@@ -1,3 +1,4 @@
+#include "calibration/device_calibration.h"
 #include "calibration/route_catalog.h"
 #include "ops/common/device_route.h"
 #include "ops/linear/common/route_table.h"
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -135,6 +137,12 @@ void test_compiled_table_names_catalog_schedules() {
     using ninfer::ops::DeviceTier;
     for (const auto tier :
          {DeviceTier::Pascal, DeviceTier::Volta, DeviceTier::Turing, DeviceTier::Ampere}) {
+        expect(ninfer::calibration::calibration_candidates("gguf_vector/q4_0", tier) ==
+                   std::vector<std::string>{"w1"},
+               "Q4_0 single-warp schedule is available below sm_90");
+        expect(ninfer::calibration::calibration_candidates("gguf_vector/q5_0", tier) ==
+                   std::vector<std::string>{"w1"},
+               "Q5_0 single-warp schedule is available below sm_90");
         expect(ninfer::calibration::calibration_candidates("gguf_vector/q8_0", tier) ==
                    std::vector<std::string>{"w1", "aligned_w1"},
                "Q8_0 single-warp schedules are available below sm_90");
@@ -145,10 +153,12 @@ void test_compiled_table_names_catalog_schedules() {
     const auto& blackwell = ninfer::calibration::calibration_route_catalog(DeviceTier::Blackwell);
     expect(std::none_of(blackwell.begin(), blackwell.end(),
                         [](const auto& entry) {
-                            return entry.key == "gguf_vector/q8_0" ||
+                            return entry.key == "gguf_vector/q4_0" ||
+                                   entry.key == "gguf_vector/q5_0" ||
+                                   entry.key == "gguf_vector/q8_0" ||
                                    entry.key == "gguf_vector_fused/q8_0";
                         }),
-           "Blackwell keeps the compiled four-warp Q8_0 vector routes");
+           "Blackwell keeps the compiled four-warp Q4_0, Q5_0 and Q8_0 vector routes");
     const auto compiled = ninfer::runtime::parse_device_route_profiles(
         ninfer::runtime::compiled_device_route_profiles_json(), "compiled");
     for (const auto& entry : compiled) {
@@ -157,7 +167,14 @@ void test_compiled_table_names_catalog_schedules() {
         for (const auto& [key, bands] : entry.profile.routes) {
             const auto found = std::find_if(catalog.begin(), catalog.end(),
                                             [&](const auto& item) { return item.key == key; });
-            if (found == catalog.end()) { continue; }
+            if (found == catalog.end()) {
+                // Calibration measures every route of the products over routed experts, so one it
+                // does not know would steer nothing.
+                expect(
+                    !key.starts_with("gguf_moe_columns/") && !key.starts_with("gguf_moe_vector/"),
+                    "a compiled route of the products over routed experts is one of the catalog's");
+                continue;
+            }
             for (const auto& band : bands) {
                 const bool known =
                     band.schedule.empty() ||
@@ -175,7 +192,7 @@ void test_compiled_table_names_catalog_schedules() {
         const auto& dense =
             ninfer::calibration::calibration_candidates("gguf_grouped_columns/q5_k", tier);
         const auto& sparse =
-            ninfer::calibration::calibration_candidates("gguf_moe_columns/q5_k/whole", tier);
+            ninfer::calibration::calibration_candidates("gguf_moe_columns/q5_k/whole/up", tier);
         expect(dense == std::vector<std::string>{"four", "eight"} &&
                    sparse == std::vector<std::string>{"one"} &&
                    ninfer::calibration::calibration_candidates("gguf_vector/q5_k", tier) ==
@@ -211,6 +228,69 @@ void test_compiled_table_names_catalog_schedules() {
                ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Volta) !=
                    ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Turing),
            "the Pascal, Volta, Turing and Ampere catalogs differ");
+}
+
+// The engine names the number of route keys a profile lacks at startup: only keys that a
+// calibration of the card would add.
+void test_route_coverage() {
+    using ninfer::calibration::calibration_route_catalog;
+    using ninfer::calibration::route_coverage;
+    using ninfer::ops::DeviceTier;
+
+    struct Card {
+        DeviceTier tier;
+        int compute_capability;
+    };
+
+    for (const Card card : {Card{DeviceTier::Pascal, 61}, Card{DeviceTier::Volta, 70},
+                            Card{DeviceTier::Turing, 75}, Card{DeviceTier::Ampere, 86},
+                            Card{DeviceTier::Blackwell, 120}, Card{DeviceTier::Ampere, 120}}) {
+        const auto coverage = [&](const ninfer::ops::DeviceRouteProfile& profile) {
+            return route_coverage(profile, card.tier, card.compute_capability);
+        };
+        ninfer::ops::DeviceRouteProfile profile;
+        expect(coverage(profile).measured > 0 &&
+                   coverage(profile).lacking == coverage(profile).measured,
+               "an empty profile lacks every measured key");
+        for (const auto& entry : calibration_route_catalog(card.tier)) {
+            profile.routes[entry.key] = {{1, ""}};
+        }
+        expect(coverage(profile).lacking == 0, "a profile with the whole catalog lacks nothing");
+        // Chosen by whole-model runs, so a calibration cannot add it.
+        profile.routes.erase("gguf_shared_middle/q8_0/2048");
+        expect(coverage(profile).lacking == 0,
+               "a key that calibration never measures is not lacking");
+        profile.routes.erase("gguf_vector/q4_k");
+        profile.routes.erase("moe_route/bf16/2048");
+        expect(coverage(profile).lacking == 2, "each measured key that the profile misses counts");
+        if (card.compute_capability < 75) { continue; }
+        profile.routes.erase("attn_prompt_split");
+        profile.routes["attn_prompt_fast"] = {{1, ""}};
+        expect(coverage(profile).lacking == 2,
+               "the splits of a prompt kernel that the card does not run are not measured");
+        profile.routes["attn_prompt_fast"] = {{1, "on"}};
+        expect(coverage(profile).lacking == 3, "where the kernel runs, its splits count");
+    }
+    ninfer::ops::DeviceRouteProfile ampere;
+    for (const auto& entry : calibration_route_catalog(DeviceTier::Ampere)) {
+        if (!entry.key.starts_with("hyper_connection/")) { ampere.routes[entry.key] = {{1, ""}}; }
+    }
+    expect(route_coverage(ampere, DeviceTier::Ampere, 86).lacking == 0 &&
+               route_coverage(ampere, DeviceTier::Ampere, 120).lacking != 0,
+           "only cards with thread-block clusters measure the hyper-connection reads");
+}
+
+// Calibration judges the products that one key steers by their summed time.
+void test_replaces_compiled() {
+    const auto replaces = [](std::vector<double> compiled, std::vector<double> candidate) {
+        return ninfer::calibration::replaces_compiled(compiled, candidate, 0.03);
+    };
+    expect(replaces({100, 120}, {86, 122}), "a product may take slightly longer where the sum wins");
+    expect(!replaces({100, 120}, {70, 125}), "no product may take over 3 % longer");
+    expect(!replaces({100, 120}, {98, 118}), "a sum within the margin keeps the compiled route");
+    expect(!replaces({100, 120}, {80, std::numeric_limits<double>::infinity()}),
+           "a schedule that one product cannot run is not taken");
+    expect(replaces({100}, {96}) && !replaces({100}, {98}), "one product answers to the margin alone");
 }
 
 // The cards that ship a measured profile, by the name and compute capability the driver reports, so
@@ -486,6 +566,35 @@ void test_wide_tables() {
     ninfer::ops::install_device_route_profile(nullptr);
 }
 
+// A workspace plan asks whether some width of a span takes a schedule; the bands before it, the
+// compiled ones of an empty name among them, do not end the search.
+void test_spans() {
+    using ninfer::ops::device_route_takes;
+    ninfer::ops::DeviceRouteProfile profile = sample_profile();
+    profile.routes["span"] = {{256, ""}, {1024, "bf16"}, {2048, ""}, {4096, "bf16"}};
+    ninfer::ops::install_device_route_profile(
+        std::make_shared<const ninfer::ops::DeviceRouteProfile>(profile));
+    expect(device_route_takes("span", "bf16", 129, 2048) &&
+               device_route_takes("span", "bf16", 1024, 1024) &&
+               device_route_takes("span", "bf16", 1, 257) &&
+               device_route_takes("span", "bf16", 1025, 2049),
+           "a span finds the schedule of a band behind an empty one");
+    expect(!device_route_takes("span", "bf16", 1, 256) &&
+               !device_route_takes("span", "bf16", 1025, 2048) &&
+               !device_route_takes("span", "bf16", 4097, 8192) &&
+               !device_route_takes("span", "bf16", 2049, 2048),
+           "a span without a width of the schedule finds none");
+    expect(!device_route_takes("span", "packed", 1, 4096) &&
+               !device_route_takes("missing", "bf16", 1, 4096),
+           "a span knows neither another schedule nor another key");
+    {
+        const ninfer::ops::DeviceRouteForce force("missing", "bf16");
+        expect(device_route_takes("missing", "bf16", 1, 1), "a forced route answers for a span");
+    }
+    ninfer::ops::install_device_route_profile(nullptr);
+    expect(!device_route_takes("span", "bf16", 1, 4096), "no profile, no schedule");
+}
+
 } // namespace
 
 int main() {
@@ -493,6 +602,8 @@ int main() {
     test_rejects_other_documents();
     test_compiled_table_parses();
     test_compiled_table_names_catalog_schedules();
+    test_route_coverage();
+    test_replaces_compiled();
     test_builtin_parts();
     test_layering();
     test_file_lookup();
@@ -500,6 +611,7 @@ int main() {
     test_schema_versions_on_disk();
     test_bands_and_force();
     test_wide_tables();
+    test_spans();
     if (failures != 0) {
         std::cerr << failures << " device profile check(s) failed\n";
         return 1;

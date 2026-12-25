@@ -385,24 +385,25 @@ __global__ void f32_to_bf16_kernel(const float* in, __nv_bfloat16* out, std::int
 }
 
 __global__ void swiglu_kernel(const float* __restrict__ x, int width,
-                              __nv_bfloat16* __restrict__ out) {
+                              __nv_bfloat16* __restrict__ out, int stride) {
     ninfer::pdl::arch_enter_glue();
     const int t = blockIdx.y;
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= width) { return; }
     const float* row = x + std::int64_t(t) * 2 * width;
     const float g = row[r], u = row[width + r];
-    out[std::int64_t(t) * width + r] = __float2bfloat16(g / (1.0f + expf(-g)) * u);
+    out[std::int64_t(t) * stride + r] = __float2bfloat16(g / (1.0f + expf(-g)) * u);
 }
 
 __global__ void softcap_kernel(const float* __restrict__ plane, int stride, int vocab,
-                               float multiplier, float cap, __nv_bfloat16* __restrict__ out) {
+                               float multiplier, float cap, __nv_bfloat16* __restrict__ out,
+                               int out_stride) {
     ninfer::pdl::arch_enter_glue();
     const int c = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= vocab) { return; }
     const float x = plane[std::int64_t(c) * stride + i] * multiplier;
-    out[std::int64_t(c) * vocab + i] = __float2bfloat16(cap * tanhf(x / cap));
+    out[std::int64_t(c) * out_stride + i] = __float2bfloat16(cap * tanhf(x / cap));
 }
 
 // ---- Decode attention ---------------------------------------------------------------------------
@@ -801,19 +802,20 @@ void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream
     check_launch("f32_to_bf16");
 }
 
-void swiglu(const float* x, int tokens, int width, __nv_bfloat16* out, cudaStream_t stream) {
+void swiglu(const float* x, int tokens, int width, __nv_bfloat16* out, int stride,
+            cudaStream_t stream) {
     if (tokens <= 0) { return; }
     const dim3 grid(blocks_for(width, 256), tokens, 1);
-    ninfer::pdl::launch_arch(grid, 256, 0, stream, swiglu_kernel, x, width, out);
+    ninfer::pdl::launch_arch(grid, 256, 0, stream, swiglu_kernel, x, width, out, stride);
     check_launch("swiglu");
 }
 
 void softcap(const float* plane, int stride, int vocab, int columns, float multiplier, float cap,
-             __nv_bfloat16* out, cudaStream_t stream) {
-    if (columns <= 0) { return; }
+             __nv_bfloat16* out, int out_stride, cudaStream_t stream) {
+    if (columns <= 0 || vocab <= 0) { return; }
     const dim3 grid(blocks_for(vocab, 256), columns, 1);
     ninfer::pdl::launch_arch(grid, 256, 0, stream, softcap_kernel, plane, stride, vocab,
-                             multiplier, cap, out);
+                             multiplier, cap, out, out_stride);
     check_launch("softcap");
 }
 

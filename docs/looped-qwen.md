@@ -104,15 +104,15 @@ python3 -m tools.convert --model /path/to/Qwen3.8-27B --recipe qwen3_8_27b \
   --source dflash2=/path/to/Qwen3.8-27B-DFlash2 \
   --components text,vision,mtp,dflash2,loop \
   --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
-  --proposal --name Looped-Qwen3.8-27B-ninfer-v3 --out models/Looped-Qwen3.8-27B-ninfer-v3.ninfer
+  --proposal --name Looped-Qwen3.8-27B-ninferall-v4 --out models/Looped-Qwen3.8-27B-ninferall-v4.ninfer
 # Ternary Bonsai 2.5 with PrismML's MTP head from its -mtp GGUF.
 python3 -m tools.convert --model /path/to/Qwen3.8-27B --recipe bonsai2_27b_ternary \
   --source ternary=/path/to/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
   --source vision=/path/to/Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf \
   --source loop=loop/v3.1/ckpt_200.safetensors --components text,vision,mtp,loop \
   --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
-  --proposal --name Looped-Ternary-Bonsai-2.5-27B-PTQ1_0-ninfer-v3 \
-  --out models/Looped-Ternary-Bonsai-2.5-27B-PTQ1_0-ninfer-v3.ninfer
+  --proposal --name Looped-Ternary-Bonsai-2.5-27B-PTQ1_0-ninferall-v4 \
+  --out models/Looped-Ternary-Bonsai-2.5-27B-PTQ1_0-ninferall-v4.ninfer
 ```
 
 The GSQ-RCO IQ3_S model takes `--recipe qwen3_8_27b_gguf --source
@@ -466,7 +466,7 @@ Decode in tok/s with the code prompt at `T = 3`, one run each:
 | Qwen3.8-27B GSQ-RCO IQ3_S | 44.5 | 44.5 | 57.9 | 121.4 | 151.3 |
 | Ternary Bonsai 2.5 PTQ1_0 | 73.1 | 73.1 | 77.6 | 152.1 | 160.0 |
 
-Two stages decode one request at one device's rate. Tensor parallelism decodes 6 to 41% faster.
+Two stages decode one request at one device's rate. Tensor parallelism decodes 5 to 41% faster.
 
 ### Context cache and serving
 

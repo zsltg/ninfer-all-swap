@@ -19,9 +19,6 @@ to the build inputs (`scripts/check-host-compile.py`), but that host check build
 The separate `Native release` workflow compiles
 and links the release products for two CUDA versions, checks their device images and tests `--help`
 without the Toolkit on `PATH`. It has no GPU and does not qualify inference or performance.
-The October 22 [dual-CUDA release run](https://github.com/iamwavecut/ninfer-all/actions/runs/39741764110)
-completed native linking, device-image checks, startup checks, archive verification and upload
-for both variants.
 The Windows-only DirectStorage option below has not been run.
 
 MSVC builds delay-load `nvcuda.dll`, so `--help` can run without an NVIDIA driver.
@@ -69,12 +66,14 @@ Ninja generator, and builds into `build-ninja`:
 .\scripts\build.ps1                       # configure and build
 .\scripts\build.ps1 -Test                 # then run the test suite
 .\scripts\build.ps1 -Target ninfer-serve  # one target
-.\scripts\build.ps1 -Arch 89              # another architecture (75, 80, 86 or 89)
+.\scripts\build.ps1 -Arch 89              # another architecture (60, 61, 70, 75, 80, 86 or 89)
 ```
 
 The same build by hand:
 
 ```powershell
+cmake '-DNINFER_MEDIA_SOURCES_DIR=third_party/media-sources' '-DNINFER_MEDIA_SOURCES_ONLY=MBEDTLS' `
+  -P cmake/FetchMediaSources.cmake
 cmake -S . -B build-windows -G Ninja -DCMAKE_BUILD_TYPE=Release `
   -DCMAKE_TOOLCHAIN_FILE=C:\path\to\vcpkg\scripts\buildsystems\vcpkg.cmake `
   -DVCPKG_TARGET_TRIPLET=x64-windows -DCMAKE_CUDA_ARCHITECTURES=86
@@ -126,7 +125,16 @@ Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next's) pin their b
 On Windows and WSL2, Qwen3.8-Flash-Next's family pins pages when it stores or restores images.
 The other families pin at startup in parts of 1 GiB. A pin the host refuses gives back at least 1 GiB of
 the pages no image holds; the budget shrinks to the pages that stayed pinned, and the startup log
-warns how much of it could not be pinned. Windows also charges pinned memory to the commit limit
+warns how much of it could not be pinned. The driver can also refuse a copy between the GPU and
+pinned memory when the memory of both is short. A copy of a stored prefix then runs again once the
+GPU has finished the work queued before it. Refused again, the store takes the prefix out of pinned
+memory (a disk tier keeps its file), gives back at least 1 GiB of the pages no image holds, keeps
+the budget at what stays pinned until the next start and logs a warning. The prompt computes from
+its start. A request that was admitted earlier and picks the prefix up just before its first step
+ends with status 503 and can be sent again. The Qwen3.5 family leaves a prefix it could not store on
+the GPU alone, and after a refused restore its requests use only what the GPU holds for 30 seconds
+(`host_copies_refused` in the [request log](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html)).
+Windows also charges pinned memory to the commit limit
 (the RAM plus the pagefile), so a small or system-managed pagefile can refuse a pin while RAM is
 free; the error then names the commit limit, and a larger fixed pagefile raises it. Every Windows
 build offers `--wddm-evictable-budget`,
@@ -284,10 +292,7 @@ package into the same folder and extract the first with 7-Zip. Keep the backend 
 images. Archive names use the platform, CUDA version, GPU architectures and 12-character source commit,
 for example `ninfer-windows-x64-cuda13.4-sm75-80-86-89-120a-0123456789ab.7z.001`.
 
-The previous static-EXE layout produced CUDA 13.4 executables of about 1.95 GB each, plus a 313 MB
-GGML DLL. Its package was 6.73 GB unpacked and 6.37 GB archived. The shared-runtime layout removes
-this duplication between commands. Its actual linked sizes and GPU behavior still require native
-validation. The packager reads each device module's `SizeOfImage` and rejects one above
+The packager reads each device module's `SizeOfImage` and rejects one above
 `0x77000000`. Archive splitting only addresses GitHub's asset limit.
 
 The universal name is `ninfer-windows-x64-cuda12.9-13.4-<commit12>`. Each small EXE chooses one backend

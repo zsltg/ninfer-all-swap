@@ -7,14 +7,17 @@ each quantized tensor's blocks of a Qwen3.8-27B release into the artifact unchan
 [weight conversion](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-mixed-precision-qwen38-27b-gguf)), and the runtime
 multiplies them in place. The Qwen3.8-Flash-Next releases convert the same way with
 `qwen3_8_flash_next_gguf`, their routed experts kept as expert-major banks
-([Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html)), and a Muse Glimmer 1.5 GGUF with
-`muse_glimmer_gguf` ([Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gguf-blocks)).
+([Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html)), a Muse Glimmer 1.5 GGUF with
+`muse_glimmer_gguf` ([Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gguf-blocks)), and a Mistral 5 one with
+`mistral5_gguf` ([Mistral 5](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#from-a-gguf)).
 
 ## Formats
 
-Twenty-one block types: the fifteen llama.cpp writes for dense models, `Q8_0`, `Q2_K`, `Q3_K`,
-`Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`,
-`IQ4_NL` and `IQ4_XS`; `Q2_0`, `Q4_0` and `Q5_0`, which the Flash-Next releases use; `MXFP4`, the
+Every block type llama.cpp multiplies has a kernel or an exact conversion. Twenty-four are stored as
+they are: `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`,
+`IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL` and `IQ4_XS`; `Q2_0`, `Q4_0` and `Q5_0`; `Q4_1` and `Q5_1`,
+which hold an offset beside the scale (llama.cpp's Q4_1 files, and tensors of many Q4_0, Q4_K_M and
+smaller files whose importance ratings are high); `Q1_0`, one sign bit a value; `MXFP4`, the
 routed experts of DeepSeek-V4.1's DSpark GGUF drafter; and `NVFP4` (64 values in four groups of
 16 E2M1 codes with a UE4M3 scale each), the routed experts of the [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html) NVFP4 releases;
 and PrismML's `PTQ1_0` (128 ternary values in 28 bytes, five base-3 digits a byte and one binary16
@@ -23,15 +26,46 @@ dense products only; stored as the `gguf_*` formats of the `gguf_blocks_v1` layo
 ([tensor formats](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#36-gguf-block-formats),
 [storage layouts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#6-gguf_blocks_v1)). A projection may mix types:
 the parts of a fused projection that share a type are multiplied together, the others one by one
-against the same activation. A dense release's untied BF16 output head is stored and multiplied as
-BF16.
+against the same activation. A layer's gate and up matrices, dense, shared or routed, may have
+different types too: routed experts whose types differ are stored as two banks (`gate` and `up`) in
+place of the joined `gate_up` one, and run as two products whose result has the joined product's
+bits.
+
+`BF16`, `F16` and `F32` matrices, routed-expert banks included, are stored as BF16 words and
+multiplied by the BF16 activation with FP32 sums. An `F16` or `F32` matrix with a value that BF16
+does not hold stops the conversion. A block with BF16 experts keeps its calls' activations in BF16.
+A token table may have any stored type: its rows are decoded as they are read.
+
+The converter reads these types as another one that holds the same values, bit for bit:
+
+| GGUF type | Stored as | Why the values are the same |
+|---|---|---|
+| `TQ1_0`, `TQ2_0` (256 ternary values, one binary16 scale) | `Q2_0` | the codes -1, 0 and 1 exist in Q2_0, and each of its four 64-value blocks repeats the scale |
+| The same in a Hadamard-rotated text tower | `PTQ1_0` | two blocks of 128 values repeat the scale ([rotated ternary releases](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-rotated-ternary-gguf)) |
+| `PTQ1_0` in routed-expert banks | `Q2_0` | the same, two blocks for 128 values; dense PTQ1_0 matrices keep their blocks |
+| `F8_E4M3` | BF16; an n-gram or Engram table as `fp8_e4m3fn_row_fp16` rows | BF16 holds every finite E4M3 value; a table row keeps its codes with a scale of one, about half of BF16's bytes |
+
+Agention's six trellis types, `TQ2_T`, `TQK6`, `TQK7`, `TQP5`, `TQP6` and `TQP7` (1.625 to 3.625 bits a
+value), hold the routed experts of its Gyro releases of Qwen3.8-Flash-Next ([Gyro
+GGUFs](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html#gyro-ggufs)). They are stored as they are and run in routed experts
+only, on the vector and the matrix kernels and the CPU.
+
+An NVFP4 matrix may have a factor of its own beside it (`<name>.scale`; one an expert for a routed
+bank), as in the NVFP4 GGUFs of [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#converting), Inkling 2 Mini and Muse Glimmer.
+The products apply it in FP32: a matrix's to its sums before the epilogue, an expert's gate and up
+factors before SwiGLU and its down factor with the route weight. The recipes of the other families
+stop at a factor other than 1.
+
+`Q8_1`, `Q8_K`, `I16` and `F64` tensors stop the conversion with their name: llama.cpp has no product
+for weights of these types. A format being supported does not add a model architecture: the GGUF must
+be of a [supported model](https://iamwavecut.github.io/ninfer-all/docs/models.html).
 
 ## Products
 
 Every product quantizes its BF16 activation to ggml's `q8_1` numbers, one scale and one sum per 32
 values, as llama.cpp does, and accumulates in FP32; the weights' represented values are exactly
 those of `ggml-quants.c`. The vector kernel stores both in binary16, as does the matrix kernel for
-the types whose products read the sum (Q4_K, Q5_K and IQ1_S among them): a 32-value block whose
+the types whose products read the sum (Q4_K, Q5_K, Q4_1, Q5_1 and IQ1_S among them): a 32-value block whose
 largest magnitude passes 127 × 65,504 (about 8.3 million) overflows such a scale, and one whose sum
 passes 65,504 overflows the sum. Flint's routed SwiGLU
 products reach the second limit, so its executor scales them ([F16 activation
@@ -105,6 +139,9 @@ dense products of more than 64 columns.
   `staged` schedule copies single-column weights into shared memory with `cp.async`. Tensor
   cores use a register ring for one tile and shared memory for two or three. Both schedules
   keep the same reduction order. The RTX 3060 profile uses this schedule through 16 columns.
+- **Routed experts of 9 to 32 tokens.** A verification or decode pass of Flash-Next-family models
+  with device experts runs them in one call with the bits of calls of eight tokens
+  ([measurements](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#experts-of-9-to-32-columns)).
 - **Routed experts of two to eight tokens.** A call of at most 128 pairs runs its down products, and
   its gate and up products but `Q8_0`'s (and `IQ4_NL`'s past four tokens), in one block a
   multiprocessor (`moe_shares_kernel`): the warps of the launch share the call's experts and rows
@@ -180,14 +217,14 @@ dense products of more than 64 columns.
   formats and lost up to 34% in `Q8_0`, so other architectures keep one launch. The sums may differ
   in their last bits from one launch's.
 
-  `IQ1_M` has no such kernel for
+  `IQ1_M` and `MXFP4` have no such kernel for
   dense matrices, whose products of up to 64 columns take the vector kernel in groups of eight and
   wider ones dequantize to BF16 and run cuBLAS. A dense matrix of any format whose rows are no whole
   number of the kernel's 128-row tiles (Qwen4-35B-A3B's Gated DeltaNet a and b projections, 32
   rows) takes the same route. Routed experts in `IQ1_M`
   take that kernel with NInfer's tile loader for the format once a call routes more than 16 rows to
   each expert on average for gate and up products and 6 for down products, the vector kernel in
-  groups of eight columns below that (`--iq1m-experts`,
+  groups of eight columns below that and always on Volta (`--iq1m-experts`,
   [DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#iq1_m-experts-in-prompt-chunks)).
 - **NVFP4 activations on Blackwell.** On a card that runs the 120a code (the RTX 50 series and the
   RTX PRO Blackwell cards), the matrix kernel of NVFP4 routed experts (Inkling 2's UD builds,
@@ -219,24 +256,30 @@ dense products of more than 64 columns.
   banks keep the vector kernels and `q8_1`, which `--nvfp4-w4a8-int` selects for device banks too.
   This form belongs to the Flash-Next expert kernels; Inkling 2's NVFP4 experts and Edge0's latent
   ones keep their vector kernels ([measurements](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#an-nvfp4-checkpoint)).
-- **Routed experts in decode and verification calls of 9 to 64 columns** (DeepSeek-V4.1, and
-  Gemma 4, Flint and Inkling 2 host or disk experts the device cache does not hold entirely, serving
-  more than eight requests or verifying more than eight draft rows) take the vector kernel in groups
-  of eight columns. Gemma 4, Flint and Inkling 2 take it whenever the CPU computes a share of the
-  layer's misses (the default; `--expert-dma-share 1` turns the share off). DeepSeek-V4.1, and the
-  others without that share, take it where it is no slower than the matrix kernel: a route table
-  fitted on an RTX 3090 (`gguf::moe_vector_call_pays`) gives the vector kernel's time over the matrix
-  kernel's for the format, the expert shape, the call's pairs and the layer's experts, and the call
-  takes the vector kernels when the gate-and-up and down ratios weighted by their weights' bytes come
-  to at most 1. Other cards take the RTX 3090's table. A host or disk call on the vector kernels
-  leaves part of its misses to the CPU share, also one that routes to half the layer's experts or
-  more (a round of many requests), and copies the rest into the layer's bank without bringing in the
-  next layer's bank; a call on the matrix kernel copies every miss and, when it routes half the
-  experts or more, then brings in the next layer's whole bank. Gemma 4, Flint and Inkling 2 device
-  experts, and host or disk experts a cache holds entirely, take the matrix kernel past eight
-  columns: on an A40 the vector kernels' rounds of 16 to 64 requests ran up to a quarter slower
-  there end to end, against the table's operator times. Calls that take the vector kernels round
-  differently from the device experts' matrix kernel; host and disk experts give the same bits.
+- **Routed experts in decode and verification calls of 9 to 64 columns** (DeepSeek-V4.1, and Gemma
+  4, Flint and Inkling 2 host or disk experts the device cache does not hold entirely, serving more
+  than eight requests or verifying more than eight draft rows) take the vector kernel, two of an
+  expert's columns a pass (`gguf::moe_columns`; the Flash-Next family's vector pairs too): few of
+  such a call's pairs share an expert, and over eight pairs of formats and shapes on an RTX 3090,
+  4090 and 5090 a product at two columns took a median of 0 to 2% longer than at its best number, at
+  eight 10 to 49%. Gemma 4, Flint and Inkling 2 take that kernel whenever the CPU computes a share
+  of the layer's misses (the default; `--expert-dma-share 1` turns the share off). DeepSeek-V4.1,
+  and the others without that share, take it where it is no slower than the matrix kernel: a route
+  table fitted on an RTX 3090 at eight columns a pass (`gguf::moe_vector_call_pays`) gives the
+  vector kernel's time over the matrix kernel's for the format, the expert shape, the call's pairs
+  and the layer's experts, and the call takes the vector kernels when the gate-and-up and down
+  ratios weighted by their weights' bytes come to at most 1. DeepSeek-V4.1 compares each product by
+  itself and takes the vector kernels only where no product is faster on the matrix kernel (`IQ1_M`
+  by the row limits above). Other cards take the RTX 3090's table. A host or disk call on the vector
+  kernels leaves part of its misses to the CPU share, also one that routes to half the layer's
+  experts or more (a round of many requests), and copies the rest into the layer's bank without
+  bringing in the next layer's bank; a call on the matrix kernel copies every miss and, when it
+  routes half the experts or more, then brings in the next layer's whole bank. Gemma 4, Flint and
+  Inkling 2 device experts, and host or disk experts a cache holds entirely, take the matrix kernel
+  past eight columns: on an A40 the vector kernels' rounds of 16 to 64 requests ran up to a quarter
+  slower there end to end, against the table's operator times. Calls that take the vector kernels
+  round differently from the device experts' matrix kernel; host and disk experts give the same
+  bits.
   With a 4 GiB cache on an A40, 64 requests decode Gemma 4 26B at 528.9 tok/s, Flint at 238.6 and
   Inkling 2 at 211.5, against 167.8-181.5 and 79.4-81.5 on either kernel and 78.7 on the vector
   kernels before wide calls had the CPU share ([host experts at up to 64

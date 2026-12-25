@@ -9,6 +9,7 @@
 #include "models/qwen3_5/frontend/resources.h"
 #include "ninfer/model_enums.h"
 
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -26,6 +27,7 @@ struct Model {
     ExpertResidency placement{};
     std::vector<std::filesystem::path> files;
     Weight embedding{}, readout{}, norm{};
+    std::optional<ninfer::Weight> table; // the embedding's, where it is in ggml blocks
     Matrix head{};
     // Flash's geometry (weights.h), Nano's otherwise.
     bool flash = false;
@@ -33,7 +35,10 @@ struct Model {
     // Values of the largest encoded matrix but the head, which a wide call decodes whole.
     std::int64_t coded_values = 0;
 
+    // Vision and Drafter name their constructors: with a default one clang cannot use the initializers
+    // of a nested class's members before Model ends, and std::optional asks for them.
     struct Vision {
+        Vision() {}
         struct Block {
             Matrix q{}, k{}, v{}, out{}, gate{}, up{}, down{};
             Weight attention_norm{}, ffn_norm{};
@@ -51,6 +56,7 @@ struct Model {
     std::optional<Vision> vision;
 
     struct Drafter {
+        Drafter() {}
         Layer layer;
         Weight norm_e{}, norm_h{}, norm{};
         Matrix linear{};
@@ -61,7 +67,11 @@ struct Model {
 
     std::optional<Drafter> mtp;
     std::vector<Layer> layers;
+    // The matrices in ggml blocks (Matrix::blocks), of an artifact converted from a GGUF.
+    std::deque<ninfer::Weight> blocks;
+    bool gguf_experts = false; // some layer's routed experts take the GGUF kernels (Layer::gguf)
     std::vector<ExpertBanks> banks;
+    bool tiled = false; // every bank's w2 in column tiles (Layer::tiled)
     int recurrent = 0, attention = 0, routed = 0;
 
     // Expert parallelism with the routed experts on the devices: rank r holds owners[bank][r] of
@@ -90,13 +100,11 @@ struct Model {
 };
 
 bool is_mistral5(const artifact::Reader& reader);
-std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
-                            ExpertResidency placement,
-                            const artifact::MaterializeOptions& materialize, bool mtp,
-                            bool draft_head, bool vision, bool stream_vision, bool host_embedding,
-                            DeviceContext& device,
-                            const StartupObserver* observer,
-                            std::span<const double> expert_split = {},
-                            const ExpertRouteCounts& expert_counts = {});
+std::unique_ptr<Model>
+load(const artifact::Reader& reader, const std::filesystem::path& path, ExpertResidency placement,
+     const artifact::MaterializeOptions& materialize, const ExpertPinning& pinning, bool mtp,
+     bool draft_head, bool vision, bool stream_vision, bool host_embedding, DeviceContext& device,
+     const StartupObserver* observer, std::span<const double> expert_split = {},
+     const ExpertRouteCounts& expert_counts = {});
 
 } // namespace ninfer::models::mistral5

@@ -4,6 +4,7 @@
 #include "ops/common/silu.h"
 #include "ops/moe_experts/gguf_cpu_tables.h"
 #include "ops/moe_experts/gguf_expert_cpu_slice_rows.h"
+#include "ops/moe_experts/gguf_trellis.h"
 
 #include <algorithm>
 #include <bit>
@@ -127,6 +128,48 @@ void decode_slice(QType format, const std::uint8_t* row, int slice, GgufCpuSlice
             const unsigned hi   = (block[6 + j] >> 4) | (((qh >> (j + 16)) & 1U) << 4);
             out.weights[j]      = static_cast<std::int8_t>(int(lo) - 16);
             out.weights[j + 16] = static_cast<std::int8_t>(int(hi) - 16);
+        }
+        return;
+    }
+    case QType::GGUF_Q4_1:
+    case QType::GGUF_Q5_1: {
+        // d and m, (Q5_1: the word of fifth bits,) then Q4_0's nibbles, all unsigned: c d + m, m as
+        // the K-quants' minimum with the opposite sign.
+        const bool five           = format == QType::GGUF_Q5_1;
+        const std::uint8_t* block = row + std::size_t(slice) * (five ? 24 : 20);
+        out.factor[0]             = half_to_float(load16(block));
+        out.factor[1]             = -half_to_float(load16(block + 2));
+        const std::uint32_t qh    = five ? load32(block + 4) : 0U;
+        const std::uint8_t* qs    = block + (five ? 8 : 4);
+        for (int j = 0; j < 16; ++j) {
+            out.weights[j]      = static_cast<std::int8_t>((qs[j] & 15U) | (((qh >> j) & 1U) << 4));
+            out.weights[j + 16] = static_cast<std::int8_t>((qs[j] >> 4) | (((qh >> (j + 16)) & 1U) << 4));
+        }
+        return;
+    }
+    case QType::GGUF_Q1_0: {
+        // A 128-value block is four slices: d, then a bit a value, set for +1 and clear for -1.
+        const std::uint8_t* block = row + std::size_t(slice / 4) * 18;
+        out.factor[0]             = half_to_float(load16(block));
+        const std::uint32_t bits  = load32(block + 2 + 4 * (slice % 4));
+        for (int j = 0; j < 32; ++j) {
+            out.weights[j] = static_cast<std::int8_t>(int((bits >> j) & 1U) * 2 - 1);
+        }
+        return;
+    }
+    case QType::GGUF_TQ2_T:
+    case QType::GGUF_TQK6:
+    case QType::GGUF_TQK7:
+    case QType::GGUF_TQP5:
+    case QType::GGUF_TQP6:
+    case QType::GGUF_TQP7: {
+        // A 128-value block is four slices: d, then the trellis stream (gguf_trellis.h).
+        const std::uint8_t* block = row + std::size_t(slice / 4) * gguf_block_shape(format).bytes;
+        out.factor[0]             = half_to_float(load16(block)) * TQ_LUT_I8_SCALE;
+        for (int pair = 0; pair < 16; ++pair) {
+            const std::uint16_t point = tq_lut_i8[trellis_index(format, block + 2, 16 * (slice % 4) + pair)];
+            out.weights[2 * pair]     = static_cast<std::int8_t>(point & 255U);
+            out.weights[2 * pair + 1] = static_cast<std::int8_t>(point >> 8);
         }
         return;
     }
@@ -535,9 +578,12 @@ GgufCpuBackend automatic_backend() noexcept {
 
 bool gguf_cpu_supported(QType format) noexcept {
     switch (format) {
+    case QType::GGUF_Q1_0:
     case QType::GGUF_Q2_0:
     case QType::GGUF_Q4_0:
+    case QType::GGUF_Q4_1:
     case QType::GGUF_Q5_0:
+    case QType::GGUF_Q5_1:
     case QType::GGUF_Q8_0:
     case QType::GGUF_Q2_K:
     case QType::GGUF_Q3_K:
@@ -553,7 +599,13 @@ bool gguf_cpu_supported(QType format) noexcept {
     case QType::GGUF_IQ3_XXS:
     case QType::GGUF_IQ3_S:
     case QType::GGUF_IQ4_XS:
-    case QType::GGUF_NVFP4: return true;
+    case QType::GGUF_NVFP4:
+    case QType::GGUF_TQ2_T:
+    case QType::GGUF_TQK6:
+    case QType::GGUF_TQK7:
+    case QType::GGUF_TQP5:
+    case QType::GGUF_TQP6:
+    case QType::GGUF_TQP7: return true;
     default: return false;
     }
 }
@@ -761,6 +813,28 @@ void gguf_cpu_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_b
     }
 #endif
     gguf_cpu_detail::rows_scalar(w, x, row_begin, row_end, y, y_stride);
+}
+
+void gguf_cpu_rotate_bf16(std::uint16_t* values, const float* signs, int k) {
+    constexpr int kBlock = 128;
+    for (int at = 0; at < k; at += kBlock) {
+        float v[kBlock];
+        for (int i = 0; i < kBlock; ++i) {
+            v[i] = std::bit_cast<float>(std::uint32_t(values[at + i]) << 16) * signs[at + i];
+        }
+        for (int half = 1; half < kBlock; half *= 2) {
+            for (int from = 0; from < kBlock; from += 2 * half) {
+                for (int i = from; i < from + half; ++i) {
+                    const float a = v[i], b = v[i + half];
+                    v[i]        = a + b;
+                    v[i + half] = a - b;
+                }
+            }
+        }
+        for (int i = 0; i < kBlock; ++i) {
+            values[at + i] = gguf_cpu_detail::float_to_bf16(v[i] * 0.08838834764831845F);
+        }
+    }
 }
 
 void gguf_cpu_swiglu_bf16(const float* gate, const float* up, std::size_t count, std::uint16_t* out,

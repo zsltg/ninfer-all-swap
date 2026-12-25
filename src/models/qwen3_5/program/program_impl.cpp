@@ -233,6 +233,7 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
             device,
             TensorParallelExchangeOptions{.slot_bytes = tensor_parallel_slot_bytes(plan),
                                           .transport  = plan.features.tensor_parallel_transport,
+                                          .stage_pieces = parameters.text.dense_ffns(),
                                           .rounded_partials = tp.prompt_partials});
         for (std::size_t rank = 1; rank < stages; ++rank) { tp.joined.emplace_back(device.rank(rank)); }
         // A divided head's rows come back to rank 0, each rank's logits over its own link.
@@ -899,6 +900,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (speculative_backend == SpeculativeBackend::Mtp && mtp_policy == MtpDraftPolicy::Adaptive) {
         mtp_controller.emplace();
         mtp_controller->reset(draft_window);
+        if (draft_window > 2) { mtp_controller->avoid(2, 2); } // mtp_neural_windows
     }
     if (is_masked_draft_backend(speculative_backend) && mtp_policy == MtpDraftPolicy::Adaptive) {
         const auto windows = masked_neural_windows(draft_window, true);

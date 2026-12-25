@@ -3,6 +3,8 @@
 NInfer runs Tencent's Hy4-Flash (`HYV4FlashForCausalLM`, 125B total / 13B active parameters, 42
 layers) as an explicit model family (`src/models/hy4_flash`, `src/runtime/engine/hy4_flash_core`)
 converted directly from community GGUF releases with their ggml block formats kept as stored.
+Hy4.1-flash, Tencent's release of December 22, 2026, is the same text model with other weights and
+uses the same family ([Hy4.1-flash](#hy41-flash)).
 
 Hy4-Flash uses the [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families). Before
 its first prefill step a request can reuse a longer prefix that another request just stored.
@@ -26,8 +28,8 @@ its first prefill step a request can reuse a longer prefix that another request 
   clamped SwiGLU (`limit = 10.0`), projecting `[1536 -> 3072]`, and adding 1 unclamped shared
   expert (`[3072, 1536]`).
 - **Engram:** 4 blocks at 0-based layers `[1, 11, 21, 31]` (`ngram_size = 3`, `heads_per_ngram = 8`,
-  `head_dim = 96`), stored embedded or as a separate table artifact (`--ngram-table`) in `Q4_0`,
-  `IQ4_NL`, or `Q8_0` rows, read via `NgramTableReader` (`--ngram-residency disk|ram|ram-hot`).
+  `head_dim = 96`), stored embedded or as a separate table artifact (`--ngram-table`) in the GGUF's
+  own rows (`Q4_0`, `IQ4_NL`, `Q8_0` and other blocks that fill a row, FP8 or BF16), read via `NgramTableReader` (`--ngram-residency disk|ram|ram-hot`).
   The rows stay in the file by default, so prefer a `Q8_0` Engram shard where one is available; the
   4-bit ones are for machines short of disk space
   ([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)).
@@ -41,6 +43,10 @@ Recommended community GGUF quantizations:
   expert down) + 35.64 GB `Q4_0` Engram shard.
 - **128 GB+ RAM (`Xylolabs/Hy4-flash-GGUF`, `Q4M-E4`):** higher-precision `Q4` experts + `Q4_0`
   Engram shard.
+
+Other GGUFs of the model convert in any block type ([formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)), those whose
+experts store gate and up rows in different types included, and expert-pruned ones: the artifact
+takes the GGUF's experts per block (384 of 512 in AngelSlim's `Q4_K_M_MTP_Q8_0_Prune25`).
 
 The converter reads the config, tokenizer and chat template from Tencent's Hugging Face checkpoint.
 Pass the GGUF weights as named sources. For the dondon Q2_K_M release with the Q4_0 Engram table,
@@ -71,6 +77,22 @@ python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_gguf \
   --components engram --device cpu --out models/hy4-flash-engram-q4_0.ninfer
 ```
 
+### Hy4.1-flash
+
+[Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash) has Hy4-Flash's text config, tokenizer, chat
+template and sampling defaults. Pass its checkpoint folder as `--model` and one of its GGUFs with the
+same recipe. The Engram table belongs to the weights, so take the one of the same GGUF. The recipe
+accepts the tensors of these files:
+
+| GGUF | Weights | Engram table |
+|---|---|---|
+| [Xylolabs](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) `IQ2_M`, `IQ3_XXS`, `IQ4_XS`, `Q3_K_M`, `Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0` | 56.3 to 165.9 GB | `IQ4_NL`, 35.6 GB |
+| [AngelSlim](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) `IQ2_CH`, `IQ2_AH`, `Q3_K`, `Q4_K_M` | 62.7 to 105.0 GB | FP8, 63.4 GB |
+| AngelSlim `SPARK-4Bit` (NVFP4 experts) | 162.5 GB with the table | `Q8_0` |
+
+This was checked on the files' tensor directories. No Hy4.1-flash artifact has been run yet, so the
+measurements below are Hy4-Flash's.
+
 ## Serving and Placements
 
 To change the number of routed experts per token, see
@@ -82,9 +104,9 @@ To change the number of routed experts per token, see
   --ngram-table models/hy4-flash-engram-q4_0.ninfer \
   --expert-residency host --max-context 32768
 
-# Two GPUs, routed experts in host memory and Engram in the model artifact.
+# Two GPUs that hold the model together, routed experts divided, Engram in the model artifact.
 ./build/apps/ninfer-serve models/hy4-flash-q2km.ninfer \
-  --tensor-parallel --devices 0,1 --expert-residency host --max-context 32768
+  --tensor-parallel --devices 0,1 --max-context 32768
 ```
 
 The full Q2_K_M model with the Q4_0 table ran on one RTX 3090 (24 GB, 350 W). With a 512 MiB
@@ -99,6 +121,18 @@ or warm expert cache at 0 and 512 MiB.
 `ninfer-serve --kv-page-budget N` keeps the sparse layers' latent KV and pooled index keys of every
 sequence in one pool of N MiB instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
 
+## Measurements
+
+AngelSlim's `Q4_K_M_MTP_Q8_0_Prune25` (384 of 512 experts a block, 139,749,200,640 bytes with its FP8
+Engram table) on an RTX 4090 (450 W, driver 620.73, CUDA 13.4) with 385 GB of RAM, December 23, 2026:
+`--expert-residency host --max-context 66000`, one greedy request through `ninfer`, 256 tokens after a
+prompt of Wikipedia text, one run a cell, no drafts; the first token is the prompt over its rate.
+
+| Prompt | First token | Prefill | Decode |
+|---:|---:|---:|---:|
+| 4,074 | 5.7 s | 717 tok/s | 22.8 tok/s |
+| 63,807 | 90 s | 707 tok/s | 19.0 tok/s |
+
 ## Frontend Dialect
 
 Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
@@ -107,6 +141,9 @@ Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
   (or `enable_thinking: false` / `reasoning_effort=off`) disabling reasoning through the official
   chat template.
 - **Tool calls:** `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>K</arg_key:opensource><arg_value:opensource>V</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`.
+  A forced `tool_choice` ends the generation prompt with the function's name, and
+  `<arg_key:opensource>` where the function requires a parameter; a reply that makes another
+  function of the name returns as text.
 - **Structured output:** a response format constrains the text after `</think:opensource>`; beside
   tools the response may be a block of the calls above instead. Strict tools are refused with HTTP
   400.
@@ -116,6 +153,7 @@ Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
 
 - F16 MLA KV and F16 pooled indexer caches only (`--kv-dtype bf16` or `fp16`).
 - Context-lookup speculative decoding (`--lookup-ngram`, up to `--lookup-draft-tokens` drafts a
-  round, 3 by default, at most 7) is supported; no standalone draft model or
-  vision tower is part of the release.
+  round, at most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) is the only drafting. The
+  releases' DFly2 drafters (`dfly_layers`), the multi-token-prediction block of some GGUFs and the
+  vision encoder are not read, so images are refused.
 - No pipeline stages (`--devices` without `--tensor-parallel`).

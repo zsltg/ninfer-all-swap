@@ -1,3 +1,4 @@
+#include "core/cpu_spin_pool.h"
 #include "runtime/engine/host_memory.h"
 
 #include <filesystem>
@@ -114,6 +115,40 @@ int check_cgroup_probe() {
     return failures;
 }
 
+// The CPU quota is read as the memory limit is: the tightest level on the process's path decides.
+int check_cpu_quota() {
+    using ninfer::cgroup_cpu_quota;
+    int failures = 0;
+    const std::filesystem::path scratch =
+        std::filesystem::temp_directory_path() / "ninfer_cpu_quota_test";
+    std::filesystem::remove_all(scratch);
+    const std::filesystem::path v2 = scratch / "v2";
+    write(v2 / "system.slice" / "cpu.max", "800000 100000\n");
+    write(v2 / "system.slice" / "box.scope" / "cpu.max", "250000 100000\n");
+    write(v2 / "system.slice" / "box.scope" / "leaf" / "cpu.max", "max 100000\n");
+    write(v2 / "system.slice" / "wide.scope" / "cpu.max", "1600000 100000\n");
+    failures += check(cgroup_cpu_quota(v2, "0::/system.slice/box.scope/leaf\n") == 2.5,
+                      "an ancestor's CPU quota was not applied");
+    failures += check(cgroup_cpu_quota(v2, "0::/system.slice/wide.scope\n") == 8.0,
+                      "the tightest CPU quota on the path did not win");
+    failures += check(!cgroup_cpu_quota(v2, "0::/user.slice\n").has_value(),
+                      "a path without a CPU quota reported one");
+    write(v2 / "cpu.max", "200000 100000\n");
+    failures += check(cgroup_cpu_quota(v2, "0::/\n") == 2.0,
+                      "the quota at a container's own root was not applied");
+    const std::filesystem::path v1 = scratch / "v1";
+    write(v1 / "cpu" / "grp" / "cpu.cfs_quota_us", "300000\n");
+    write(v1 / "cpu" / "grp" / "cpu.cfs_period_us", "100000\n");
+    write(v1 / "cpu" / "free" / "cpu.cfs_quota_us", "-1\n");
+    write(v1 / "cpu" / "free" / "cpu.cfs_period_us", "100000\n");
+    failures += check(cgroup_cpu_quota(v1, "4:memory:/x\n3:cpu,cpuacct:/grp\n0::/\n") == 3.0,
+                      "a cgroup v1 CPU quota was not applied");
+    failures += check(!cgroup_cpu_quota(v1, "3:cpu,cpuacct:/free\n").has_value(),
+                      "cgroup v1's -1 was treated as a CPU quota");
+    std::filesystem::remove_all(scratch);
+    return failures;
+}
+
 int check_budget() {
     int failures = 0;
     ContextCacheOptions requested;
@@ -181,8 +216,33 @@ int check_budget() {
 
 } // namespace
 
+int check_zfs_cache() {
+    using ninfer::zfs_cache_reclaimable_bytes;
+    const std::string stats = "13 1 0x01 147 39984 8412398131 1234567890123\n"
+                              "name                            type data\n"
+                              "hits                            4    9184412\n"
+                              "c                               4    68719476736\n"
+                              "c_min                           4    4294967296\n"
+                              "c_max                           4    137438953472\n"
+                              "size                            4    64424509440\n"
+                              "compressed_size                 4    51539607552\n";
+    int failures = check(zfs_cache_reclaimable_bytes(stats) == 56 * kGiB,
+                         "the ZFS cache past its floor was not counted");
+    failures += check(zfs_cache_reclaimable_bytes("size 4 1024\nc_min 4 4096\n") == 0,
+                      "a ZFS cache below its floor gave memory");
+    failures += check(zfs_cache_reclaimable_bytes("") == 0, "a host without ZFS gave memory");
+#if defined(__linux__)
+    // The cache counts only beside the kernel's own /proc/meminfo, not a container manager's.
+    failures += check(ninfer::on_procfs("/proc/self/status"), "a procfs file was not recognised");
+    failures += check(!ninfer::on_procfs("/") && !ninfer::on_procfs("/proc/self/no-such-file"),
+                      "another file passed for a procfs file");
+#endif
+    return failures;
+}
+
 int main() {
-    const int failures = check_cgroup_probe() + check_budget() + check_registration_budget();
+    const int failures = check_cgroup_probe() + check_cpu_quota() + check_budget() +
+                         check_registration_budget() + check_zfs_cache();
     if (failures == 0) { std::cout << "host memory tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }

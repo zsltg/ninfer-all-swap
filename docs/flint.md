@@ -40,7 +40,9 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   (`ninfer-perplexity`), and the model's GLM-4.7 tool calls
   (`<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...</tool_call>`) returned as
   OpenAI tool calls, each value read by its declared parameter type. A forced `tool_choice` ends
-  the generation prompt with `<tool_call>NAME`, so the model continues with the arguments.
+  the generation prompt with `<tool_call>NAME`, and `<arg_key>` where the function requires a
+  parameter, so the model continues with the arguments; a reply that makes another function of the
+  name returns as text.
 - **Dependent launches.** On sm_90 and newer cards the decode graph launches each kernel as a
   programmatic dependent of the one before it
   ([programmatic dependent launch](https://iamwavecut.github.io/ninfer-all/docs/maintainer/op-development.html#programmatic-dependent-launch)).
@@ -120,9 +122,8 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
 Not built for this family: `--kv-dtype bf16p` (its packing keeps BF16 values, and the cache holds
 F16 ones; [KV cache](#kv-cache)), MTP, DFlash and n-gram copy drafts, rotation scaling (`--rope-yarn`, `--rope-scaling-factor`: the
 full-attention blocks have no rotation to scale), strict tool arguments and structured output beside
-tools (Flint's tool markup has no grammar here), images and video (Flint reads text only), pipeline
-stages, and of the context cache the shared paged KV pool, whose options the server refuses at
-startup ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Several
+tools (Flint's tool markup has no grammar here), images and video (Flint reads text only), and pipeline
+stages. Several
 GPUs divide the routed experts instead (`--devices 0,1 --tensor-parallel`, experts on the devices;
 [expert parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)).
 
@@ -157,6 +158,16 @@ The conversion takes about 35 seconds on a 64-CPU container and writes one 25,10
 blocks), the dense MLPs, token table and head in Q8_0, the shared experts in Q8_0, Q5_K or
 IQ4_XS, the routed experts' [gate; up] banks in IQ4_XS, Q5_K, Q4_K or IQ3_S and their down banks
 in Q5_K, IQ4_XS, Q6_K or Q8_0, block by block as the GGUF chose them.
+
+Other GGUFs of the model convert the same way in any block type, BF16 included
+([formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)). bartowski's IQ2_XXS stores the gate and up rows of 11 blocks'
+routed experts and of 23 blocks' shared ones in different types; the artifact then keeps them as
+matrices of their own (12,034,598,656 bytes). Recursive's own NVFP4 GGUF stores beside each matrix,
+and beside each expert's three, a factor that its products are multiplied by. The artifact
+(22,917,917,440 bytes) keeps the matrices' factors in the text config (`matrix_multipliers`) and the
+experts' as an FP32 `moe/expert_scales` row of gate, up and down factors, which the kernels, the CPU
+share and expert parallelism apply. A GGUF with fewer experts per block than the release (a pruned
+one, up to 256) converts with its own count.
 
 ## Running
 
@@ -354,6 +365,22 @@ repetitions, the first having spread ±22%.
 | RTX 4090 | 500 W | Ryzen 9 7950X | 13.4 | `89` |
 | RTX 3090 | 370 W | Threadripper PRO 3955WX | 12.8 | `86` |
 
+Recursive's NVFP4 build beside UD-Q4_K_XL on an RTX 4090 (450 W, driver 620.73, CUDA 13.4),
+December 23, 2026: one greedy request through `ninfer`, F16 KV but for the row marked INT8, 256
+tokens after a prompt of Wikipedia text, one run a cell; the first token is the prompt over its
+rate. The builds write different texts. NVFP4 is 22.9 GB, so its experts fit a 24 GB card beside a
+short context, or beside 65,536 tokens with `--kv-dtype int8 --prefill-chunk 1024`; UD-Q4_K_XL's do
+not.
+
+| Build | Experts | Prompt | First token | Prefill | Decode |
+|---|---|---:|---:|---:|---:|
+| UD-Q4_K_XL | host | 4,064 | 0.23 s | 17,300 tok/s | 202.1 tok/s |
+| NVFP4 | host | 4,064 | 0.23 s | 17,400 tok/s | 262.4 tok/s |
+| NVFP4 | device, `--max-context 8192` | 4,064 | 0.25 s | 16,300 tok/s | 367.2 tok/s |
+| UD-Q4_K_XL | host | 63,974 | 6.1 s | 10,500 tok/s | 143.0 tok/s |
+| NVFP4 | host | 63,974 | 6.2 s | 10,400 tok/s | 171.6 tok/s |
+| NVFP4 | device, INT8 KV | 63,974 | 8.6 s | 7,450 tok/s | 210.1 tok/s |
+
 - **Context lookup.** `--lookup-ngram 4` at three drafts a round through `ninfer-serve` on the RTX
   5090, a greedy rewrite of a six-function Python module with type hints and docstrings (1,024 tokens, reasoning first):
   335.0 → 377.7 tok/s (1.13x), 164 of 255 proposed tokens accepted. The output equals plain
@@ -391,6 +418,12 @@ repetitions, the first having spread ±22%.
   score alike: 15.270 against llama.cpp's 15.195 (+0.49%); per window the mean NLL differs by
   -0.012 to +0.022 nats. On 40 KB, device, host and disk experts give the same perplexity,
   19.560887.
+- **Recursive's NVFP4 GGUF.** On 100 KB of WikiText over ten 2,048-token windows (RTX 4090, 1,024
+  tokens scored in each) the mean NLL is 2.8409 against llama.cpp's 2.8358 on the same file. Device,
+  host and disk experts give the same perplexity to the last digit, and the same greedy answer comes
+  from device experts, host experts with the GPU alone or with a 0.3 CPU share, disk experts and two
+  tensor-parallel ranks. `ninfer_linear_gguf_multiplier_test` checks the factors on the vector,
+  matrix, SwiGLU and grouped expert kernels.
 - **Branched reads and sequences.** `ninfer_flint_branches_real_test` (with
   `NINFER_FLINT_ARTIFACT`; `NINFER_FLINT_EXPERTS=host` or `disk` on a 24 GB card) checks that a
   branch alone reads bit for bit as a plain chunk of its tokens; that beside another branch, first

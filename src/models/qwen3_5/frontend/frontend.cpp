@@ -9,6 +9,7 @@
 #include "models/qwen3_5/frontend/gemma_output.h"
 #include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/inkling_output.h"
+#include "models/qwen3_5/frontend/maintained_template.h"
 #include "models/qwen3_5/frontend/muse_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/mistral5_output.h"
@@ -19,6 +20,7 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "models/qwen3_5/frontend/ngram_sources.h"
 #include "models/qwen3_5/program/prefix/block_keys.h"
+#include "runtime/engine/diagnostics.h"
 #include "text/unicode.h"
 #include "text/bad_words.h"
 #include "text/banned_scripts.h"
@@ -389,7 +391,7 @@ void validate_tokenizer_config(const FrontendResources& resources) {
 
 fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resources,
                                                const std::filesystem::path& override_path,
-                                               bool qwen = true) {
+                                               const DiagnosticObserver* diagnostics, bool qwen) {
     if (qwen) { validate_tokenizer_config(resources); }
     nlohmann::ordered_json tokens = nlohmann::ordered_json::object();
     const auto config             = nlohmann::ordered_json::parse(resources.tokenizer_config_json);
@@ -421,7 +423,30 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
             throw std::invalid_argument("cannot read chat template: " + name);
         }
     }
-    return fi::CompiledChatTemplate::resolve(source, std::move(name), std::move(tokens));
+    const auto maintained = override_path.empty() ? fi::maintained_template(source) : std::nullopt;
+    const DiagnosticObserver observer = diagnostics ? *diagnostics : DiagnosticObserver{};
+    if (maintained && maintained->replaces) {
+        runtime::publish_diagnostic(
+            observer, DiagnosticLevel::Info,
+            "chat template: the artifact stores an earlier text of NInfer's %.*s template; the "
+            "current one renders in its place",
+            static_cast<int>(maintained->release.size()), maintained->release.data());
+        return fi::CompiledChatTemplate::resolve(maintained->source, std::string(maintained->name),
+                                                 std::move(tokens));
+    }
+    auto compiled = fi::CompiledChatTemplate::resolve(source, std::move(name), tokens);
+    if (maintained && qwen) {
+        compiled.set_fallback(fi::CompiledChatTemplate::resolve(
+            maintained->source, std::string(maintained->name), std::move(tokens)));
+        runtime::publish_diagnostic(
+            observer, DiagnosticLevel::Info,
+            "chat template: %.*s's official text; NInfer's %.*s renders the conversations it "
+            "refuses (a system or developer message after the first message, tool results without "
+            "their user message)",
+            static_cast<int>(maintained->release.size()), maintained->release.data(),
+            static_cast<int>(maintained->name.size()), maintained->name.data());
+    }
+    return compiled;
 }
 
 [[noreturn]] void throw_processor_error(const fi::ProcessorError& error) {
@@ -461,6 +486,7 @@ std::vector<fi::ChatMessage> convert_messages(std::vector<ChatMessage> messages)
             switch (part.kind) {
             case MessagePartKind::Text:
                 target.parts.push_back(fi::ChatPart::text_part(std::move(part.text)));
+                target.parts.back().continues_previous = part.continues_previous;
                 break;
             case MessagePartKind::Media: {
                 if (part.media.bytes.empty()) {
@@ -1188,7 +1214,7 @@ class Frontend::Impl {
 public:
     Impl(const FrontendResources& resources, FrontendOptions options)
         : chat_template(
-              compile_chat_template(resources, options.chat_template_path,
+              compile_chat_template(resources, options.chat_template_path, options.diagnostics,
                                     options.architecture != Architecture::Gemma4 &&
                                         options.architecture != Architecture::Mistral5 &&
                                         options.architecture != Architecture::Flint &&
@@ -1311,6 +1337,13 @@ public:
             throw std::invalid_argument(
                 "Frontend requires the parsed model tokenizer and public token domain");
         }
+        digits = std::make_shared<const runtime::DigitTokens>(
+            static_cast<TokenId>(tokenizer->vocab_size()),
+            [&](TokenId id) {
+                return tokenizer->is_valid_token(id) ? tokenizer->decode_token_bytes(id)
+                                                     : std::string_view{};
+            },
+            [&](std::string_view text) { return tokenizer->encode(text); });
         ngram_sources_enabled = options.ngram_sources_enabled;
         ngram_archive_enabled = options.ngram_archive_enabled;
         if (ngram_archive_enabled) {
@@ -1540,6 +1573,7 @@ public:
     mutable std::unique_ptr<text::BannedScriptsVocabulary> banned_scripts_vocabulary;
     fi::CompiledChatTemplate chat_template;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
+    std::shared_ptr<const runtime::DigitTokens> digits;
     // The tokens of recent replies (ContextCacheHints::keep_sampled_tokens).
     std::shared_ptr<fi::SampledRuns> sampled_runs = std::make_shared<fi::SampledRuns>();
     fi::ProcessorOptions processor;
@@ -1840,6 +1874,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
 
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
+    result.digits              = impl_->digits;
     result.tool_call_output    = tool_call_output;
     impl_->assign_lora(result, options.lora);
     // A request that does not draft reads one token: it needs no proposal sources or index.
@@ -2132,6 +2167,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool all
     }
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
+    result.digits              = impl_->digits;
     result.token_ids           = std::move(token_ids);
     impl_->assign_lora(result, lora);
     if (impl_->ngram_sources_enabled && speculative_drafting) {
@@ -2257,6 +2293,7 @@ PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
     data.graft_frontier        = source.graft_frontier;
     data.lora_scales           = source.lora_scales;
     data.lora_key              = source.lora_key;
+    data.digits                = source.digits;
     data.loop_cd_off           = source.loop_cd_off;
     // A later rewind at or after this one resumes from the end of this prompt.
     if (!generated.empty() && data.identity.reusable) {
@@ -2281,6 +2318,11 @@ PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
 std::vector<TokenId> Frontend::tokenize_text(std::string_view text, bool parse_special) const {
     if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
     return impl_->tokenizer->encode(text, {.parse_added_tokens = parse_special});
+}
+
+const runtime::DigitTokens& Frontend::digit_tokens() const {
+    if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
+    return *impl_->digits;
 }
 
 std::string Frontend::token_bytes(TokenId token) const {
@@ -2508,7 +2550,15 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         filter  = vocabulary->filter(words);
         grammar = text::GrammarState::with_bad_words(std::move(grammar), filter);
     }
-    if (output.raw) { policy.publish_stop_token = true; }
+    if (output.raw) {
+        // These models open their reasoning themselves, which raw output does not follow.
+        if ((impl_->gemma || impl_->flint || impl_->inkling || impl_->muse) &&
+            (thinking.budget || thinking.loop != ReasoningLoopAction::Off)) {
+            throw std::invalid_argument("raw output of a model that opens its reasoning itself "
+                                        "takes no thinking budget and no reasoning-loop guard");
+        }
+        policy.publish_stop_token = true;
+    }
     // The Muse message the prompt leaves open: a forced call's body, the header of a new turn's
     // first message (`<|start|>assistant`), or else a continued content body.
     std::optional<fi::MuseBlock> muse_start;
@@ -2525,7 +2575,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning, thinking,
         impl_->thinking_control_tokens, prompt.data_->tool_call_output, std::move(grammar),
         impl_->gemma, impl_->flint, impl_->deepseek, impl_->inkling, std::move(filter),
-        impl_->compact_close, impl_->hy4, reasoning_call, impl_->mistral5, impl_->muse, muse_start);
+        impl_->compact_close, impl_->hy4, reasoning_call, impl_->mistral5, impl_->muse, muse_start,
+        structured.kind != StructuredOutputKind::None);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

@@ -35,7 +35,7 @@ they do not infer request behavior from process-global counter deltas.
 
 | Event | Contents |
 |---|---|
-| `server_start` | build version, artifact path, architecture, public name, actual formats and prefill signature; resolved Engine and context-cache capacities and switches, the rotation past the native window the Engine resolved (`engine.rope`: type `none` or `yarn`, factor, native window; Qwen3.8-Flash-Next reports it, the other families `null`), n-gram drafting options, thinking/non-thinking sampler defaults plus process overrides, thinking-history and thinking-budget defaults, Device arenas, the optional non-additive Vision layout inside the unified workspace, Host State/KV capacity and occupancy, KV sizing ledger, CUDA Graph allowance and measured cost, CUDA/GPU environment, redacted argv, and `arguments`: the redacted options the server runs with, its `--config` files merged under the command line ([launch configuration files](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#launch-configuration-files)) |
+| `server_start` | build version, artifact path, architecture, public name, actual formats and prefill signature; resolved Engine and context-cache capacities and switches, the rotation past the native window the Engine resolved (`engine.rope`: `type` `none`, `yarn` or `interpolation`, `factor`, `native_context`), n-gram drafting options, thinking/non-thinking sampler defaults plus process overrides, thinking-history and thinking-budget defaults, Device arenas, the optional non-additive Vision layout inside the unified workspace, Host State/KV capacity and occupancy, KV sizing ledger, CUDA Graph allowance and measured cost, CUDA/GPU environment, redacted argv, and `arguments`: the redacted options the server runs with, its `--config` files merged under the command line ([launch configuration files](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#launch-configuration-files)) |
 | `request_start` | protocol, resolved sampler and seed, requested reasoning effort, actual initial thinking mode and optional budget, Responses semantic-change flag, output budget, stream/message/tool shape, the number of distinct banned words (`bad_word_count`) |
 | `request_rejected` | parsed request shape, requested reasoning effort, media-item count, `phase: "prepare"`, and the exact HTTP status/type/code/parameter/message for a synchronous preparation rejection |
 | `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, tool-call parse diagnostics, request-owned materialization cost/search diagnostics, thinking-budget application counters, reasoning-loop guard firing, answer-now closes, banned-word rewinds (`bad_words_rewinds`, `bad_words_dropped_tokens`, `bad_words_rewind_seconds`), [parks](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#parking) (`kv_parks`), unrounded request-stage seconds, per-request Engine Host exposure, and complete speculative-decoding counters including n-gram and draft-archive counters |
@@ -101,7 +101,8 @@ counts once in `duplicate_parameters_repaired` for each repeat instead of demoti
 `forced_call_closed` reports a forced call whose closing tag (`</tool_call>`, or `<tool_call|>` for
 Gemma 4) the decoder supplied. When the strict
 pass rejects a region, `recovered` reports that a recovery pass still produced calls from it (with
-`recovered_call_count` the calls only that pass kept), `malformed_call_reported` that an unreadable
+`recovered_call_count` the calls only that pass kept, those read without some of their closing tags
+or brackets included), `malformed_call_reported` that an unreadable
 call became a call to the reserved error tool, and `trailing_content_dropped` that text after the
 last call was dropped. `recovered_from_reasoning` is true when the structured calls came from a
 turn that ended inside its unclosed thinking. Fallback reasons are `none`, `malformed_structure`,
@@ -200,8 +201,8 @@ before its last chunk), whose anchors were published as a continuation without a
 feasible: unlike `captures.aborted` it has no other trace, so it is the counter for silent retention
 loss. `occupancy.device_main_kv_lease_pages` and `device_backend_kv_lease_pages` are the part of
 `device_main_kv_pages` and `device_backend_kv_pages` that active requests hold as reservation but
-have not yet written. `occupancy.device_kv_tokens` is the device KV's tokens of an Engine without KV
-pages (0 where pages count it).
+have not yet written. `occupancy.device_kv_tokens` is the device KV's tokens in the families other
+than the Qwen3.5-core models (0 there, where pages count it).
 
 With the hybrid prefix cache, `context_cache.hybrid` is present once the cache has inserted a
 block or holds a snapshot. `device_blocks` (Device-resident 64-token KV blocks), `evictable_blocks`
@@ -213,7 +214,9 @@ existing tree entry took a request's Device pages, and `blocks_duplicate` commit
 already held on the Device, whose pages were released. `taps_created` and `taps_skipped` count
 planned prefill snapshots published and dropped, and `endpoints_created` end-of-answer snapshots.
 `host_image_writes`, `host_block_writes`, `host_image_restores`, `host_block_restores`,
-`host_write_bytes` and `host_restore_bytes` count Host-tier write-through and restores.
+`host_write_bytes` and `host_restore_bytes` count Host-tier write-through and restores, and
+`host_copies_refused` the writes and restores left undone because the driver had no memory for the
+copy (Windows and WSL2 with a full GPU).
 `evicted_blocks` counts Device block evictions, `host_snapshot_evictions` snapshots evicted from the
 Host tier, `host_dead_reclaims` Host slabs reclaimed from KV that no snapshot can reach, and
 `unbacked_node_losses` Device evictions of blocks with no Host copy, which remove them and the

@@ -596,6 +596,7 @@ struct SharedPrefixSlot {
 // gives every occupied request slot its own instance of this state.
 struct RequestControl {
     runtime::LookupIndex lookup_index;
+    std::shared_ptr<const runtime::DigitTokens> digits; // the prompt's, for a lookup's rows
     std::unique_ptr<NgramProposer> ngram;
     // The build of `ngram` until its first proposal takes it.
     std::shared_ptr<NgramIndexBuild> ngram_build;
@@ -633,8 +634,9 @@ struct RequestControl {
     // The request's place in the Program's order of requests: the batch gate's identity of a lone
     // request.
     std::uint64_t serial = 0;
-    // Adaptive MTP: how far this request's drafts survive.
+    // Adaptive MTP: how far this request's drafts survive, and how many of its lookups' copies do.
     MtpAdaptiveSignal mtp_signal;
+    runtime::DraftYield copy_yield;
     // Adaptive MTP with a masked drafter: what this request's rounds commit at either width.
     MaskedWidthSignal masked_signal;
     detail::PhysicalResources active_resources;
@@ -805,10 +807,7 @@ public:
     progress_context_transaction(runtime::CancellationFlagView cancellation);
     void finalize_context_transaction() noexcept;
     // Model suspend (see Program::suspend_device_state).
-    [[nodiscard]] bool shutdown_persists() const noexcept {
-        return (hybrid_ && !hybrid_file_.empty()) || disk_kv != nullptr;
-    }
-    [[nodiscard]] bool has_disk_kv() const noexcept { return disk_kv != nullptr; }
+    [[nodiscard]] bool shutdown_reads_device() const noexcept { return disk_kv != nullptr; }
     [[nodiscard]] std::uint64_t device_state_backing_bytes() const noexcept;
     DeviceSnapshot::Stats suspend_device_state(DeviceSnapshot& snapshot);
     DeviceSnapshot::Stats resume_device_state(DeviceSnapshot& snapshot);
@@ -907,7 +906,7 @@ public:
 
     [[nodiscard]] HybridAdmissionQuote hybrid_quote(const PreparedPromptData& prompt,
                                                     const RequestBasePlan& base,
-                                                    runtime::LaneId destination);
+                                                    runtime::LaneId destination, bool may_wait);
     [[nodiscard]] bool hybrid_reservable(const HybridAdmissionQuote& quote,
                                          runtime::CancellationFlagView cancellation) const noexcept;
     [[nodiscard]] runtime::ContextTransactionReserveStatus
@@ -1508,6 +1507,11 @@ private:
     std::array<HybridLaneState, kMaximumConcurrency> hybrid_lanes_;
     runtime::prefix_cache::CacheCostModel hybrid_cost_;
     double hybrid_coalesce_wait_seconds_ = 0.0;
+    // The driver had no memory for a restore from the Host tier (HostCopyRefused): until then,
+    // requests resume only from what the Device holds, and nothing is prefetched.
+    std::chrono::steady_clock::time_point hybrid_restores_resume_{};
+    void pause_hybrid_restores() noexcept;
+    [[nodiscard]] bool hybrid_restores_paused() const noexcept;
     std::filesystem::path hybrid_file_;
     std::string hybrid_fingerprint_;
     std::optional<HybridCachePersistence> hybrid_shutdown_save_;

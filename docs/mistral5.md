@@ -2,7 +2,7 @@
 
 [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 is Mistral and NVIDIA's 95.2B model with 6.7B active parameters. NInfer runs this Nano geometry
-on one CUDA GPU, or with its host or disk experts divided over several
+on one CUDA GPU, or with its routed experts divided over several
 ([expert parallelism](#expert-parallelism)). The [v4 artifact](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all)
 contains the language model, Tekken v15 tokenizer, chat template, Pixtral image encoder and
 one multi-token prediction (MTP) block. The [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md)
@@ -25,8 +25,8 @@ The [launch recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#mi
 starts the API server. Choose the expert placement for your machine.
 
 - `--expert-residency host` keeps 44.6 GiB of routed text experts in pinned RAM. Use
-  `--expert-host-mib N` to cap pinned experts; the rest stay in locked host memory
-  (`--expert-locked-mib`) or are read from the file.
+  `--expert-host-mib N` to cap pinned experts. The experts routed most often are pinned first; the
+  rarest stay in locked host memory (`--expert-locked-mib`) or are read from the file.
 - `--expert-residency disk` reads selected experts from the file into bounded buffers, [through the
   system's page cache](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#how-the-experts-are-read).
   Use a fast local SSD, or a machine with about 60 GiB of free RAM for the file.
@@ -164,10 +164,13 @@ limit. Video is unavailable. Use the [OpenUncensored GGUF](https://huggingface.c
 directions from each decoder layer's mixer output and dense or shared-expert FFN output, which a
 request scales with `lora` ([LoRA adapters on Mistral 5](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-mistral-5)).
 
-By default, the next user message removes earlier assistant reasoning from the prompt.
-The model still sees its reasoning while it waits for tool results in the current turn.
-Use `--preserve-thinking` or set `preserve_thinking` to true on a request to keep earlier
-reasoning. The engine also applies this rule to files with older embedded templates.
+By default, the prompt keeps the reasoning of earlier assistant messages that the client sends
+back, as Mistral's [reasoning guide](https://docs.mistral.ai/capabilities/reasoning) asks, and the
+next turn reuses the cached prefix. Use `--no-preserve-thinking` or set `preserve_thinking` to
+false on a request to remove it at the next user message: prompts get shorter, and each new user
+message reads the conversation again from the first removed block. The model still sees its
+reasoning while it waits for tool results in the current turn. The engine applies this rule to
+every Mistral 5 file, whatever its embedded template does.
 
 Typed decisions and reranking read the first answer token after an empty `[THINK][/THINK]` block.
 Ordinary chat at low effort still lets the model open a thought.
@@ -176,7 +179,11 @@ Tool calls follow mistral-common's v15 encoding. The tools come before the first
 assistant's calls follow its text as `[TOOL_CALLS]NAME[ARGS]{...}` without call ids, and each
 result is a `[TOOL_RESULTS]` block in the order of the calls. The model writes its calls after its
 answer's text; text after the calls predicts a tool result and is dropped. A call whose arguments
-are not one JSON object, or that the output limit cuts off, stays in the content. With
+are not one JSON object, or that the output limit cuts off, stays in the content. Where the model ends
+a call itself after a whole object or list and leaves out only the closing brackets around it, or
+leaves out the opening quote of a declared parameter's name (`{"path": "a.txt", line": 1}`), the
+server supplies them. Any other broken call stays in the content alone: the calls behind it are still
+returned, also when a quote it left open runs into them. With
 `--structured-output`, strict tools, a forced function and a response format beside tools constrain
 the calls with a grammar; a response format leaves no room for a reasoning block. Without it, Chat
 Completions runs strict tools non-strict and refuses a response format
@@ -421,12 +428,78 @@ matched the separate division byte for byte at every count from one
 through ten for both models and both thread counts. These measurements
 do not establish a speed change for a full generation.
 
+### Expert columns
+
+An expert's second matrix `w2` multiplies the squared ReLU of the first one's outputs, and most of
+those are zero: 86% over 10,536 recorded decode calls of Nano with its experts in RAM. The
+converter stores Nano's `w2` in [column tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#61-column_tiles_m64_v1),
+where the codes of a column lie together, and the products of a call of up to 15 tokens, a decode
+step or a verification, read the scales and the columns with other inputs only. Every sum still
+takes its terms in the same order, and a zero term leaves it as it is, so the results are those of
+the rows bit for bit. The file, the experts and the GPU cache keep their sizes. A wider call, a
+prompt chunk or a round of many requests, reads every column, as it does from rows. The CPU's
+products skip the zero columns in every call.
+
+On an RTX 3090 and an RTX 3060 (PCIe 4.0 x8 each) with the experts in RAM, MTP drafts and the
+OpenUncensored adapter, means of two runs; the products on the recorded inputs of real calls:
+
+| | rows | column tiles | |
+|---|---:|---:|---:|
+| `w2` of a 3-token decode call, RTX 3090 / 3060 | 52.8 / 85.8 µs | 31.3 / 45.2 µs | −41 / −47% |
+| `w2` of a 4,096-token prompt chunk, RTX 3090 / 3060 | 3,759 / 8,659 µs | 3,417 / 7,831 µs | −9 / −10% |
+| greedy essay, 400 tokens | 105.6 tok/s | 110.2 tok/s | +4.4% |
+| code, 1,200 tokens, seeds 1 / 2 | 119.0 / 119.9 tok/s | 122.7 / 123.8 tok/s | +3.1 / +3.2% |
+| prose, 1,200 tokens, seeds 1 / 2 | 94.2 / 95.8 tok/s | 97.8 / 99.5 tok/s | +3.9 / +3.9% |
+| reading 6.7K / 120K / 193K tokens | 3,667 / 3,737 / 3,514 tok/s | 3,715 / 3,770 / 3,546 tok/s | +1.3 / +0.9 / +0.9% |
+
+On an RTX 5090 (600 W, PCIe 5.0 x16) the
+[Uncensored edition](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all) with its
+experts in RAM decoded five greedy prompts of 40 to 3,856 tokens at 174.4 tok/s from column tiles and
+169.8 from rows without drafts (+1.7 to +3.8%), and at 270.1 and 255.7 with the automatic drafts (+5.2 to
++6.3%), the same texts each time (harmonic means of two runs, December 24, 2026).
+
+Every card reads the layout, with the experts on the GPU, in RAM or on disk. Both products of a
+call's experts from synthetic weights, 14% of `w2`'s inputs other than zero, rows → column tiles:
+medians of 24 calls over 384 experts (320 on the RTX 5060 Ti, 192 on the GTX 1080 Ti) at stock power
+limits.
+
+| Tokens | 3 | 16 | 128 | 2,048 | 8,192 |
+|---|---:|---:|---:|---:|---:|
+| RTX 5060 Ti | 240 → 172 µs | 2.71 → 2.44 ms | 6.52 → 5.90 ms | 10.2 → 9.78 ms | 30.8 → 30.4 ms |
+| RTX 4090 | 104 → 81 µs | 1.22 → 0.80 ms | 3.31 → 2.16 ms | 4.08 → 2.75 ms | 9.31 → 8.96 ms |
+| RTX 3090 | 148 → 116 µs | 1.61 → 1.50 ms | 4.13 → 3.84 ms | 6.33 → 5.87 ms | 21.2 → 20.8 ms |
+| Quadro RTX 6000 | 223 → 159 µs | 2.68 → 2.33 ms | 7.52 → 6.53 ms | 12.2 → 11.0 ms | 34.5 → 32.0 ms |
+| Tesla V100 | 223 → 175 µs | 2.23 → 1.45 ms | 5.85 → 3.78 ms | 12.4 → 10.3 ms | 33.7 → 30.9 ms |
+| GTX 1080 Ti | 406 → 301 µs | 8.15 → 4.02 ms | 15.2 → 7.27 ms | 34.8 → 34.6 ms | 124 → 131 ms |
+
+`--fast-prefill`'s products give the bits they give from rows. Calls of 16 to 8,192 tokens took 5 to
+14% less time on the RTX 4090, from 18% less to 3% more on the RTX 3090 and from 3% less to 3% more
+on the RTX 5060 Ti. The layout costs time in two cases. A chunk of 8,192 tokens took 6% longer on
+the GTX 1080 Ti. Where few inputs are zero, half of them other than zero, calls of 1 to 15 tokens
+took up to 14% longer on the Quadro RTX 6000, 11% on the GTX 1080 Ti, 9% on the RTX 3090 and 7% on
+the Tesla V100.
+
+Both products of a decode call's ten experts a token on the CPU, a Ryzen 7 9800X3D reading 512
+synthetic experts from RAM, rows → column tiles, medians of 1,500 calls (300 on one thread):
+
+| Tokens | 1 | 2 | 3 | 1, one thread |
+|---|---:|---:|---:|---:|
+| AVX-512 | 580 → 480 µs | 1,057 → 874 µs | 1,514 → 1,261 µs | 1,730 → 1,412 µs |
+| AVX2 | 630 → 510 µs | 1,136 → 929 µs | 1,633 → 1,345 µs | 3,278 → 2,380 µs |
+
+A processor with AVX-512 takes its products, also where it has AVX-VNNI (Zen 5, Xeon since Sapphire
+Rapids).
+
+Releases before 2026-12-24.3 refuse an artifact in this layout. The [repacker](#convert) turns it back
+into rows, which every release reads. Flash's experts stay in rows.
+
 ### AVX2 host experts
 
 For a single input to a CPU expert, the AVX2 kernel uses byte shuffles to decode MXFP4
 codes. F16C widens the exact half values to FP32 before the scale multiplication. Two to
-four inputs share a scaled lookup table as before. Both paths use the same FP32 sums,
-activation and BF16 rounding as the GPU. The AVX2 backend already requires F16C.
+four inputs of a matrix in rows share a scaled lookup table; column tiles are read once for each
+input. All paths use the same FP32 sums, activation and BF16 rounding as the GPU. The AVX2 backend
+already requires F16C.
 
 Reduction in median time for one matrix on one CPU core. Each of twelve alternating pairs
 uses sixteen matrices. Inputs are synthetic. The EPYC run uses the first 32 up and down
@@ -495,8 +568,7 @@ so a narrower `--prefill-chunk` can change the answer to a prompt longer than it
 same chunk, a 64,000-token prompt got the same greedy answer from device and host experts (RTX PRO
 6000, chunks of 2048) and from host and disk experts (RTX 5090 and RTX 3090, chunks of 8192).
 
-Two Quadro RTX 6000 cards at 250 W against one of them, greedy requests with 128 new tokens; every
-answer is the same:
+
 
 | Experts | Input tokens | GPUs | First token | Prompt tok/s | Decode tok/s | Two MTP drafts, tok/s |
 |---|---:|---:|---:|---:|---:|---:|
@@ -669,9 +741,9 @@ matrices make a long prompt run in such spans too, of up to 65,536 tokens in chu
 multiplies four times the rows a launch that chunks of 2048 give it. Host and disk experts take
 the same chunks.
 A prompt chunk groups its tokens by expert. From sm_80 on, the tensor cores multiply up to 96 of
-them by the MXFP4 blocks, decoded to BF16 without rounding. On Volta the GGUF families' FP16 kernel
-multiplies them: every E2M1 value times its block's scale is an FP16 value, and each token's input
-is an FP16 plane times a power of two. Turing's FP16 tensor cores multiply them in a kernel of
+them by the MXFP4 blocks, decoded to BF16 without rounding. On Volta FP16 products multiply them,
+rows in the GGUF families' kernel and column tiles in one of their own: every E2M1 value times its
+block's scale is an FP16 value, and each token's input is an FP16 plane times a power of two. Turing's FP16 tensor cores multiply them in a kernel of
 their own: its E2M1 values are FP16 values, and each input row, a token's or an intermediate one,
 becomes FP16 times the power of two that brings its largest value below 2^15. The recurrence runs
 token by token in FP32: a block of 16 or 32 rows of a head's state takes eight tokens at a time
@@ -806,14 +878,78 @@ python3.11 -m tools.convert --model /models/NemoChonk-Nano-95B-A7B-Preview \
 
 The recipe adds the draft head, the output matrix as ggml Q4_0 blocks.
 It joins the experts of each projection into a bank. Each 32-value block keeps
-its E8M0 scale and all 32 E2M1 codes. It permutes the nibbles to ggml MXFP4 order. A matrix with a
+its E8M0 scale and all 32 E2M1 codes. It permutes the nibbles to ggml MXFP4 order, and lays Nano's
+`w2` out [by column](#expert-columns). A matrix with a
 `qscale_weight` takes MXFP8 codes: each value divided by its scale, clamped to ±448 and rounded to
 the nearest E4M3 value, as Mistral's inference computes them at load. Another dense matrix whose
 blocks of 256 values all fit takes its BF16 words in 12 bits each; the embedding,
 the router's FP32 matrices and the other weights retain their BF16 or FP32 representation. One
 file supplies all components.
 
-The same command converts a release with the Preview's tensors and files, such as
+An artifact from before the column layout takes it without the release's files, in a second copy
+that differs only in the order of `w2`'s bytes. The tool reads the source and publishes the output
+when it is complete and verified against the source's hashes:
+
+```bash
+python3.11 -m tools.artifact.pack repack NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer \
+  NemoChonk-Nano-95B-A7B-Preview-MXFP4-tiles.ninfer --expert-layout tiles
+```
+
+`--expert-layout rows` turns such an artifact back into rows, which releases before 2026-12-24.3 need.
+
+### From a GGUF
+
+`mistral5_gguf` converts a llama.cpp GGUF of Nano or Flash, such as
+[ISTA-DASLab's GSQ-RCO files](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF)
+of Nano: 39.97 GB in IQ3_S, 34.05 GB in IQ2_S and 28.14 GB in IQ2_XXS, where the release's weights
+take 56.46 GB. `--model` names a folder with the release's `params.json` and `tekken.json`; the
+converter reads no weights from it. The MTP block and the vision tower are GGUFs of their own
+(llama.cpp's converter writes the text with `--no-mtp` and the block with `--mtp`), and an artifact
+made without one has no drafts from the block, or no images.
+
+```bash
+python3.11 -m tools.convert --model /models/NemoChonk-Nano-95B-A7B-Preview \
+  --recipe mistral5_gguf --device cpu --rows-per-chunk 4096 --artifact-version 4 \
+  --source gguf=NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
+  --source mtp=mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --source mmproj=mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf \
+  --name 'NemoChonk Nano 95B A7B Preview GSQ-RCO IQ3_S' --out nano-iq3_s.ninfer
+```
+
+Matrices and routed experts keep the blocks of the file, of any
+[type that llama.cpp multiplies](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats).
+llama.cpp stores the rows of the mixers' keys, values and betas by reflection and then by head; the
+converter puts them back into the release's order. It also inverts the functions that llama.cpp
+applies to the residual streams' gates and the recurrence's decay: the result is the release's BF16
+value, or one the engine computes the same from. A file whose `hc_*_mix` tensors are BF16, from an
+early version of llama.cpp's converter, has lost those values and is refused.
+
+The engine multiplies such matrices and experts as [llama.cpp does](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products),
+over inputs quantized to 8 bits. A layer whose two expert projections are both MXFP4 keeps the
+products described [above](#model-execution), which read the inputs as they are. The experts may
+stay on the GPU, in host memory or on disk, on one device or [several](#expert-parallelism). CPU
+threads compute their share of the misses with the GPU's bits, except in a layer with MXFP4 in one
+projection and another type in the other, whose misses all go to the GPU.
+[`--fast-prefill`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--fast-prefill) leaves
+matrices and experts in ggml blocks as they are.
+
+ISTA-DASLab's IQ3_S beside the MXFP4 artifact on RTX 4090 cards (450 W, PCIe 4.0 x16, December 25,
+2026), 256 greedy tokens after a prompt of 4,075, tok/s:
+
+| Experts | File | Prompt | Decode | Decode with MTP |
+|---|---|---:|---:|---:|
+| host memory, one card | IQ3_S | 4,440 | 162.8 | 326.9 |
+| | MXFP4 | 3,460 | 110.9 | 203.1 |
+| two cards, `--tensor-parallel` | IQ3_S | 8,040 | 213.3 | 479.6 |
+
+The MXFP4 artifact does not fit two cards of 24 GB. A greedy answer to a short prompt was the same with the
+experts of IQ3_S on two cards, in host memory and on disk, with MTP and without it. Over 14,211 tokens
+of Wikipedia text its perplexity is 5.143, that of the MXFP4 artifact 4.941.
+
+### Edited releases
+
+The `mistral5_mxfp4` command above converts a release with the Preview's tensors and files, such as
 [OpenUncensored's edit](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored):
 its [artifact](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all)
-comes from the edit's v2 weights.
+comes from the edit's v2 weights (revision `ebe02149`), with `w2` in [column tiles](#expert-columns). The
+published Preview file keeps them in rows.

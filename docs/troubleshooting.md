@@ -38,6 +38,18 @@ Repeat the failing request after a fresh start and compare it with the original 
 requests. Report the build, model, GPU, launch options and both error lines. A difference in
 reuse helps isolate a state restore. Remove private content and credentials before sharing logs.
 
+### Illegal address
+
+An unstable clock offset can end the server with `illegal address` or `misaligned address`, and the
+driver's log (`dmesg` on Linux) then shows Xid 13. The kernel that fails changes from crash to crash.
+Return the GPU to its stock clocks and voltage curve, then repeat the request.
+In [#1260](https://github.com/iamwavecut/ninfer-all/issues/1260) an RTX 4090 with a core offset of
++150 MHz crashed in both runs of Muse Glimmer with `--fast-prefill`; at stock clocks all 72 requests
+completed.
+
+If the error stays at stock clocks, start the server with the environment variable
+`CUDA_LAUNCH_BLOCKING=1`, so that the log names the operation that failed, and report that log.
+
 ## Memory runs out
 
 Start with `--max-concurrency 1 --max-context 8192 --spec none` for a short text request.
@@ -50,5 +62,10 @@ Use the [memory guide](https://iamwavecut.github.io/ninfer-all/docs/memory.html)
 
 Separate [prompt processing from decode](https://iamwavecut.github.io/ninfer-all/docs/performance.html). Compare the same artifact, context, batch size and draft settings.
 Check [device calibration](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html), [expert reads](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html) and [request timing](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html).
+
+With [experts in RAM](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#where-to-keep-moe-experts), a decode speed that falls within minutes and returns after a pause can mean hot memory modules.
+Read their temperature (`sudo sensors` on Linux where the board reports it, HWiNFO on Windows) and give them airflow.
+A [server with DDR4 LRDIMMs and no airflow](https://github.com/alesha-pro/inference-optimization-playbook/blob/main/playbook/06-cpu-and-ram.md) fell from 22.7 to 6.6 tok/s.
+
 For [an issue report](https://github.com/iamwavecut/ninfer-all/issues), include the GPU, OS, driver, build and a minimal request.
 Remove keys, credentials and private prompts.

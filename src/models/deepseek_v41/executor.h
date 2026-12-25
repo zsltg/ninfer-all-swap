@@ -94,7 +94,7 @@ struct ExecutorOptions {
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
     // Drafts a drafter (DSpine or DSpark) proposes per sequence a round (0: no drafter); a
-    // verification's rows, the anchors and drafts of all its sequences, are at most 8.
+    // verification holds at most Executor::kMaximumVerifiedRows rows.
     std::uint32_t draft_tokens = 0;
     // Drafts of a context lookup a verification may carry per sequence (--lookup-draft-tokens, 0:
     // no lookup). A verification takes the wider of the two.
@@ -122,6 +122,9 @@ struct ExecutorOptions {
     // verification calls, with `prompts` also of prompt chunks (HybridExpertOptions::route_bias).
     float expert_route_bias        = 0.0F;
     bool expert_route_bias_prompts = false;
+    // The backbone's routers keep the experts of first_token_experts.h for the first token
+    // (EngineOptions::first_token_expert_guard). Construction fails on another checkpoint.
+    bool first_token_expert_guard = false;
     // Disk experts: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads expert_disk{};
     // Drafts with the model's DSpine drafter (Model::dspine(), draft_tokens of them at most). When
@@ -139,6 +142,7 @@ struct ExecutorOptions {
     // The Engram table's rows and how they are read; none runs the model without its Engram (a
     // non-standard mode that degrades the output).
     std::optional<qwen4_exp::NgramTableLayout> engram_table;
+    QType engram_format = QType::GGUF_IQ4_NL; // of its rows (EngramTableSource::row_format)
     qwen4_exp::NgramReadOptions engram_read;
     // A prompt call given its sequence's next prompt call (forward's `next`) reads that call's
     // Engram rows into a second pinned buffer while it computes.
@@ -234,6 +238,8 @@ class Executor {
 public:
     // Logit rows forward() may leave at once.
     static constexpr std::uint32_t kMaxLogitRows = 256;
+    // The rows of a verification at most, the anchors and drafts of all its sequences.
+    static constexpr std::uint32_t kMaximumVerifiedRows = 8;
 
     Executor(const Model& model, DeviceContext& device, ExecutorOptions options);
     ~Executor();

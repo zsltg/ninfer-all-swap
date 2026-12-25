@@ -63,27 +63,46 @@ from .dexter import is_dexter
 from .ternary import RECIPES as TERNARY_RECIPES
 
 
-def usable_cpus(cgroup: Path = Path("/sys/fs/cgroup")) -> int:
-    """The CPUs this process may run on, capped by a container's CPU quota (cgroup v2 `cpu.max`,
-    v1 `cpu.cfs_quota_us`), as the engine's CPU pool counts them. torch sizes its thread pool by
-    the affinity mask alone: 96 threads on a 7.65-CPU quota made the n-gram table hash about 12 times
-    slower than 3 threads."""
+def _cpu_quota(directory: Path, v2: bool) -> float | None:
+    """One cgroup level's CPU quota in CPUs, None where it sets none."""
+    try:
+        if v2:
+            limit, period = (directory / "cpu.max").read_text().split()[:2]
+        else:
+            limit = (directory / "cpu.cfs_quota_us").read_text()
+            period = (directory / "cpu.cfs_period_us").read_text()
+        quota = int(limit) / int(period)
+    except (OSError, ValueError, ZeroDivisionError):
+        return None
+    return quota if quota > 0 else None
+
+
+def usable_cpus(
+    cgroup: Path = Path("/sys/fs/cgroup"), process: Path = Path("/proc/self/cgroup")
+) -> int:
+    """The CPUs this process may run on, capped by the tightest CPU quota of its cgroup and the
+    cgroups above it (v2 `cpu.max`, v1 `cpu.cfs_quota_us`), as the engine's CPU pool counts them.
+    torch sizes its thread pool by the affinity mask alone: 96 threads on a 7.65-CPU quota made the
+    n-gram table hash about 12 times slower than 3 threads."""
     try:
         count = len(os.sched_getaffinity(0))
     except AttributeError:
         count = os.cpu_count() or 1
-    quota = 0.0
     try:
-        limit, period = (cgroup / "cpu.max").read_text().split()[:2]
-        quota = int(limit) / int(period) if limit != "max" else 0.0
-    except (OSError, ValueError):
-        try:
-            limit = int((cgroup / "cpu" / "cpu.cfs_quota_us").read_text())
-            period = int((cgroup / "cpu" / "cpu.cfs_period_us").read_text())
-            quota = limit / period if limit > 0 and period > 0 else 0.0
-        except (OSError, ValueError):
-            pass
-    return min(count, max(1, int(quota))) if quota > 0 else max(1, count)
+        hierarchies = [line.split(":", 2) for line in process.read_text().splitlines()]
+    except OSError:
+        hierarchies = []
+    quotas = []
+    for number, controllers, path in (parts for parts in hierarchies if len(parts) == 3):
+        v2 = number == "0" and not controllers
+        if not v2 and "cpu" not in controllers.split(","):
+            continue
+        directory = cgroup if v2 else cgroup / "cpu"
+        quotas.append(_cpu_quota(directory, v2))
+        for name in path.removesuffix(" (deleted)").strip("/").split("/"):
+            directory /= name
+            quotas.append(_cpu_quota(directory, v2))
+    return max(1, min([count, *(int(quota) for quota in quotas if quota is not None)]))
 
 
 def _open_named_source(name: str, path: Path, block_sources: frozenset[str]):
@@ -276,7 +295,7 @@ def main(argv=None):
     parser.add_argument(
         "--loop-cd-omega", type=float, metavar="X",
         help="a DeepSeek-V4.1 loop adapter overlay: its default LoopCD-Hidden weight (default 0; "
-        "the release recommends 0.3 for its r5a-000250 checkpoint on low-bit weights)")
+        "the releases run 0.3, the 1017 one with three passes only)")
     parser.add_argument(
         "--loop-cd-ref", choices=("prev", "first"),
         help="a DeepSeek-V4.1 loop adapter overlay: its default LoopCD reference (default prev)")
@@ -309,14 +328,24 @@ def main(argv=None):
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
     with ExitStack() as stack:
-        if args.recipe == "mistral5_mxfp4":
+        if args.recipe in ("mistral5_mxfp4", "mistral5_gguf"):
             from . import mistral5
 
-            if (paths or overrides or args.layers or args.proposal or args.components or
+            if (overrides or args.layers or args.proposal or args.components or
                     args.override or args.ngram_sha256 or args.loop_passes):
-                raise ValueError("Mistral 5 converts text, vision and MTP from --model FOLDER")
-            index = args.model / "consolidated.safetensors.index.json"
-            model = mistral5.build_model(stack.enter_context(SafetensorsSource(index)))
+                raise ValueError("Mistral 5 converts text, vision and MTP from --model FOLDER, or "
+                                 "with mistral5_gguf from its --source files")
+            if args.recipe == "mistral5_gguf":
+                if "gguf" not in paths or set(paths) - {"gguf", "mtp", "mmproj"}:
+                    raise ValueError("mistral5_gguf reads --source gguf=FILE and optionally "
+                                     "--source mtp=FILE and --source mmproj=FILE")
+                files = {name: stack.enter_context(open_gguf(path)) for name, path in paths.items()}
+                model = mistral5.build_gguf_model(args.model, **files)
+            else:
+                if paths:
+                    raise ValueError("mistral5_mxfp4 reads --model FOLDER alone")
+                index = args.model / "consolidated.safetensors.index.json"
+                model = mistral5.build_model(stack.enter_context(SafetensorsSource(index)))
             recipe = Recipe(model)
             mistral5.configure(model, recipe)
             report = convert(
@@ -548,7 +577,7 @@ def main(argv=None):
                                  "vision=MMPROJ.gguf, text,dspark its DSpark drafter from --source "
                                  "dspark=DRAFTER.gguf and text,dflash2 its DFlash2 drafter from "
                                  "--source dflash2=DIR")
-            gguf = stack.enter_context(GGUFFile(paths["gguf"]))
+            gguf = stack.enter_context(open_gguf(paths["gguf"]))
             vision = stack.enter_context(GGUFFile(paths["vision"])) if "vision" in paths else None
             dspark = stack.enter_context(GGUFFile(paths["dspark"])) if "dspark" in paths else None
             dflash2 = (stack.enter_context(SafetensorsSource(paths["dflash2"]))
@@ -599,7 +628,7 @@ def main(argv=None):
                     paths["dflash2"])) if "dflash2" in paths else None)
             ablation = (stack.enter_context(SafetensorsSource(paths["ablation"]))
                         if "ablation" in paths else None)
-            gguf = stack.enter_context(GGUFFile(paths["gguf"])) if "gguf" in paths else None
+            gguf = stack.enter_context(open_gguf(paths["gguf"])) if "gguf" in paths else None
             model = build_muse_glimmer(base, vision="vision" in wanted, dflash2=dflash2,
                                        ablation=ablation, gguf=gguf, resource_overrides=overrides)
             recipe = Recipe(model)
@@ -629,7 +658,7 @@ def main(argv=None):
         if flint:
             if "gguf" not in paths or args.layers or (args.components or "text") != "text":
                 raise ValueError("Flint converts its text component from --source gguf=FILE")
-            gguf = stack.enter_context(GGUFFile(paths["gguf"]))
+            gguf = stack.enter_context(open_gguf(paths["gguf"]))
             model = build_flint(base, gguf, resource_overrides=overrides)
             recipe = Recipe(model)
             flint_sources = {"base": base, "gguf": gguf}
@@ -663,8 +692,8 @@ def main(argv=None):
                                  "vision=MMPROJ.gguf, text,dflash a DFlash drafter from --source "
                                  "dflash=DIR and text,dspark a DSpark drafter from --source "
                                  "dspark=DIR")
-            gguf = stack.enter_context(GGUFFile(paths["gguf"]))
-            mtp = stack.enter_context(GGUFFile(paths["mtp"])) if "mtp" in paths else None
+            gguf = stack.enter_context(open_gguf(paths["gguf"]))
+            mtp = stack.enter_context(open_gguf(paths["mtp"])) if "mtp" in paths else None
             vision = stack.enter_context(GGUFFile(paths["vision"])) if "vision" in paths else None
             drafters = {name: stack.enter_context(SafetensorsSource(paths[name]))
                         for name in ("dflash", "dspark") if name in paths}

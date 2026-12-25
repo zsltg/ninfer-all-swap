@@ -205,6 +205,8 @@ void install_stop_handlers() {
             sigaddset(&only, signal);
             pthread_sigmask(SIG_UNBLOCK, &only, nullptr);
             std::raise(signal);
+            // PID 1 of a container ignores a signal it has no handler for.
+            std::_Exit(128 + signal);
         }
     }).detach();
 }
@@ -541,6 +543,7 @@ int main(int argc, char** argv) {
                     save_controls.add(model_options.context_cache.hybrid.persistent_save);
                     stop_control.set_saves_prefix_cache(true);
                 }
+                model_options.suspend.where_supported = !model.needs_suspend;
                 std::vector<std::string> arguments = model_options.effective_arguments;
                 definitions.push_back(
                     ninfer::serve::ModelDefinition{.id              = model.id,

@@ -87,12 +87,15 @@ EngineOptions with_family_context_cache(EngineOptions options) {
         return options;
     }
     const char* option = nullptr;
+    const bool family_supports_suspend =
+        runtime::is_gemma4_artifact(options.artifact_path) ||
+        runtime::is_qwen4_exp_artifact(options.artifact_path);
     if (!options.grafts.empty()) {
         option = "--graft";
     } else if (options.slot_auto_save.enabled) {
         option = "--auto-save-evicted";
-    } else if (options.suspend.enabled && !runtime::is_gemma4_artifact(options.artifact_path) &&
-               !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+    } else if (options.suspend.enabled && !family_supports_suspend &&
+               !options.suspend.where_supported) {
         option = "--model-suspend";
     }
     if (option != nullptr) {
@@ -100,6 +103,7 @@ EngineOptions with_family_context_cache(EngineOptions options) {
                                     " applies to Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM "
                                     "artifacts (and Gemma 4 / Qwen4 for --model-suspend)");
     }
+    if (!family_supports_suspend) { options.suspend.enabled = false; }
     options.context_cache.mode = ContextCacheMode::Legacy;
     if (!options.context_cache.host_cache_sharing) {
         options.context_cache.host_cache_sharing = true;
@@ -281,6 +285,10 @@ EngineOptions with_family_attention(EngineOptions options) {
                                     "DeepseekV41ForCausalLM artifacts with a loop adapter, the "
                                     "LoopCD flags also to Inkling2ForCausalLM");
     }
+    if (options.first_token_expert_guard &&
+        !runtime::is_deepseek_v41_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--bos-expert-guard is for DeepSeek-V4.1-Flash-1214");
+    }
     // Only DeepSeek-V4.1's adapters have a halting head.
     if (options.loop_depth.halt_threshold &&
         !runtime::is_deepseek_v41_artifact(options.artifact_path)) {
@@ -320,17 +328,20 @@ EngineOptions with_family_attention(EngineOptions options) {
     }
     if (options.tensor_parallel_transport != TensorParallelTransport::Auto &&
         own_family_artifact(options.artifact_path) &&
-        !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+        !runtime::is_qwen4_exp_artifact(options.artifact_path) &&
+        !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
         throw std::invalid_argument(
             "--tensor-parallel-transport applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
-            "Qwen4ExpForCausalLM and Qwen4ForCausalLM artifacts");
+            "Qwen4ExpForCausalLM, Qwen4ForCausalLM and Muse Glimmer artifacts");
     }
     if (options.tensor_parallel_prompt_partials != TensorParallelPartials::Fp32 &&
         own_family_artifact(options.artifact_path) &&
-        !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+        !runtime::is_qwen4_exp_artifact(options.artifact_path) &&
+        !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
         throw std::invalid_argument(
             "--tensor-parallel-prompt-partials applies to Qwen3_5ForCausalLM, "
-            "Qwen3_5MoeForCausalLM, Qwen4ExpForCausalLM and Qwen4ForCausalLM artifacts");
+            "Qwen3_5MoeForCausalLM, Qwen4ExpForCausalLM, Qwen4ForCausalLM and Muse Glimmer "
+            "artifacts");
     }
     return options;
 }
@@ -350,27 +361,42 @@ int head_compute_capability(const EngineOptions& options) {
     return 10 * major + minor;
 }
 
+// The head device's memory holds a cache large enough for the experts drafted tokens route to when
+// the misses are read from the artifact's files.
+bool drafts_disk_experts(const EngineOptions& options,
+                         std::size_t memory = SpeculativeOptions::kAutomaticDiskDraftMemory) {
+    cudaDeviceProp properties{};
+    CUDA_CHECK(cudaGetDeviceProperties(&properties, head_device(options)));
+    return properties.totalGlobalMem >= memory;
+}
+
 // Without --spec (SpeculativeOptions::automatic), a Flash-Next artifact with host experts, or a
 // Gemma 4 one with host or disk experts, drafts with the drafter it carries: a verification
 // window's routes share the layer's missing experts, which the CPU computes while the cached ones
 // run (Flash-Next: in calls of up to 64 tokens, past eight only experts with at most eight pairs,
 // so its Engine bounds a round of several requests to 64 tokens). Flash-Next's disk experts have no
 // CPU share: a layer reads every expert its cache lacks before it runs, so a verification's drafts
-// multiply the reads. Flash-Next takes its DFlash2 drafter where the artifact carries one, which
-// drafted faster than its MTP block, else the block; over pipeline stages, where DFlash2 does not
-// run, the block. Gemma 4 26B-A4B also takes its assistant with device experts when it serves one
-// request on one device. Edge0's latent-MoE form of Flash-Next also drafts
+// multiply the reads, and four DFlash2 drafts decoded seven prompts 0.89 times as fast as none on an
+// RTX 5090 with the file in the page cache. Flash-Next takes its DFlash2 drafter where the artifact
+// carries one, which drafted faster than its MTP block, else the block; over pipeline stages, where
+// DFlash2 does not run, the block. It also drafts with device experts when it serves one request at a
+// time (GSQ-RCO Q2_0 over the same prompts: 1.46 times as fast on an RTX PRO 6000 and 1.68 on an A40,
+// the slowest prompt 1.13 and 1.16 times). Gemma 4 also takes its assistant with device weights when
+// it serves one request on one device. Edge0's latent-MoE form of Flash-Next also drafts
 // with device experts when it serves one request at a time: each layer's chain of group encoders,
 // latent experts and decoders makes a token's step cost enough that MTP's verification pays on
 // prose too (Edge0-120B-q3k on an A40: 1.28 times as fast on prose, 1.84 on code, 1.49 after a
 // 5,415-token document, 1.23 on prose over two tensor-parallel ranks), while eight requests at
-// once decoded 0.84-0.87 times as fast with drafts as without. Qwen4-35B-A3B (hidden 2048) drafts
+// once decoded 0.84-0.87 times as fast with drafts as without. With disk experts it drafts for one
+// request on a card of 40 GiB or more: on an A40 145B-NVFP4 decoded the seven prompts 1.54 times as
+// fast and 120B-q3k 1.38 times, on an RTX 5090 120B-q3k 1.08 times but prose 0.80-0.84 times
+// (docs/edge0.md#mtp-with-disk-experts). Qwen4-35B-A3B (hidden 2048) drafts
 // with its MTP block with device experts too when it serves up to kMaximumMtpRows requests on one
 // device, through the proposal head of the published artifacts: on an RTX 3090 (UD-IQ4_XS,
 // UD-IQ1_S) two drafts a round decoded 1.35-1.40 times as fast on code, 1.14-1.19 on greedy prose
 // and 1.09-1.15 on prose at the release's sampling. Both MoEs draft up to six tokens a round that
-// ends at the first draft at or below 0.9 (docs/qwen4-35b-a3b.md#mtp-with-a-confidence-floor-on-
-// one-gpu, docs/gemma4.md#decoding-speed). Under the batch gate, 1, 2, 4
+// ends at the first draft at or below 0.9 (docs/qwen4-performance.md#mtp-with-a-confidence-floor-on-
+// one-gpu, docs/gemma4.md#speculative-decoding-with-the-assistant). Under the batch gate, 1, 2, 4
 // and 8 greedy story requests at once decoded 214.2, 269.6, 359.8 and 472.5 tok/s against 170.8,
 // 250.9, 363.5 and 481.6 without drafts (UD-IQ4_XS, RTX 3090). It keeps the block where the
 // artifact also carries RadixArk's DFlash2 drafter, which on the same card and artifact (four
@@ -416,6 +442,13 @@ EngineOptions with_family_speculation(EngineOptions options) {
             "each require Muse Glimmer generation "
             "with --spec dflash2, one slot and no --adaptive-mtp");
     }
+    if (!speculative.batch_draft_tokens.empty() &&
+        (options.purpose != EnginePurpose::Generation ||
+         speculative.backend != SpeculativeBackend::DFlash2 ||
+         !runtime::is_muse_glimmer_artifact(options.artifact_path))) {
+        throw std::invalid_argument(
+            "--batch-draft-tokens requires Muse Glimmer generation with --spec dflash2");
+    }
     if (!speculative.automatic || speculative.backend != SpeculativeBackend::None ||
         options.purpose != EnginePurpose::Generation) {
         return options;
@@ -430,26 +463,31 @@ EngineOptions with_family_speculation(EngineOptions options) {
     }
     if (runtime::is_muse_glimmer_artifact(options.artifact_path)) {
         // A single request already reserves seven lookup drafts. On Volta and newer,
-        // seven DFlash2 drafts plus the anchor fit the same eight-row verification tile.
-        // Two requests share their prompt passes with the drafter and keep four drafts each. A
-        // GGUF's text model costs more a verified row up to eight rows and little more past them, so
-        // on Ampere and newer a lone request's rounds adapt between one and fifteen drafts; older
-        // cards take three. The IQ3_XXS build decoded a 4,097-token document's
+        // seven DFlash2 drafts plus the anchor fit the same eight-row verification tile. Requests
+        // that decode together share the rows of a round as the Engine plans them
+        // (SharedRoundPlanner), and plain steps run where they commit tokens faster
+        // (BatchSpeculationGate). With eight slots, one, four and eight clients that send prompt
+        // after prompt decoded chat at temperature 1 at 160, 552 and 901 tok/s together on an RTX
+        // 5090 against 97, 374 and 701 without drafts, at 99, 348 and 538 against 56, 222 and 437
+        // on an RTX 4090 and at 70, 222 and 313 against 45, 169 and 327 on an RTX 3090; code at
+        // 283, 871 and 1,327, 165, 523 and 729, and 122, 311 and 367. A GGUF's text model costs
+        // more a verified row up to eight rows and little more past them, so on Ampere and newer a
+        // lone request's rounds adapt between one and fifteen drafts; older cards take three. The
+        // IQ3_XXS build decoded a 4,097-token document's
         // summary at 309, 281 and 268 tok/s with three, four and seven drafts on an RTX 5090, 208,
         // 216 and 216 on an RTX 4090, 135, 126 and 120 on an RTX 3090, 93, 92 and 80 on a Tesla
         // V100, 14.8, 12.8 and 10.8 on a P40; a story at 217, 214 and 190, 148, 148 and 141, 99, 91
         // and 77, 69, 62 and 54, 11.2, 9.7 and 8.0; code at 250, 259 and 241, 174, 190 and 192,
         // 110, 109 and 93, 76, 73 and 63, 12.6, 11.6 and 9.1.
-        if (options.max_concurrency > 2) { return options; }
-        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
+        if (options.max_concurrency > kMaximumSpeculativeRows) { return options; }
+        if (speculative.lookup_ngram == 0) {
             speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
         }
         const artifact::Reader reader(options.artifact_path);
         const auto& components = reader.directory().components;
         if (const auto it = components.find("dflash2"); it != components.end()) {
             auto width = SpeculativeOptions::kAutomaticDFlash2Tokens;
-            if (options.max_concurrency == 1 && options.devices.size() <= 1 &&
-                !options.tensor_parallel) {
+            if (options.devices.size() <= 1 && !options.tensor_parallel) {
                 const int capability = head_compute_capability(options);
                 if (models::muse_glimmer::has_gguf_text(reader)) {
                     if (capability >= 80) {
@@ -472,7 +510,12 @@ EngineOptions with_family_speculation(EngineOptions options) {
     if (runtime::is_inkling2_artifact(options.artifact_path)) {
         // Inkling 2 drafts with the DSpark drafter its artifact carries while it serves one request
         // at a time, on one device or over its expert parallelism, a lone round's width adapting
-        // to how far the drafts survive.
+        // to how far the drafts survive. A context lookup beside it proposes the rows of tables.
+        // GSQ-RCO IQ3_S on an RTX 5090, 8,192 greedy tokens of a numbered JSON array: 650 tok/s
+        // with a lookup against 459 with device experts and 596 against 417 with host experts, the
+        // same texts. Its copies gained nothing on the drafter: a chat, an essay, code, Russian
+        // and a proof changed by -2.4 to +2.1% with device experts and -2.9 to +1.8% with host
+        // experts, a document's summary and quotes by -1.8 and +0.5%.
         if (options.max_concurrency != 1 ||
             !artifact::Reader(options.artifact_path).directory().components.contains("dspark")) {
             return options;
@@ -482,6 +525,10 @@ EngineOptions with_family_speculation(EngineOptions options) {
         speculative.mtp_policy   = MtpDraftPolicy::Adaptive;
         if (!speculative.draft_min_p) {
             speculative.draft_min_p = SpeculativeOptions::kAutomaticDSparkMinP;
+        }
+        if (speculative.lookup_ngram == 0) {
+            speculative.lookup_ngram     = SpeculativeOptions::kAutomaticLookupNgram;
+            speculative.lookup_rows_only = true;
         }
         return options;
     }
@@ -516,7 +563,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
         const bool drafted_concurrency =
             options.max_concurrency == 1 ||
             (options.expert_residency == ExpertResidency::Host &&
-             options.max_concurrency <= SpeculativeOptions::kAutomaticNanoHostDraftConcurrency);
+             options.max_concurrency <= SpeculativeOptions::kAutomaticHostDraftConcurrency);
         if (drafted_concurrency &&
             artifact::Reader(options.artifact_path).directory().components.contains("mtp")) {
             int major = 0, minor = 0;
@@ -525,12 +572,8 @@ EngineOptions with_family_speculation(EngineOptions options) {
                 CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, head));
                 CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, head));
                 if (major < 7) { return options; }
-                if (options.expert_residency == ExpertResidency::Disk) {
-                    cudaDeviceProp properties{};
-                    CUDA_CHECK(cudaGetDeviceProperties(&properties, head));
-                    if (properties.totalGlobalMem < SpeculativeOptions::kAutomaticNanoDiskDraftMemory) {
-                        return options;
-                    }
+                if (options.expert_residency == ExpertResidency::Disk && !drafts_disk_experts(options)) {
+                    return options;
                 }
             }
             speculative.backend      = SpeculativeBackend::Mtp;
@@ -547,36 +590,39 @@ EngineOptions with_family_speculation(EngineOptions options) {
         return options;
     }
     if (runtime::is_deepseek_v41_artifact(options.artifact_path)) {
-        // DeepSeek-V4.1 drafts with its DSpark drafter while it serves one request on a Volta or
-        // newer card, its experts on the device or in host memory with the CPU share. 512 tokens
-        // each of code, prose, arithmetic and a file edit, thinking off, the 1017 Coder GSQ-RCO
-        // IQ2_XXS with host experts on an RTX 3090 without its Engram table: five drafts a round
-        // kept through the first below the confidence 0.7 decoded 42.7, 37.3, 53.2 and 47.3 tok/s
-        // greedy against 36.2, 36.1, 44.6 and 35.9 without drafts, and 34.1, 35.4, 47.5 and 46.3
-        // at the release's sampling against 34.8, 37.1, 39.0 and 35.6; the drafter's own floor
-        // 0.5 decoded 42.3, 38.0, 51.8 and 47.9, then 32.2, 35.6, 43.4 and 43.7, and a context
-        // lookup of 8 tokens 35.6, 43.3, 52.8 and 41.8, then 34.7, 37.1, 40.0 and 41.5. With disk
-        // experts the drafter decoded 18.5, 16.7, 24.5 and 19.6 greedy and 15.1, 17.5, 19.6 and
-        // 18.4 sampled against 17.0, 19.8, 29.9 and 20.5, then 19.6, 22.1, 24.5 and 20.8, and
-        // copying every miss (--expert-dma-share 1) it decoded 25% slower than plain decoding on
-        // an RTX 4090 (docs/deepseek-execution.md#the-dspark-drafter): neither drafts. There an RTX
-        // PRO 6000, whose cache kept most host experts, decoded 1.55-1.6 times as fast with the
-        // floor 0.5 (0.7 not measured); device experts keep the drafter's floor.
-        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0 &&
-            options.expert_residency != ExpertResidency::Disk &&
-            options.hybrid_experts.dma_share.value_or(0.0F) < 1.0F &&
+        // DeepSeek-V4.1 drafts with its DSpark drafter on a Volta or newer card while it serves one
+        // request, or up to two with host experts that the CPU shares, or with disk experts where
+        // the card's memory holds a larger cache. The 1214 GSQ-RCO IQ1_M, 512 greedy tokens each of
+        // code, prose, arithmetic, JSON, a file edit and answers after 4,086 and 63,986 tokens,
+        // every answer the one without drafts (docs/deepseek-execution.md#drafting-by-default):
+        // with host experts an RTX 4090 decoded 1.33 times as fast in the geometric mean (1.13 at
+        // the least), an RTX 5090 1.42 (1.11) and an RTX PRO 6000 2.07 (1.49); with disk experts
+        // from the page cache the RTX PRO 6000 2.03 (1.51) and the RTX 5090 1.09 (0.94, on prose),
+        // while the RTX 4090 decoded 9.7, 9.5, 9.3 and 11.2 tok/s against 12.4, 14.1, 14.4 and 9.9.
+        // Two clients at once decoded 52.7, 96.5 and 200.4 tok/s together with host experts against
+        // 43.0, 78.7 and 134.6, and with disk experts 35.9 (RTX 5090) and 176.5 against 35.3 and
+        // 130.9. The Core picks the confidence a draft must reach (dspark_confidence_floor).
+        const bool shared_misses =
+            options.expert_residency == ExpertResidency::Host
+                ? options.hybrid_experts.dma_share.value_or(0.0F) < 1.0F
+                : options.expert_residency == ExpertResidency::Device ||
+                      drafts_disk_experts(options);
+        const std::uint32_t requests = options.expert_residency == ExpertResidency::Device
+                                           ? 1U
+                                           : SpeculativeOptions::kAutomaticHostDraftConcurrency;
+        if (options.max_concurrency <= requests && shared_misses &&
             head_compute_capability(options) >= 70 &&
             artifact::Reader(options.artifact_path).directory().components.contains("dspark")) {
             speculative.backend = SpeculativeBackend::DSpark;
-            if (options.expert_residency == ExpertResidency::Host) {
-                speculative.draft_confidence = SpeculativeOptions::kAutomaticDSparkHostConfidence;
-            }
         }
         return options;
     }
     if (!own_family_artifact(options.artifact_path)) {
-        // A Qwen3.5-core artifact drafts while it serves one request on one Volta or newer device,
-        // with the copy proposals --spec mtp and dflash2 give. 512 tokens each of code, prose,
+        // A Qwen3.5-core artifact drafts on one Volta or newer device with up to
+        // kMaximumSpeculativeRows slots, with the copy proposals --spec mtp and dflash2 give. With
+        // several slots it drafts with the MTP block, whose rounds of several requests stay ahead
+        // of plain steps up to eight clients (docs/performance-qwen.md, "Drafts with several
+        // slots"); the choice below is for one slot. 512 tokens each of code, prose,
         // arithmetic and a file edit, thinking off, on an RTX 3090 at its stock 350 W: the 27B
         // GSQ-RCO IQ3_S decoded 139.0, 134.8, 165.7 and 171.4 tok/s greedy with five DFlash2
         // drafts against 59.8 each without drafts, 128.3, 103.0, 138.8 and 162.2 with three MTP
@@ -601,7 +647,11 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // 327.2, 358.6 and 399.1 sampled against 191.6-192.7; with disk experts, the file in the
         // page cache, 184.2, 294.1, 334.6 and 401.7, then 182.2, 305.2, 346.0 and 386.4 against
         // 190.1-192.0.
-        const int capability = options.max_concurrency == 1 && options.devices.size() <= 1
+        const bool single = options.max_concurrency == 1;
+        // --max-concurrency auto fits as many requests as the memory holds, which drafts would lower.
+        if (!single && options.max_concurrency_auto) { return options; }
+        const int capability = options.max_concurrency <= kMaximumSpeculativeRows &&
+                                       options.devices.size() <= 1
                                    ? head_compute_capability(options)
                                    : 0;
         if (capability < 70) { return options; }
@@ -618,7 +668,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
                                          models::qwen3_5::kOfficialVocabularyRows;
         const bool volta =
             capability < 75 && !models::qwen3_5::stored_as_gguf(reader, "text/layers/0/mlp/down");
-        if (dense && official_vocabulary && (volta || capability >= 80) &&
+        if (single && dense && official_vocabulary && (volta || capability >= 80) &&
             components.contains("dflash2")) {
             speculative.backend      = SpeculativeBackend::DFlash2;
             speculative.draft_tokens = volta ? SpeculativeOptions::kAutomaticVoltaDenseDFlash2Tokens
@@ -626,6 +676,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
         } else if (components.contains("mtp")) {
             speculative.backend      = SpeculativeBackend::Mtp;
             speculative.draft_tokens = SpeculativeOptions::kAutomaticDraftTokens;
+            // A round of several requests drafts one to three tokens a request, whichever commits
+            // tokens fastest.
+            if (!single) { speculative.mtp_policy = MtpDraftPolicy::Adaptive; }
         } else {
             return options;
         }
@@ -639,21 +692,40 @@ EngineOptions with_family_speculation(EngineOptions options) {
     const auto& components = reader.directory().components;
     const auto& text  = components.at("text").config;
     const bool latent = flash_next && text.contains("latent_moe");
-    const bool a3b    = flash_next && !latent && text.contains("num_experts") &&
-                     text.value("hidden_size", std::int64_t{0}) == 2048;
-    const bool gemma_moe = !flash_next && text.value("enable_moe_block", false);
-    const bool single = options.max_concurrency == 1 && options.devices.size() <= 1;
+    const bool moe    = flash_next && !latent && text.contains("num_experts");
+    const bool a3b    = moe && text.value("hidden_size", std::int64_t{0}) == 2048;
+    const bool gemma_moe   = !flash_next && text.value("enable_moe_block", false);
+    const bool gemma_dense = !flash_next && !gemma_moe;
+    const bool lone        = options.max_concurrency == 1;
+    const bool single      = lone && options.devices.size() <= 1;
     // Qwen4-35B-A3B drafts with up to kMaximumMtpRows requests on one device: the Engine's batch
     // gate runs plain steps for the counts of requests whose plain steps commit faster.
-    const bool few = options.max_concurrency <= kMaximumMtpRows && options.devices.size() <= 1;
+    const bool few    = options.max_concurrency <= kMaximumMtpRows && options.devices.size() <= 1;
+    const bool stages = options.devices.size() > 1 && !options.tensor_parallel;
+    // Qwen3.8-Flash-Next with device experts takes either drafter on one device, and over tensor
+    // parallelism DFlash2 alone: the MTP block's answers there differed from those without drafts.
+    const bool flash =
+        moe && !a3b && lone && (single || (!stages && components.contains("dflash2")));
     const bool device_drafts =
-        (single && gemma_moe) || (few && a3b) || (latent && options.max_concurrency == 1);
+        (single && (gemma_moe || gemma_dense)) || (few && a3b) || (lone && latent) || flash;
     const bool device = options.expert_residency == ExpertResidency::Device;
+    const bool disk   = options.expert_residency == ExpertResidency::Disk;
     if ((device && !device_drafts) ||
-        (flash_next && options.expert_residency == ExpertResidency::Disk)) {
+        (flash_next && disk &&
+         !(single && latent &&
+           drafts_disk_experts(options, SpeculativeOptions::kAutomaticLatentDiskDraftMemory)))) {
         return options;
     }
-    const bool stages = options.devices.size() > 1 && !options.tensor_parallel;
+    // Beside Qwen3.8-Flash-Next's drafter a context lookup proposes the rows of tables alone, for
+    // one request on one device. The GSQ-RCO Q2_0 with host experts on an RTX 5090 decoded 7,230
+    // greedy tokens of a numbered JSON array at 602 tok/s with a lookup against 486, the same text;
+    // its copies helped an essay by 3.7% and lost 10.6% on a proof that repeats its terms.
+    const auto table_rows = [&] {
+        if (single && !latent && speculative.lookup_ngram == 0) {
+            speculative.lookup_ngram     = SpeculativeOptions::kAutomaticLookupNgram;
+            speculative.lookup_rows_only = true;
+        }
+    };
     // The block drafter keeps a slot for every request; past kMaximumSpeculativeRows requests MTP
     // drafts instead. Qwen4-35B-A3B keeps its MTP block beside RadixArk's drafter.
     if (flash_next && !a3b && !stages && components.contains("dflash2") &&
@@ -665,7 +737,29 @@ EngineOptions with_family_speculation(EngineOptions options) {
         if (!speculative.draft_min_p) {
             speculative.draft_min_p = SpeculativeOptions::kAutomaticDFlash2MinP;
         }
+        table_rows();
         return options;
+    }
+    // Gemma 4 31B drafts with its assistant, or with the DSpark drafter of an artifact that carries
+    // block drafters in the assistant's place: up to seven tokens a round that ends at the first
+    // draft at or below 0.7, over seven greedy prompts (docs/gemma4.md#drafting-by-default) 2.54,
+    // 3.03 and 2.73 times as fast as without drafts on an A40, an RTX 4090 and an RTX 5090, and
+    // 1.02, 1.18 and 1.11 times as fast as three drafts every round (1.05 on a Tesla P40). On Volta
+    // and Turing three drafts lead by 3% with the assistant and by 8% with DSpark.
+    const auto dense_drafts = [&](SpeculativeBackend backend) {
+        const bool wide          = head_compute_capability(options) / 10 != 7;
+        speculative.backend      = backend;
+        speculative.draft_tokens = wide ? SpeculativeOptions::kAutomaticDenseGemmaDraftTokens
+                                        : SpeculativeOptions::kAutomaticDraftTokens;
+        if (wide && !speculative.draft_min_p) {
+            speculative.draft_min_p = SpeculativeOptions::kAutomaticDenseGemmaDraftMinP;
+        }
+        return options;
+    };
+    if (gemma_dense) {
+        return components.contains("mtp")      ? dense_drafts(SpeculativeBackend::Mtp)
+               : components.contains("dspark") ? dense_drafts(SpeculativeBackend::DSpark)
+                                               : options;
     }
     if (!components.contains("mtp")) { return options; }
     speculative.backend      = SpeculativeBackend::Mtp;
@@ -675,7 +769,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
     const bool long_chain    = a3b || gemma_moe;
     speculative.draft_tokens = long_chain ? SpeculativeOptions::kAutomaticLongDraftTokens
                                           : SpeculativeOptions::kAutomaticDraftTokens;
-    if ((flash_next || long_chain) && !speculative.draft_min_p) {
+    if (!speculative.draft_min_p) {
         speculative.draft_min_p = long_chain ? SpeculativeOptions::kAutomaticLongDraftMinP
                                              : SpeculativeOptions::kAutomaticDraftMinP;
     }
@@ -688,6 +782,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
     if (lookup && speculative.lookup_ngram == 0) {
         speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
     }
+    if (flash_next && !a3b) { table_rows(); }
     return options;
 }
 
@@ -1343,7 +1438,7 @@ public:
         }
         if (options.expert_placement != ExpertPlacement::Contiguous) {
             throw std::invalid_argument("--expert-placement applies to the device experts of "
-                                        "Gemma 4, Flint, Hy4-Flash and Inkling 2");
+                                        "Gemma 4, Flint, Hy4-Flash, Inkling 2 and Mistral 5");
         }
         if (runtime::is_deepseek_v41_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "DeepSeek-V4.1-Flash", kMaximumConcurrency);

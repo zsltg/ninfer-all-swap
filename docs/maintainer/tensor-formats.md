@@ -66,7 +66,10 @@ binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggm
 |---|---:|---:|---:|---:|
 | `gguf_q8_0` | 8 | 32 | 34 | 8.50 |
 | `gguf_q4_0` | 2 | 32 | 18 | 4.50 |
+| `gguf_q4_1` | 3 | 32 | 20 | 5.00 |
 | `gguf_q5_0` | 6 | 32 | 22 | 5.50 |
+| `gguf_q5_1` | 7 | 32 | 24 | 6.00 |
+| `gguf_q1_0` | 41 | 128 | 18 | 1.125 |
 | `gguf_q2_0` | 42 | 64 | 18 | 2.25 |
 | `gguf_q2_k` | 10 | 256 | 84 | 2.625 |
 | `gguf_q3_k` | 11 | 256 | 110 | 3.4375 |
@@ -85,6 +88,23 @@ binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggm
 | `gguf_mxfp4` | 39 | 32 | 17 | 4.25 |
 | `gguf_nvfp4` | 40 | 64 | 36 | 4.50 |
 | `gguf_ptq1_0` | 143 | 128 | 28 | 1.75 |
+| `gguf_tq2_t` | 144 | 128 | 34 | 2.125 |
+| `gguf_tqk6` | 145 | 128 | 26 | 1.625 |
+| `gguf_tqk7` | 146 | 128 | 30 | 1.875 |
+| `gguf_tqp5` | 147 | 128 | 42 | 2.625 |
+| `gguf_tqp6` | 148 | 128 | 50 | 3.125 |
+| `gguf_tqp7` | 149 | 128 | 58 | 3.625 |
+
+`gguf_q1_0` values are the scale or its negative; `gguf_q4_1` and `gguf_q5_1` values are an unsigned
+code times the first binary16 word plus the second.
+
+The last six are the trellis blocks of [Agention's llama.cpp](https://gitlab.com/agentionai-group/llama.cpp),
+stored for routed experts only: a binary16 scale `d`, then a circular bit stream of 32 steps of four
+values (`tq2_t`, `tqk6`, `tqk7`) or 64 of two. A step's state is 15 bits of the stream, its own and
+those of the steps before it; the high bits of the state times `0x9e3779b1` pick one of 2,048 points,
+two values each, and the next bits the step's second point. A value is `d` times an int8 coordinate
+times `3.984375 / 127`: Agention's CUDA kernels multiply by the same int8 codebook, which is its
+binary16 codebook rounded to one scale (relative RMS difference 0.0085).
 
 Each name fixes a code and scale contract. The format registry is implemented in
 [`tools/artifact/formats.py`](../../tools/artifact/formats.py) and
@@ -167,10 +187,12 @@ among other things:
 
 One format may have more than one deliberately supported layout, but every layout must decode to
 exactly the same direct words or logical codes and scales. The currently registered layouts are
-`contiguous_le_v1` for direct words, `row_split_k128_v1` for grouped signed-integer formats, and
-`block_scale_k16_m128x4_v1` for `nvfp4`, and `row_scale_v1` for
-`fp8_e4m3fn_row_bf16`. Their byte order, plane packing, padding, swizzle, divisor placement, and
-alignment rules belong to the layout registry, not to these nine numeric formats.
+`contiguous_le_v1` for direct words, `row_split_k128_v1` for grouped integer formats and `mxfp8`,
+`block_scale_k16_m128x4_v1` for `nvfp4`, `row_scale_v1` for `fp8_e4m3fn_row_bf16`,
+`row_interleaved_v1` for `fp8_e4m3fn_row_fp16`, `gguf_blocks_v1` for the `gguf_*` formats,
+`row_blocks_v1` for `bf16_c12_*` and `fractional_q4_*`, and `column_tiles_m64_v1` for `gguf_mxfp4`.
+Their byte order, plane packing, padding, swizzle, divisor placement, and
+alignment rules belong to the layout registry, not to these numeric formats.
 
 ### 2.7 Compute profile and kernel support
 

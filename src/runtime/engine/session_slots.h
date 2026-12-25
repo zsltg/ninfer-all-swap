@@ -152,6 +152,20 @@ template <class Impl>
     return tokens;
 }
 
+// The KV pages the slots' sequences hold (RuntimeStats::device_main_kv_occupied_pages), those
+// granted and not yet written included; 0 where the sequences keep caches of their own. On the
+// worker.
+template <class Impl>
+[[nodiscard]] std::uint32_t device_kv_pages(const Impl& impl) {
+    const auto& executor = *impl.instance.executor;
+    if (!executor.paged_kv()) { return 0; }
+    std::uint32_t pages = 0;
+    for (std::size_t s = 0; s < impl.slots.size(); ++s) {
+        pages += executor.held_pages(static_cast<std::uint32_t>(s));
+    }
+    return pages;
+}
+
 // The positions the slots' device KV holds (MemorySummary::kv_capacity): each sequence keeps a
 // cache of its own for max_context positions, or the sequences share fewer.
 template <class Impl>
@@ -231,6 +245,7 @@ SessionSlotRecord save_slot_record(Impl& impl, std::uint32_t slot, std::string_v
     if constexpr (requires { impl.state_identity(slot, nullptr); }) {
         identity = impl.state_identity(slot, nullptr);
     }
+    const std::uint64_t refused = impl.store.copies_refused();
     (void)impl.store.put(
         held.fed, media, PrefixReusePath::PrivateEndpoint, executor.position(slot),
         impl.lineages[slot],
@@ -238,6 +253,10 @@ SessionSlotRecord save_slot_record(Impl& impl, std::uint32_t slot, std::string_v
             return executor.save_image(slot, nullptr, pages, page_bytes, first);
         },
         ImageAdmission::Required, identity);
+    if (impl.store.copies_refused() != refused && !impl.store.index(held.fed, media, identity)) {
+        throw RequestError(RequestErrorKind::Unavailable,
+                           "the driver had no memory for the copy of the session, save it again");
+    }
     SessionSlotRecord out;
     const auto& anchor = held.anchor;
     if (!anchor.empty() && anchor.size() < held.fed.size() &&

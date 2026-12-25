@@ -86,6 +86,12 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
         case GGML_TYPE_Q5_K:
             return MMQ_Q8_1_DS_LAYOUT_DS4;
         case GGML_TYPE_Q6_K:
+        case GGML_TYPE_TQ2_T:
+        case GGML_TYPE_TQK6:
+        case GGML_TYPE_TQK7:
+        case GGML_TYPE_TQP5:
+        case GGML_TYPE_TQP6:
+        case GGML_TYPE_TQP7:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
@@ -418,6 +424,12 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
         case GGML_TYPE_Q5_K:    return MMQ_DP4A_TXS_Q5_K;
         case GGML_TYPE_Q6_K:    return MMQ_DP4A_TXS_Q6_K;
         case GGML_TYPE_IQ2_XXS: return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_TQ2_T:   return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_TQK6:    return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_TQK7:    return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_TQP5:    return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_TQP6:    return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_TQP7:    return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ2_XS:  return MMQ_DP4A_TXS_Q8_0_16;
         case GGML_TYPE_IQ2_S:   return MMQ_DP4A_TXS_Q8_0_16;
         case GGML_TYPE_IQ3_XXS: return MMQ_DP4A_TXS_Q8_0;
@@ -466,6 +478,13 @@ static constexpr __host__ __device__ int ggml_cuda_mmq_grid_bytes(
         case GGML_TYPE_IQ1_M:   return global ? 0 : 2048*4;
         case GGML_TYPE_IQ2_XXS: return 256*8;
         case GGML_TYPE_IQ2_XS:  return global ? 0 : 512*8;
+        case GGML_TYPE_TQ2_T:
+        case GGML_TYPE_TQK6:
+        case GGML_TYPE_TQK7:
+        case GGML_TYPE_TQP5:
+        case GGML_TYPE_TQP6:
+        case GGML_TYPE_TQP7:
+            return global ? 0 : TQ_LUT_POINTS*2;
         case GGML_TYPE_IQ2_S:   return global ? 0 : 1024*8;
         case GGML_TYPE_IQ3_XXS: return 256*4;
         case GGML_TYPE_IQ3_S:   return 512*4;
@@ -482,6 +501,21 @@ static constexpr __device__ int ggml_cuda_mmq_grid_bytes(const ggml_type type, c
 }
 
 // ------------------------------------------------------------
+
+// NInfer: whether Q6_K's tiles of J columns store each scale once, load two weight fragments at a time and, up to 64
+// columns, stage their activations (ggml_cuda_mmq_async_y_only). The values are the same; Blackwell's tiles of up to 64
+// columns keep the older form, against which an RTX 5090 lost up to 4 %.
+static constexpr __host__ __device__ bool ggml_cuda_mmq_q6_K_lean(const int J, const int arch) {
+    return J > 64 || arch < GGML_CUDA_CC_BLACKWELL;
+}
+
+static constexpr __device__ bool ggml_cuda_mmq_q6_K_lean(const int J) {
+#if defined(__CUDA_ARCH__)
+    return ggml_cuda_mmq_q6_K_lean(J, __CUDA_ARCH__);
+#else
+    return ggml_cuda_mmq_q6_K_lean(J, 0);
+#endif
+}
 
 #include "mmq-load-tiles.cuh"
 #include "mmq-vec-dot.cuh"
@@ -697,6 +731,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                     ggml_cuda_mmq_load_tiles_direct<type, J, fallback>,
                     ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a<type, J, fallback>,
                     ggml_cuda_mmq_write_back_dp4a<type, J, fallback>);
+            case GGML_TYPE_TQ2_T:
+            case GGML_TYPE_TQK6:
+            case GGML_TYPE_TQK7:
+            case GGML_TYPE_TQP5:
+            case GGML_TYPE_TQP6:
+            case GGML_TYPE_TQP7:
             case GGML_TYPE_IQ2_XXS:
                 return ggml_cuda_mmq_util_funcs(
                     VDR_IQ2_XXS_Q8_1_MMQ,
@@ -879,6 +919,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 ggml_cuda_mmq_load_tiles_direct<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+        case GGML_TYPE_TQ2_T:
+        case GGML_TYPE_TQK6:
+        case GGML_TYPE_TQK7:
+        case GGML_TYPE_TQP5:
+        case GGML_TYPE_TQP6:
+        case GGML_TYPE_TQP7:
         case GGML_TYPE_IQ2_XXS:
             return ggml_cuda_mmq_util_funcs(
                 -1,
@@ -959,15 +1005,24 @@ static constexpr __device__ ggml_cuda_mmq_vec_dot_t ggml_cuda_mmq_get_vec_dot() 
 static constexpr __host__ __device__ bool ggml_cuda_mmq_shares_scales(const ggml_type type) {
     switch (type) {
         case GGML_TYPE_PTQ1_0:
+        case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_TQ2_T:
+        case GGML_TYPE_TQK6:
+        case GGML_TYPE_TQK7:
+        case GGML_TYPE_TQP5:
+        case GGML_TYPE_TQP6:
+        case GGML_TYPE_TQP7:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
@@ -992,6 +1047,8 @@ static constexpr __device__ ggml_cuda_mmq_vec_dot_t ggml_cuda_mmq_get_shared_vec
     switch (type) {
         case GGML_TYPE_Q4_0:
             return ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_DS4, true>;
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_IQ1_S:
@@ -1035,6 +1092,8 @@ static constexpr __host__ __device__ int ggml_cuda_mmq_async_row_bytes(const ggm
         case GGML_TYPE_PTQ1_0: return 2 * 28;
         case GGML_TYPE_Q4_0:   return 8 * 18;
         case GGML_TYPE_Q5_0:   return 8 * 22;
+        case GGML_TYPE_Q4_1:   return 8 * 20;
+        case GGML_TYPE_Q5_1:   return 8 * 24;
         case GGML_TYPE_Q8_0:   return 8 * 34;
         case GGML_TYPE_IQ1_M:  return 56;
         case GGML_TYPE_IQ4_XS: return 136;
@@ -1061,6 +1120,14 @@ static constexpr __host__ __device__ bool ggml_cuda_mmq_async_word_supported(con
 static constexpr __host__ __device__ bool ggml_cuda_mmq_async_tiles_supported(
         const ggml_type type, const int J, const bool fallback) {
     return ggml_cuda_mmq_async_row_bytes(type) != 0 && J % 16 == 0 && J <= 128 && !fallback;
+}
+
+// NInfer: Q6_K's blocks of 210 bytes start on 2 bytes, so cp.async cannot stage its weights; the loop stages the
+// activation tiles alone. At J = 128 that gained 1 to 3 % in products of more than 128 columns on an RTX 3060, 3090
+// and 4090 and lost as much at 65 to 128, and up to 3 % at 65 to 256 on an RTX 5090.
+static constexpr __host__ __device__ bool ggml_cuda_mmq_async_y_only(
+        const ggml_type type, const int J, const bool fallback, const int arch) {
+    return type == GGML_TYPE_Q6_K && J % 16 == 0 && J <= 64 && !fallback && ggml_cuda_mmq_q6_K_lean(J, arch);
 }
 
 static __host__ bool ggml_cuda_mmq_async_tiles_available(const int cc) {
@@ -1209,6 +1276,29 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
             ggml_cuda_mmq_stage_tile_y<J, nwarps * warp_size>(tile_y, y + ncols_y * (kb0_next * qk / ne_block) * sz);
             vec_dot(tile_x, tile_y_next, sum, MMQ_TILE_NE_K, j_max);
             cp_async_wait_all();
+            __syncthreads();
+        }
+    } else if constexpr (ggml_cuda_mmq_async_y_only(type, J, fallback, __CUDA_ARCH__)) { // NInfer
+        int * tile_y_next = tile_x + ggml_cuda_mmq_get_tile_x_ints<type, J, fallback, prec_src1>() + ggml_cuda_mmq_grid_bytes(type, J, experts)/int(sizeof(int));
+
+        if (kb0_start < kb0_stop) {
+            ggml_cuda_mmq_stage_tile_y<J, nwarps * warp_size>(tile_y, y + ncols_y * (kb0_start * qk / ne_block) * sz);
+        }
+        for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+            load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+            cp_async_wait_all();
+            __syncthreads();
+
+            ggml_cuda_mmq_stage_tile_y<J, nwarps * warp_size>(tile_y_next, y + ncols_y * ((kb0 * qk / ne_block) * sz + sz));
+            vec_dot(tile_x, tile_y, sum, 0, j_max);
+            cp_async_wait_all();
+            __syncthreads();
+
+            const int kb0_next = kb0 + blocks_per_iter;
+            if (kb0_next < kb0_stop) {
+                ggml_cuda_mmq_stage_tile_y<J, nwarps * warp_size>(tile_y, y + ncols_y * (kb0_next * qk / ne_block) * sz);
+            }
+            vec_dot(tile_x, tile_y_next, sum, MMQ_TILE_NE_K, j_max);
             __syncthreads();
         }
     } else
@@ -1771,7 +1861,9 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
     const size_t nbs_y_padded = GGML_PAD(nbs_y, config.nthreads*sizeof(int));
     const size_t nbs_async = async_tiles && ggml_cuda_mmq_async_tiles_supported(config.type, config.J, config.fallback) ?
-        nbs_y_padded + size_t(config.I)*ggml_cuda_mmq_async_row_bytes(config.type) : 0;
+        nbs_y_padded + size_t(config.I)*ggml_cuda_mmq_async_row_bytes(config.type) :
+        (!async_tiles && ggml_cuda_mmq_async_tiles_available(cc) &&
+         ggml_cuda_mmq_async_y_only(config.type, config.J, config.fallback, ggml_cuda_highest_compiled_arch(cc)) ? nbs_y_padded : 0);
     return nbs_ids + GGML_PAD(nbs_x, 8) + nbs_y_padded + grid + nbs_async;
 }
 

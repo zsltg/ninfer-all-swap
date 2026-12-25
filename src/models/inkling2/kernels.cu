@@ -10,6 +10,7 @@
 #include "ops/common/device_tier.h"
 #include "ops/common/f32_tile_gemm.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/common/route_order.cuh"
 #include "ops/common/route_rank.cuh"
 #include "ops/linear/gguf/matrix_activation.cuh"
 #include "ops/linear/gguf/q8_1_value.cuh"
@@ -2564,7 +2565,8 @@ __global__ void route_kernel(RouteArgs a) {
     const float logit = e < a.experts ? a.logits[std::int64_t(t) * a.experts + e] : 0.0f;
     const float p     = sigmoidf(logit);
     const float selection =
-        e < a.experts ? p + a.bias[e] + expert_route_bonus(a.held, e) : -INFINITY;
+        e < a.experts ? ops::route_order(p + a.bias[e] + expert_route_bonus(a.held, e))
+                      : -INFINITY;
     // Ranked among each warp's best top_k (ops/common/route_rank.cuh).
     const int in_warp = ops::warp_route_rank(selection);
     if (in_warp < a.top_k) {
@@ -2614,7 +2616,8 @@ __global__ void __launch_bounds__(kSortedRouteRows * kSortedRouteExperts)
     const bool expert = e < a.experts;
     const float logit = expert ? a.logits[std::int64_t(t) * a.experts + e] : 0.0f;
     const float p     = sigmoidf(logit);
-    const float selection = expert ? p + a.bias[e] + expert_route_bonus(a.held, e) : -INFINITY;
+    const float selection =
+        expert ? ops::route_order(p + a.bias[e] + expert_route_bonus(a.held, e)) : -INFINITY;
     // Row t's top_k ranked among each of its warps' best top_k (ops/common/route_rank.cuh).
     const int in_warp = ops::warp_route_rank(selection);
     if (in_warp < a.top_k) {
@@ -2747,17 +2750,6 @@ struct SituMiddle {
                            one(g.w, u.w, s));
     }
 };
-
-// Block (row, part): FP32 values [256 part, 256 part + 256) of table row ids[row].
-__global__ void bf16_rows_f32_kernel(const __nv_bfloat16* __restrict__ table, int k,
-                                     const std::int32_t* __restrict__ ids, float* __restrict__ out,
-                                     std::int64_t out_stride) {
-    ninfer::pdl::arch_enter_glue();
-    const int i = int(blockIdx.y) * blockDim.x + int(threadIdx.x);
-    if (i >= k) { return; }
-    const std::int64_t r = blockIdx.x;
-    out[r * out_stride + i] = __bfloat162float(table[std::int64_t(ids[r]) * k + i]);
-}
 
 __global__ void softcap_kernel(const float* in, __nv_bfloat16* out, std::int64_t n, float cap) {
     ninfer::pdl::arch_enter_glue();
@@ -3725,14 +3717,6 @@ void situ_matrix(const float* gu, std::int64_t stride, int pairs, int width,
     ops::gguf::quantize_moe_glu_activation(
         plan, routing, pairs, SituMiddle{gu, stride, width, pair_scale, gate_cap, up_cap}, out,
         stream);
-}
-
-void bf16_rows_f32(const __nv_bfloat16* table, int k, const std::int32_t* ids, int rows,
-                   float* out, std::int64_t out_stride, cudaStream_t stream) {
-    if (rows <= 0) { return; }
-    ninfer::pdl::launch_arch(dim3(unsigned(rows), blocks_for(k, 256)), 256, 0, stream,
-                             bf16_rows_f32_kernel, table, k, ids, out, out_stride);
-    check_launch("bf16_rows_f32");
 }
 
 void softcap_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, float cap,

@@ -43,7 +43,8 @@ records prefixed `media |`: FFmpeg errors are warnings and everything milder is 
   > answer.txt 2> run.log
 ```
 
-`--chat-template FILE` overrides the artifact's built-in template with a local Jinja file.
+`--chat-template FILE` overrides the artifact's built-in template with a local Jinja file. The template
+must write the images and videos of a message in the order of the input: placeholders bind by position.
 Changes to the file take effect after restarting NInfer:
 
 ```bash
@@ -98,7 +99,9 @@ budget` when it differs from the requested one, and nothing extra when the budge
 exact rule is in [Chat Completions](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions).
 
 Normal output sends the inserted guidance to stderr as reasoning. `--print-token-ids` includes the
-inserted IDs, while `--raw-output` preserves the raw control representation.
+inserted IDs, while `--raw-output` preserves the raw control representation. Gemma 4, Flint,
+Inkling 2, Muse Glimmer and Mistral 5 Nano open their reasoning themselves, which raw output does
+not follow: there `--raw-output` refuses `--thinking-budget` and `--reasoning-loop`.
 
 For example, this allows at most 512 model-origin thinking tokens while retaining enough total
 output capacity for the inserted suffix and the answer:
@@ -119,13 +122,9 @@ output capacity for the inserted suffix and the answer:
 GPU residency is frozen when the Engine starts
 (`ninfer-serve MODEL --memory-plan` [prints it](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan) without reading the weights):
 
-- no `--spec` omits MTP/DFlash/DFlash2 weights and state and the optimized proposal head, except
-  where the Engine chooses a drafter (Qwen3.8-Flash-Next and Gemma 4 with host experts,
-  Qwen4-35B-A3B also with device experts, Mistral 5 Nano with device experts, with host experts
-  from Volta on and with disk experts on such cards of at least 30 GiB, Qwen3.8-27B,
-  Qwen3.6-35B-A3B and DeepSeek-V4.1 serving one request on one Volta or newer card, [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafting)
-  serving up to two requests with 7 drafts on one Volta or newer GPU at concurrency 1,
-  4 otherwise). See `--spec` below.
+- no `--spec` omits a drafter's weights and state and the optimized proposal head, except where the
+  Engine chooses a drafter by the model, the experts' place and the number of requests: the default of
+  [`--spec`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--spec) lists every rule;
 - `--spec mtp`, `--spec dflash` (35B-A3B), and `--spec dflash2` (Qwen3.8-27B, Qwen3.6-35B-A3B,
   Qwen3.8-Flash-Next, Qwen4-35B-A3B, Muse Glimmer) load only the selected speculative backend;
 - `--spec dspine --draft-model PATH` loads that drafter artifact on the device of the model's head
@@ -202,9 +201,13 @@ Message content may be a string or an ordered array containing:
 | video / video_url | `video` or `video_url` | local path, HTTP(S) URL, or base64 data URI |
 
 `image_url` and `video_url` may be strings or objects containing a string `url`. The decoded
-formats are listed in [media formats](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-formats). Assistant
-history may include `reasoning_content` and `tool_calls`; a tool result uses role `tool` and
-`tool_call_id`.
+formats are listed in [media formats](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-formats).
+
+Assistant history may include `reasoning_content` and `tool_calls`; a tool result uses role `tool`
+and `tool_call_id`. The results of parallel tool calls enter the template in the order of the calls,
+as on [Chat Completions](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions).
+If one of them cannot be matched to a call of its own, all keep the file's order. Calls without an ID
+and the results without one that follow them are paired in order.
 
 See [`examples/cli/`](https://iamwavecut.github.io/ninfer-all/examples/cli/) for committed text, image, video, mixed-media, thinking,
 long-decode, and long-context inputs.

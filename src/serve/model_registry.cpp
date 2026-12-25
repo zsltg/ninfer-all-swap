@@ -844,6 +844,8 @@ ModelReleaseResult ModelRegistry::release_slot_nonblocking_locked(std::unique_lo
                 }
                 return {.model   = model,
                         .outcome = hold ? ModelReleaseOutcome::Held : ModelReleaseOutcome::Sleeping};
+            } catch (const ModelBusy&) {
+                return {.model = model, .outcome = ModelReleaseOutcome::Busy};
             } catch (const ninfer::RequestError& error) {
                 if (error.kind() == ninfer::RequestErrorKind::Overloaded) {
                     return {.model = model, .outcome = ModelReleaseOutcome::Busy};
@@ -1297,6 +1299,19 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                     bool fallback_to_unload = false;
                     try {
                         ok = put_to_sleep_locked(lock, *victim, false, "count_limit");
+                    } catch (const ModelBusy&) {
+                        eviction_owner_.reset();
+                        changed_.notify_all();
+                        const auto retry =
+                            std::min(deadline, Clock::now() + std::chrono::milliseconds(50));
+                        changed_.wait_until(lock, retry);
+                        check_aborted();
+                        if (Clock::now() >= deadline) {
+                            throw ModelRoomTimeout(
+                                "timed out waiting for room to load model '" +
+                                models_[keep].definition.id + "'");
+                        }
+                        continue;
                     } catch (const ninfer::RequestError& error) {
                         eviction_owner_.reset();
                         changed_.notify_all();
@@ -1825,6 +1840,19 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                     bool fallback_to_unload = false;
                     try {
                         ok = put_to_sleep_locked(lock, *victim, false, why);
+                    } catch (const ModelBusy&) {
+                        eviction_owner_.reset();
+                        changed_.notify_all();
+                        const auto retry =
+                            std::min(deadline, Clock::now() + std::chrono::milliseconds(50));
+                        changed_.wait_until(lock, retry);
+                        check_aborted();
+                        if (Clock::now() >= deadline) {
+                            throw ModelRoomTimeout(
+                                "timed out waiting for room to load model '" +
+                                models_[keep].definition.id + "'");
+                        }
+                        continue;
                     } catch (const ninfer::RequestError& error) {
                         eviction_owner_.reset();
                         changed_.notify_all();
@@ -2810,6 +2838,8 @@ void ModelRegistry::sleep(std::string_view model, bool hold, bool wait) {
                     throw ModelLoadFailed("the server is stopping");
                 }
                 return;
+            } catch (const ModelBusy&) {
+                throw;
             } catch (const ninfer::RequestError& error) {
                 if (error.kind() == ninfer::RequestErrorKind::Overloaded) {
                     throw ModelBusy(error.what());
@@ -2862,7 +2892,8 @@ ModelStatusSnapshot ModelRegistry::snapshot_locked(const Slot& slot) const {
                                .loading_progress     = std::move(loading_progress),
                                .last_load_seconds    = slot.last_load_seconds,
                                .last_evict_seconds   = slot.last_evict_seconds,
-                               .last_eviction_reason = slot.last_eviction_reason};
+                               .last_eviction_reason = slot.last_eviction_reason,
+                               .max_context          = slot.definition.options.max_context};
 }
 
 std::vector<ModelStatusSnapshot> ModelRegistry::status() const {

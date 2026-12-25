@@ -117,7 +117,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     // A context lookup's drafts a round: a verification takes at most eight rows, the anchor and
     // seven drafts; three by default, as on the other families with experts in many layers whose
     // wider default is unmeasured.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+    const runtime::LookupWidths lookups = runtime::lookup_widths(
         speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "Hy4-Flash");
     if (speculative.draft_tokens != 0) {
         throw std::invalid_argument("Hy4-Flash has no drafter for --draft-tokens; a context "
@@ -239,10 +239,11 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     auto instance = std::make_unique<Hy4FlashInstance>(Hy4FlashInstance{
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
-            model->resources(), {.chat_template_path = options.chat_template_path,
-                                 .architecture       = models::Architecture::Hy4Flash,
-                                 .vision_enabled     = false,
-                                 .max_context        = options.max_context}),
+            model->resources(), {.chat_template_path      = options.chat_template_path,
+                                 .architecture            = models::Architecture::Hy4Flash,
+                                 .vision_enabled          = false,
+                                 .max_context             = options.max_context,
+                                 .thinking_budget_message = options.thinking_budget_message}),
         .executor = nullptr,
         .capacity = options.max_context});
     frontend_phase.complete();
@@ -252,7 +253,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     executor.max_context               = options.max_context;
     executor.sequences                 = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs               = resolve_cuda_graphs(options, !model->expert_banks().empty());
-    executor.draft_tokens              = lookup_drafts;
+    executor.draft_tokens              = lookups.rows;
     executor.kv_page_budget_bytes      = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.expert_cache_bytes =
         options.expert_cache_bytes
@@ -355,11 +356,11 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
             executor.expert_profile ? "from --expert-profile" : "by the first requests");
     }
     instance->record_profile = hybrid.record_profile;
-    if (lookup_drafts != 0) {
+    if (lookups.copies != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Hy4-Flash: context-lookup speculative decoding, %u-token match, up to %u "
-                           "drafts a round",
-                           speculative.lookup_ngram, lookup_drafts);
+                           "drafts a round for a copy and %u for a table's rows",
+                           speculative.lookup_ngram, lookups.copies, lookups.rows);
     }
     ConstructedHy4Flash out;
     const auto& stats              = model->storage_stats();
@@ -556,6 +557,7 @@ struct Hy4FlashCore::Impl {
     const bool reuse_prefixes;
     const std::uint32_t drafts;       // drafts a round; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
+    const std::uint32_t copy_drafts;  // a copy's drafts a round; a table's rows take `drafts`
     const DiagnosticObserver diagnostics;
 
     mutable std::mutex queue_mutex;
@@ -639,6 +641,8 @@ struct Hy4FlashCore::Impl {
           structured_output(options.structured_output),
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
+          copy_drafts(runtime::copy_drafts(options.speculative, drafts,
+                                           SpeculativeOptions::kNarrowLookupDraftTokens)),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
@@ -658,7 +662,7 @@ struct Hy4FlashCore::Impl {
                 "hy4-flash", i.model->info().artifact_id, kv_cache, executor->image_bytes(0),
                 executor->image_bytes(1), std::string(), cache.host_cache_sharing.value());
             store.configure(
-                context_image_store_options(cache, budget, budget, profile, device,
+                context_image_store_options(cache, budget, budget, profile, device, diagnostics,
                                             [executor](std::uint32_t position) {
                                                 return executor->image_stable_bytes(position);
                                             }),
@@ -1014,13 +1018,15 @@ struct Hy4FlashCore::Impl {
             ++(slot.request->decoding ? decoding : prefilling);
         }
         const std::uint64_t kv_tokens = device_kv_tokens(*this);
+        const std::uint32_t kv_pages  = device_kv_pages(*this);
         std::lock_guard lock(queue_mutex);
         std::lock_guard stats_lock(stats_mutex);
         stats.waiting_requests      = static_cast<std::uint32_t>(pending.size());
         stats.running_requests      = running;
         stats.prefilling_requests   = prefilling;
         stats.decode_ready_requests = decoding;
-        stats.device_kv_occupied_tokens = kv_tokens;
+        stats.device_kv_occupied_tokens     = kv_tokens;
+        stats.device_main_kv_occupied_pages = kv_pages;
     }
 
     // Drops every stored image of a prefix of the request's prompt.
@@ -1398,9 +1404,17 @@ struct Hy4FlashCore::Impl {
             } else if (from_store > std::max(live, anchored)) {
                 std::vector<TokenId> tokens = store.images()[image].tokens;
                 const PrefixReusePath path  = store.images()[image].path;
+                // What the sequence held is saved only where the chosen image stays; the save may
+                // move it: restore_stored finds it again.
+                const auto guard = store.protect(image);
                 retire(s);
-                // Retiring may have dropped or moved the image: restore_stored finds it again.
-                if (restore_stored(s, tokens)) {
+                bool restored = false;
+                try {
+                    restored = restore_stored(s, tokens);
+                } catch (const RequestError&) {
+                    forget(slot);
+                } // the prompt computes from its start
+                if (restored) {
                     slot.fed = std::move(tokens);
                     slot.anchor.clear();
                     reused       = from_store;
@@ -2503,7 +2517,8 @@ struct Hy4FlashCore::Impl {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
         const std::uint32_t found = runtime::lookup_draft(
-            ledger, lookup_ngram, steps, out, slots[r.slot].lookup_cursor, &r.lookup_index);
+            ledger, lookup_ngram, std::min(steps, copy_drafts), out, slots[r.slot].lookup_cursor,
+            &r.lookup_index, {&instance.frontend.digit_tokens(), steps});
         ledger.pop_back();
         return found;
     }

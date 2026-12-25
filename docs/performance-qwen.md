@@ -239,7 +239,7 @@ width: at 15 drafts each, DSpine keeps 5.43 tokens a round against DFlash2's 5.1
 RTX 5090 a round of 15 drafts costs 2.3 ms more than one of seven for one request and 12.5 ms more
 for eight, whose verification of 128 columns is bound by compute (a Q4 [34816, 5120] projection
 takes 65.5 µs at 8 columns and 81.9 µs at 16 in graph replay), so seven drafts decode 1.26 times as
-fast as 15 at eight requests. At temperature 1 the drafters keep 0.89-0.93 times their greedy
+fast as 15 at eight requests. At temperature 1 the drafters keep 0.91-0.93 times their greedy
 tokens a round, the ratio the card reports. A run of eight requests ends on its slowest answers,
 so its aggregate tok/s varies with the longest one; the round times compare the drafters more
 closely. The fused layer routes and the one-pass candidate head ([DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html)) cut
@@ -286,6 +286,42 @@ The same server runs as for Bonsai 2, total generated tok/s:
 | RTX 3090 | MTP 3 | 88.2 | 154.8 | 238.4 | 328.9 |
 | RTX 3090 | DFlash2 5 | 89.1 | 155.4 | 206.0 | |
 
+### Drafts with several slots
+
+With `--max-concurrency` 2 to 8 on one Volta or newer card the 27B drafts with its MTP block without
+`--spec`: one to three drafts a request, chosen each round by measured times, and copies of up to 15
+tokens. Total generated tok/s under a steady load with eight slots, answers of 300 tokens at
+temperature 1 and an 8,192-token context, December 24, 2026; `--spec none` → the default:
+
+| Card | Text | 1 client | 2 | 4 | 6 | 8 |
+|---|---|---:|---:|---:|---:|---:|
+| RTX 5090 | chat | 91.0 → 172.7 | 170.8 → 325.2 | 326.6 → 555.1 | 460.4 → 636.4 | 578.6 → 750.9 |
+| | code | 91.1 → 238.3 | 170.8 → 431.7 | 326.7 → 737.5 | 460.4 → 837.1 | 578.6 → 969.8 |
+| | file edits | 86.9 → 663.7 | 169.2 → 945.4 | 327.2 → 1,114.8 | 462.8 → 1,123.1 | 572.2 → 1,407.3 |
+| RTX 4090 | chat | 54.1 → 104.8 | 105.1 → 205.0 | 198.4 → 321.5 | 281.5 → 431.4 | 356.0 → 467.2 |
+| | code | 54.2 → 144.1 | 105.1 → 267.5 | 198.1 → 431.6 | 281.5 → 570.1 | 356.0 → 614.6 |
+| | file edits | 52.6 → 392.4 | 98.8 → 603.2 | 198.4 → 736.0 | 280.6 → 778.7 | 357.1 → 894.4 |
+| RTX 3090, 350 W | chat | 47.4 → 90.7 | 89.6 → 158.2 | 168.2 → 247.2 | 233.2 → 288.6 | 284.2 → 340.4 |
+| | code | 47.4 → 122.3 | 89.3 → 211.3 | 168.5 → 332.4 | 233.1 → 392.2 | 284.2 → 441.4 |
+| | file edits | 43.2 → 285.5 | 81.9 → 439.7 | 165.1 → 445.4 | 234.4 → 487.6 | 285.8 → 593.8 |
+| RTX A5000, 230 W | chat | 38.2 → 65.5 | 66.4 → 119.7 | 125.1 → 177.9 | 173.2 → 216.4 | 215.5 → 249.5 |
+| | code | 37.2 → 91.1 | 66.1 → 160.1 | 125.3 → 246.4 | 173.2 → 287.9 | 215.5 → 326.6 |
+| | file edits | 33.3 → 192.0 | 58.1 → 335.9 | 120.2 → 346.2 | 168.8 → 372.4 | 211.2 → 418.5 |
+| Quadro RTX 6000, thermally throttled | chat | 26.2 → 28.5 | 44.2 → 43.5 | 55.7 → 66.1 | 65.9 → 75.3 | 84.2 → 97.9 |
+| | code | 26.0 → 34.2 | 39.7 → 56.9 | 51.7 → 73.1 | 63.5 → 88.6 | 81.5 → 101.4 |
+| | file edits | 24.8 → 74.9 | 33.8 → 89.7 | 53.3 → 98.9 | 64.3 → 136.3 | 81.5 → 181.1 |
+
+A Tesla V100 32 GB with four slots, bursts of equal requests, chat / code: one client 16.2 / 16.2 →
+31.9 / 43.5, two 31.6 / 31.6 → 58.7 / 77.1, four 61.8 / 61.8 → 92.8 / 122.8.
+
+What it costs with eight slots: the CUDA graphs are ready 1.0 s later on the RTX 5090, 1.2 s on the
+RTX 4090, 2.2 s on the RTX 3090, 2.3 s on the A5000 and 7.6 s on the Quadro, and the automatic KV pool
+holds 171,328 tokens instead of 201,856, 50,496 instead of 76,224, 53,120 instead of 79,040, 52,608
+instead of 78,464 and 27,712 instead of 52,928. Those builds kept 10 MiB for a class of graphs on
+Ampere and Ada. The 16 MiB that newer drivers need take about 2,600 tokens more: Qwen3.8-27B
+GSQ-RCO IQ3_S on an RTX 3090 holds 118,400 tokens with drafts and 144,128 without. `--spec none`
+gives both back.
+
 ### Up to 64 requests at once
 
 Server with `--max-concurrency 64 --kv-dtype rk8v4` and the hybrid cache's automatic KV capacity,
@@ -305,7 +341,7 @@ pair has no peer access ([tensor parallelism](https://iamwavecut.github.io/ninfe
 With MTP 3 the same server decodes 207.7 tok/s for one request and 697.7 for four (92.0 and 335.6
 without drafts, 207.6 and 712.8 with MTP 3 at `--max-concurrency 8`). Past eight requests a round
 runs without drafts plus the MTP layer over each request's token: 46.1 ms at 64 requests against
-45.6 ms without drafts, 1.1% fewer tok/s at 64 and 0.8% at 48. That start, with the token table on
+45.6 ms without drafts, 0.9% fewer tok/s at 64 and at 48. That start, with the token table on
 the device, held 54,272 tokens of KV against 173,760 without drafts: the table's 1.3 GiB, MTP's
 0.8 GiB of weights and the CUDA graphs and workspace of its rounds of up to eight requests. With MTP
 the server now keeps the table in host memory past eight requests (`--embedding-residency auto`):
@@ -517,7 +553,8 @@ two cards, the RTX PRO 6000 and AIME 2025 are in [the guide's measurements](http
 
 ### MTP on one RTX 3090
 
-Without `--spec`, one request on one Volta or newer card drafts with MTP 3. One RTX 3090 at its
+Without `--spec`, one slot on one Volta or newer card drafts with MTP 3 and two to eight slots with one
+to three MTP drafts adapting ([below](#moe-drafts-with-several-slots)). One RTX 3090 at its
 stock 350 W, the official
 [`groupwise-int` artifact](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) (with MTP and DFlash), `ninfer-serve`, a
 16,384-token window, 512 tokens each of code, prose, arithmetic and a file edit with thinking off,
@@ -535,6 +572,22 @@ December 18, 2026; tok/s, greedy and at the model's sampling (seed 7):
 | | `mtp --draft-tokens 3` | 184.2 / 294.1 / 334.6 / 401.7 | 182.2 / 305.2 / 346.0 / 386.4 |
 
 With disk experts the first prompt, code, decoded 3-5% slower with drafts than without them.
+
+### MoE drafts with several slots
+
+One RTX 3090 at 350 W with every expert on the card, total generated tok/s under the steady load of the
+[27B's table](#drafts-with-several-slots), chat / code / file edits, December 24, 2026:
+
+| Slots | Drafts | 1 client | 2 | 4 | 6 | 8 |
+|---|---|---|---|---|---|---|
+| 4 | `--spec none` | 213.0 / 212.7 / 212.3 | 336.5 / 337.2 / 341.3 | 491.7 / 494.3 / 502.0 | | |
+| | the default | 273.2 / 354.1 / 607.4 | 396.0 / 459.4 / 676.0 | 524.3 / 565.1 / 1,017.6 | | |
+| 8 | `--spec none` | 214.1 / 213.0 / 212.8 | 336.7 / 336.8 / 341.9 | 493.5 / 493.3 / 502.7 | 576.6 / 577.3 / 587.7 | 625.1 / 625.6 / 638.8 |
+| | the same drafts by name | 269.4 / 342.6 / 593.3 | 397.8 / 455.9 / 675.8 | 523.3 / 565.9 / 1,018.0 | 558.4 / 572.0 / 1,189.9 | 617.2 / 633.5 / 1,391.7 |
+
+With eight slots on this 24 GB card the drafts would leave 22,400 KV tokens of 49,600, so the default
+start gives them up; `--spec mtp --draft-tokens 3 --adaptive-mtp --ngram-draft-tokens 15` keeps them.
+With them six chat clients lose 3.2% and eight 1.3%.
 
 ### Host experts on one RTX 4090
 

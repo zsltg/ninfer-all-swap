@@ -2823,8 +2823,6 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
     }
     if (weight_ahead != nullptr) { weight_ahead->join(ctx_.stream); }
     if (read_ahead != nullptr) { read_ahead->join(ctx_.stream); }
-    // Later passes are stream-ordered behind this one.
-    layer_ready_ = {};
 }
 
 namespace {
@@ -3017,7 +3015,8 @@ std::uint32_t TextContext::issue_stages(Tensor& x, Phase ph, Tap& tap, bool retu
             features->sent.wait(ctx_.stream);
         }
     }
-
+    // Every stage's layers have waited; later passes are stream-ordered behind this one.
+    layer_ready_ = {};
     return slot;
 }
 
@@ -3250,9 +3249,7 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
     std::vector<Piece> pieces;
     // Dense FFNs only: a MoE layer serves each piece's tokens separately, and a piece of a long
     // prompt routes to nearly every expert, so most expert weights would be read once per piece.
-    const bool dense = std::all_of(
-        parameters_.text.layers.begin(), parameters_.text.layers.end(),
-        [](const BlockParameters& block) { return std::holds_alternative<DenseParameters>(block.ffn); });
+    const bool dense = parameters_.text.dense_ffns();
     if (ph == Phase::Prefill && !Tap::enabled && dense && !positions && steering_ == nullptr &&
         loop == nullptr && active_segments_.empty() && active_sequence_batch_ == 0 &&
         active_causal_attention_envelope_ != nullptr && current[0] != nullptr &&
@@ -3338,14 +3335,11 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
                     residual_partial_ = nullptr;
                     throw;
                 }
-                tensor_rank_            = 0;
-                const cudaStream_t side = exchange.side_stream(rank);
-                CUDA_CHECK(cudaEventRecord(exchange.piece_ready(rank, index), ctx_.stream));
-                CUDA_CHECK(cudaStreamWaitEvent(side, exchange.piece_ready(rank, index), 0));
-                exchange.publish(rank, exchange_slot,
-                                 contributes ? static_cast<std::size_t>(piece_values) * sizeof(float)
-                                             : 0,
-                                 sub.data, side, TensorParallelSum::AddBf16, fence, partials);
+                tensor_rank_ = 0;
+                exchange.publish_piece(
+                    rank, exchange_slot,
+                    contributes ? static_cast<std::size_t>(piece_values) * sizeof(float) : 0,
+                    sub.data, ctx_.stream, TensorParallelSum::AddBf16, fence, partials);
             }
             for (std::size_t rank = 0; rank < ranks; ++rank) {
                 std::optional<ScopedDeviceRank> device_guard;
@@ -3478,7 +3472,11 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
         loop_layer         = layer;
         try {
             if (layer < layer_ready_.size()) {
-                CUDA_CHECK(cudaStreamWaitEvent(entry_stream, layer_ready_[layer], 0));
+                // The event follows the copies of every rank's share of the layer.
+                for (std::size_t rank = 0; rank < ranks; ++rank) {
+                    CUDA_CHECK(
+                        cudaStreamWaitEvent(ctx_.stream_for_rank(rank), layer_ready_[layer], 0));
+                }
             }
             if (loop != nullptr) {
                 // Every replica enters a later pass and mixes the previous one alike.
@@ -3602,6 +3600,8 @@ template <class Tap>
 void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     if (!parameters_.text.split_execution()) {
         run_stage_layers(0, x, ph, tap);
+        // Later passes are stream-ordered behind this one.
+        layer_ready_ = {};
         return;
     }
     if (stage_runtime_ == nullptr) {
@@ -3650,11 +3650,11 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         if (multimodal->vision == nullptr) {
             throw std::invalid_argument("multimodal prefill requires a Vision session");
         }
-        rope_delta_ = multimodal->rope_delta;
-    } else if (text_kv_base_ == 0) {
-        rope_delta_ = 0;
     }
-    ops::set_i32_scalar(io_.rope_delta, rope_delta_, s);
+    const std::int32_t rope_delta = multimodal != nullptr     ? multimodal->rope_delta
+                                    : text_prefill != nullptr ? text_prefill->rope_delta
+                                                              : 0;
+    ops::set_i32_scalar(io_.rope_delta, rope_delta, s);
 
     // Prefix-append prefill continues an existing cache: positions are absolute (start at the
     // resident length) and KV/GDN state is not reset. For a reset prefill base == 0.
@@ -3699,7 +3699,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
     };
 
     const auto bind_roots = [&](Pass& pass) {
-        const std::int32_t rope_axes = multimodal != nullptr ? 3 : (rope_delta_ != 0 ? 1 : 0);
+        const std::int32_t rope_axes = multimodal != nullptr ? 3 : (rope_delta != 0 ? 1 : 0);
         pass.roots =
             workspace::text_prefill_roots(work_, config_, pass.len, rope_axes,
                                           static_cast<std::int32_t>(pass.scatter_indices.size()),
@@ -3718,7 +3718,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                             rope_positions_host.data() + static_cast<std::size_t>(axis) * pass.len);
             }
             copy_i32(rope_positions_host.data(), pass.rope_positions, s);
-        } else if (rope_delta_ != 0) {
+        } else if (rope_delta != 0) {
             pass.rope_positions = pass.roots.rope_positions;
             ops::offset_i32_positions(pass.positions, io_.rope_delta, pass.rope_positions, s);
         }
@@ -3845,7 +3845,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             // the sampler RNG is keyed by it (prefill purpose keeps it distinct from the first
             // decode step, which reuses the same io_.pos).
             ops::set_i32_scalar(io_.pos, base_i + T, s);
-            ops::set_i32_scalar(io_.rope_pos, base_i + T + rope_delta_, s);
+            ops::set_i32_scalar(io_.rope_pos, base_i + T + rope_delta, s);
             if (sampling_config_ != nullptr) {
                 ops::sample(logits, io_.token,
                             dimension(parameters_.model.resources().public_token_count),
@@ -4184,7 +4184,6 @@ PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegme
     work_.reset();
     nvtx::ScopedRange chunk_range(nvtx::Name::PrefillChunk, nvtx::Category::Prefill,
                                   static_cast<std::uint64_t>(columns));
-    rope_delta_ = 0;
     ops::set_i32_scalar(io_.rope_delta, 0, s);
     const auto roots = workspace::text_prefill_roots(work_, config_, columns, 0, 0);
     Tensor ids_device = roots.ids;
@@ -4336,25 +4335,26 @@ PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegme
 }
 
 PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std::uint32_t begin,
-                                              std::uint32_t nominal_length, bool finalize_at_end) {
+                                              std::uint32_t nominal_length, std::int32_t rope_delta,
+                                              bool finalize_at_end) {
     if (begin >= full_ids.size() || nominal_length == 0 ||
         nominal_length > full_ids.size() - begin) {
         throw std::invalid_argument("text prefill chunk is outside the prompt");
     }
-    const TextPrefill text_prefill{full_ids, begin};
+    const TextPrefill text_prefill{full_ids, begin, rope_delta};
     NullTap tap;
     return prefill_impl(full_ids.subspan(begin, nominal_length), &text_prefill, nullptr, tap,
                         finalize_at_end);
 }
 
 PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std::uint32_t begin,
-                                              std::uint32_t nominal_length, bool finalize_at_end,
-                                              DFlashFeatureSink& sink) {
+                                              std::uint32_t nominal_length, std::int32_t rope_delta,
+                                              bool finalize_at_end, DFlashFeatureSink& sink) {
     if (begin >= full_ids.size() || nominal_length == 0 ||
         nominal_length > full_ids.size() - begin) {
         throw std::invalid_argument("text prefill chunk is outside the prompt");
     }
-    const TextPrefill text_prefill{full_ids, begin};
+    const TextPrefill text_prefill{full_ids, begin, rope_delta};
     return prefill_impl(full_ids.subspan(begin, nominal_length), &text_prefill, nullptr, sink,
                         finalize_at_end);
 }

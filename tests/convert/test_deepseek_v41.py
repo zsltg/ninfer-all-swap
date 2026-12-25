@@ -10,7 +10,7 @@ import pytest
 from tools.convert import deepseek_v41
 from tools.convert.sources.gguf import TYPE_BF16, TYPE_F32, GGUFFile, write_gguf
 
-TYPE_Q8_0, TYPE_Q5_K, TYPE_IQ4_NL, TYPE_I32, TYPE_I64, TYPE_MXFP4 = 8, 13, 20, 26, 27, 39
+TYPE_Q4_0, TYPE_Q8_0, TYPE_Q5_K, TYPE_IQ4_NL, TYPE_I32, TYPE_I64, TYPE_MXFP4 = 2, 8, 13, 20, 26, 27, 39
 
 HIDDEN, VOCAB, HEADS, HEAD_DIM, ROPE = 256, 512, 2, 64, 16
 Q_RANK, O_RANK, GROUPS = 64, 32, 2
@@ -102,10 +102,11 @@ def _blocks(generator, rows, columns, block_values, block_bytes, scale_bytes=2):
     return blocks.reshape(rows, -1)
 
 
-def _release(tmp_path, kv=None, offsets=None, ratios=RATIOS):
+def _release(tmp_path, kv=None, offsets=None, ratios=RATIOS, mixed=False):
     """A three-block DeepSeek-V4.1 release (window-only, ratio 2, ratio 1; Engram in block 0): the
     HF text files, a GGUF split in two shards and the Engram GGUF. `ratios` gives other blocks
-    (their GGUF metadata from `kv`)."""
+    (their GGUF metadata from `kv`); `mixed` stores the experts' up matrices in Q4_0 beside Q8_0
+    gates."""
 
     hf = tmp_path / "hf"
     hf.mkdir()
@@ -185,10 +186,15 @@ def _release(tmp_path, kv=None, offsets=None, ratios=RATIOS):
         vector(g + "exp_probs_b.bias", (EXPERTS,), shard=shard)
         for bank, rows, k in (("gate", WIDTH, HIDDEN), ("up", WIDTH, HIDDEN),
                               ("down", HIDDEN, WIDTH)):
-            put(g + f"ffn_{bank}_exps.weight", (EXPERTS, rows, k), TYPE_Q8_0,
-                _blocks(generator, EXPERTS * rows, k, 32, 34), shard)
+            up = mixed and bank == "up"
+            put(g + f"ffn_{bank}_exps.weight", (EXPERTS, rows, k), TYPE_Q4_0 if up else TYPE_Q8_0,
+                _blocks(generator, EXPERTS * rows, k, 32, 18 if up else 34), shard)
         q8(g + "ffn_gate_shexp.weight", WIDTH, HIDDEN, shard)
-        q8(g + "ffn_up_shexp.weight", WIDTH, HIDDEN, shard)
+        if mixed:
+            put(g + "ffn_up_shexp.weight", (WIDTH, HIDDEN), TYPE_Q4_0,
+                _blocks(generator, WIDTH, HIDDEN, 32, 18), shard)
+        else:
+            q8(g + "ffn_up_shexp.weight", WIDTH, HIDDEN, shard)
         q8(g + "ffn_down_shexp.weight", HIDDEN, WIDTH, shard)
         if i in ENGRAM_LAYERS:
             q8(g + "engram_wkv.weight", (HC + 1) * HIDDEN, columns * ENGRAM_DIM, shard)
@@ -492,6 +498,21 @@ def test_the_artifact_keeps_the_gguf_rows_and_the_engram_table(tmp_path):
             (deepseek_v41.DEFAULT_RESOURCES / "chat_template.jinja").read_bytes()
 
 
+def test_gate_and_up_in_different_formats_are_banks_and_matrices_of_their_own(tmp_path):
+    from tools.artifact.reader import Artifact
+
+    hf, first, table, stored = _release(tmp_path, mixed=True)
+    with Artifact(_convert(tmp_path, hf, first, table)) as artifact:
+        bindings = artifact.directory.bindings
+        for layer in range(3):
+            g, p = f"blk.{layer}.ffn_", f"text/layers/{layer}/moe/"
+            assert p + "gate_up" not in bindings
+            for name, tensor in (("gate", "gate_exps"), ("up", "up_exps"),
+                                 ("shared_gate", "gate_shexp"), ("shared_up", "up_shexp")):
+                assert (artifact.read_object(bindings[p + name]["object"])
+                        == stored[g + tensor + ".weight"].tobytes())
+
+
 def test_the_model_and_its_table_convert_apart(tmp_path):
     from tools.artifact.reader import Artifact
 
@@ -704,10 +725,11 @@ def test_an_edit_the_model_cannot_take_is_refused(tmp_path, entries, match):
         _convert(tmp_path, hf, first, table, edit=edit)
 
 
-def _stq_pack(tmp_path, config=None, expert_codebook="pair1"):
+def _stq_pack(tmp_path, config=None, expert_codebook="pair1", pair_major=False):
     """The drafter of a Sushi STQ pack (mtp.0): random trellis words and sign vectors of every
-    matrix, the trunk's beside SPEC1 metadata and the routed experts' beside PAIR1, BF16 vectors,
-    the release's config."""
+    matrix, the trunk's beside SPEC1 metadata and the routed experts' beside PAIR1 (their tiles in
+    pack order or, `pair_major`, by pairs of output tiles), BF16 vectors, the release's config.
+    The second result keeps every trellis in pack order."""
 
     from tools.convert.fetch_tensors import write_safetensors
 
@@ -727,9 +749,16 @@ def _stq_pack(tmp_path, config=None, expert_codebook="pair1"):
         lead = [] if count is None else [count]
         trellis = generator.integers(0, 1 << 16, size=lead + [k // 16, n // 16, words],
                                      dtype=np.uint16)
-        files[file][name + ".trellis"] = ({"dtype": "U16", "shape": list(trellis.shape)},
-                                          trellis.tobytes())
         stored[name + ".trellis"] = trellis
+        leaf = ".trellis"
+        if pair_major and file == "experts":
+            # sushi's tileMajor, tile by tile: pack tile (t, 2p + o) is tile (p, t, o).
+            leaf, tiles = ".trellis_pm", trellis
+            trellis = np.empty((count, n // 32, k // 16, 2, words), dtype=np.uint16)
+            for e, p, t, o in np.ndindex(trellis.shape[:4]):
+                trellis[e, p, t, o] = tiles[e, t, 2 * p + o]
+        files[file][name + leaf] = ({"dtype": "U16", "shape": list(trellis.shape)},
+                                    trellis.tobytes())
         for part, size in (("suh", k), ("svh", n)):
             signs = generator.choice([-1.0, 1.0], size=lead + [size]).astype(np.float16)
             files[file][f"{name}.{part}"] = ({"dtype": "F16", "shape": list(signs.shape)},
@@ -773,11 +802,12 @@ def _stq_pack(tmp_path, config=None, expert_codebook="pair1"):
     return pack, stored
 
 
-def test_the_stq_drafter_keeps_its_words(tmp_path):
+@pytest.mark.parametrize("pair_major", [False, True])
+def test_the_stq_drafter_keeps_its_words(tmp_path, pair_major):
     from tools.artifact.reader import Artifact
 
     hf, first, table, _ = _release(tmp_path)
-    pack, stored = _stq_pack(tmp_path)
+    pack, stored = _stq_pack(tmp_path, pair_major=pair_major)
     output = _convert(tmp_path, hf, first, table, ("text", "dspark"), pack)
     with Artifact(output) as artifact:
         directory = artifact.directory
@@ -793,7 +823,8 @@ def test_the_stq_drafter_keeps_its_words(tmp_path):
         for name, tensor in (("dspark/fc", "mtp.0.main_proj"),
                              ("dspark/layers/0/attention/output_a", "mtp.0.attn.wo_a"),
                              ("dspark/layers/0/moe/shared_down", "mtp.0.ffn.shared_experts.w2"),
-                             ("dspark/layers/0/moe/up", "mtp.0.mlp.switch_mlp.up_proj.g0")):
+                             ("dspark/layers/0/moe/up", "mtp.0.mlp.switch_mlp.up_proj.g0"),
+                             ("dspark/layers/0/moe/down", "mtp.0.mlp.switch_mlp.down_proj.g0")):
             for part in ("trellis", "suh", "svh"):
                 assert stored_bytes(f"{name}/{part}") == stored[f"{tensor}.{part}"].tobytes()
         assert artifact.by_id[bindings["dspark/fc/trellis"]["object"]].format == "uint16"

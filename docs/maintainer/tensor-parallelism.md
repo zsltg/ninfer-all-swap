@@ -10,7 +10,7 @@ Divide the work inside each layer by heads, rows or experts.
 instead of dealing layers out. It targets decode: each card reads only its share of the weights for
 every token. Qwen3.8-Flash-Next divides its layers too ([tensor parallelism of
 Qwen3.8-Flash-Next](#tensor-parallelism-of-qwen38-flash-next)); Gemma 4, Flint,
-DeepSeek-V4.1-Flash and Inkling 2 divide only their routed experts ([expert parallelism of the
+DeepSeek-V4.1-Flash, Mistral 5 Nano, Inkling 2 and Hy4-Flash divide only their routed experts ([expert parallelism of the
 other MoE families](#expert-parallelism-of-the-other-moe-families)).
 
 - **The shares.** Rank r holds a contiguous range of GDN key heads with the value heads that read
@@ -79,9 +79,9 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
   no device demand.
 - **The weights.** `--tensor-split A,B,...` gives them, one per device. Without it the engine
   measures each card's device-to-device copy bandwidth (`rank_copy_bandwidth`, 128 MiB; ranks on one
-  card divide its figure; cards of one model, by name, memory, multiprocessors and capability, take
-  the mean of theirs, since a share that followed the noise between them moved from start to start
-  and changed the partial sums the ranks add) as its speed, works out how much of the divided weights, GDN state and KV
+  card divide its figure; cards of one model, by name, memory within 1 %, multiprocessors and
+  capability, take the mean of theirs, since a share that followed the noise between them moved from
+  start to start and changed the partial sums the ranks add) as its speed, works out how much of the divided weights, GDN state and KV
   cache for the configured context and concurrency each card can hold beside what every rank holds
   and, on rank 0, the embedding, the head and, as selected, MTP's layer, the proposal head, a
   DFlash drafter and a resident Vision tower, the heads' row ranges and MTP's attention with its KV
@@ -210,9 +210,12 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
 - **Prompt pieces.** A text prompt chunk of at least 768 tokens of a model with dense FFNs
   exchanges each step in two to four pieces of whole 64-column blocks, each at least 384 columns
   wide (`run_tensor_parallel`; Pieces in `core/tensor_parallel.h`). Every rank computes a piece on
-  its own stream and hands it to a side stream of its own, which publishes, reduces and completes
-  that piece's exchange while the rank's stream computes the next piece; the rank's next step on a
-  piece waits for that piece's exchange. A piece attends over the keys up to its own last position
+  its own stream and hands it to two streams of its own (`publish_piece`): the first publishes the
+  piece, the second reduces and completes its exchange, so that one piece leaves while the piece
+  before arrives and the rank's stream computes the next; the rank's next step on a piece waits for
+  that piece's exchange. Over host memory the second stream copies the other ranks' partials to its
+  card before it adds them (`stage_pieces`, a slot of them per other rank): a kernel that reads them
+  over the bus holds the shaders meanwhile. A piece attends over the keys up to its own last position
   and carries the Gated DeltaNet state to the next piece, so it computes what a prompt chunk of its
   width computes: in pieces of 384, 384 and 221 columns a 989-token prompt gave the greedy text of
   `--prefill-chunk 384` without pieces, character for character. Verification, DFlash taps,
@@ -227,15 +230,23 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
   prefills a 6,773-token prompt at 1,506 tok/s against 1,194 and a 994-token one at 1,361 against
   1,087 on four RTX 5060 Ti (host transport), and at 1,615 against 1,492 and 1,510 against 1,330 on
   four RTX A4000s (peer-write, capped at 110 W). A pieces build's text can differ from an unpieced
-  one's as one prompt-chunk width's differs from another's.
+  one's as one prompt-chunk width's differs from another's. The device copies and the two streams
+  of an exchange, over host memory, against pieces with neither (24 December 2026, Qwen3.8-27B
+  GSQ-RCO IQ3_S, no drafts, prompt tok/s at 4,073 and 11,444 tokens, one run each): on two RTX 5060 Ti
+  (PCIe 3.0 x8) 1,300 and 1,320 become 1,380 and 1,430 with FP32 partials, 1,530 and 1,550 become
+  2,000 and 1,730 with BF16, 1,510 and 1,530 become 2,170 and 2,200 with 8-bit ones; on two
+  RTX 3090s (PCIe 4.0 x8) 2,250 and 2,240 become 2,570 and 2,600 with FP32, 2,370 and 2,280 become
+  2,840 and 2,840 with BF16, 2,540 and 2,550 become 2,910 and 2,840 with 8-bit ones. The one BF16 run at 11,444 tokens on the RTX 5060 Ti is slower than
+  the device copies alone (1,970).
 - **Rounded prompt partials** (`--tensor-parallel-prompt-partials bf16|int8`; Rounded partials
   in `core/tensor_parallel.h`). Where transfers bound prefill, a prompt chunk's exchanges can move
   each rank's partial rounded: to BF16, half the bytes, or to 8-bit blocks of 32 values with an
   FP32 scale, 9/32 of them. A publish rounds the partial into a device copy and moves the copy as
   its transport moves partials (host slots, peer-write inbox rows, or the copy the other ranks read
   by peer), and a reduce adds the rounded partials in FP32 in rank order, so the replicas stay
-  identical. Whole reduces and reduce-scatters round on every transport, for Qwen3.5-core models
-  and Qwen3.8-Flash-Next; decode, verification, the MTP layer, words and scatter flags keep FP32.
+  identical. Whole reduces and reduce-scatters round on every transport, for Qwen3.5-core models,
+  Qwen3.8-Flash-Next and Muse Glimmer; decode, verification, the MTP layer, words and scatter flags
+  keep FP32.
   Rounded partials move fewer bytes, so the startup measurement also times the whole and scatter
   routes with partials rounded as asked, and a rounded exchange takes its route from those times
   (the startup log lists them after `bf16 partials:` or `int8 partials:`). The rounding adds one
@@ -573,9 +584,7 @@ every layer over it (`Executor::run_tensor_segment`, `models/qwen4_exp/executor.
   route and run its own tokens. A chunk therefore gives what chunks of 1,024 give, and the default
   chunk of 2,048 the tokens of the former default of 1,024. The mixer's exchange stores into a plane
   of its own, which the experts' exchange of the piece before cannot overwrite. A media prompt, a
-  verification, a branch pass and a chunk exchanged in BF16 or 8-bit prompt partials
-  (`--tensor-parallel-prompt-partials`) run whole: those partials cross the bus fast enough that
-  with BF16 the pieces prefilled 1.6-2.0% slower than whole chunks of 2,048. Measured
+  verification and a branch pass run whole. Measured
   (2026-11-04, two RTX 3090s without peer access, GSQ-RCO Q2_0, BF16 KV, two runs each): a
   9,741-token prompt prefilled at 2,618-2,633 tok/s against 2,232-2,254 with whole chunks of 1,024
   and a 31,869-token prompt at 2,564-2,582 against 2,188-2,213 (+17%), with the same tokens,
@@ -583,7 +592,13 @@ every layer over it (`Executor::run_tensor_segment`, `models/qwen4_exp/executor.
   Pieces of 512 in chunks of 1,024 or 2,048 prefilled 1.3-2.1% slower than whole chunks: their
   narrower projections and expert calls lost more than the overlap gained. With the other
   eight KV formats (one run of the 9,741-token prompt each) prefill rose 13-17%, with the same
-  tokens.
+  tokens. Rounded partials cross in pieces too, copied to each device and published on a stream of
+  their own as in dense models. Qwen4-35B-A3B NVFP4 (24 December 2026, no drafts, prompt tok/s at 4,078
+  and 11,433 tokens): on two RTX 5060 Ti (PCIe 3.0 x8) FP32 pieces rose from 3,860 and 3,490 to 5,030
+  and 4,770, and pieces read 5,900 and 5,650 with `bf16` partials against 3,870 and 3,850 whole, 5,950
+  and 5,790 with `int8` ones against 4,290 and 4,250; on two RTX 3090s (PCIe 4.0 x8) FP32 pieces rose
+  from 5,710 and 5,630 to 6,810 and 6,520, and pieces read 6,880 and 6,690 with `bf16` against 5,410
+  and 5,700 whole, 7,040 and 6,970 with `int8` against 6,400 and 6,310.
 - **Graphs and branches.** A segment forks the other ranks' streams from rank 0's and joins them
   back, so the decode and verification graphs capture every rank's work; each segment makes an
   even number of exchanges and starts in slot 0. A replay is launched on rank 0's stream and
@@ -600,7 +615,9 @@ every layer over it (`Executor::run_tensor_segment`, `models/qwen4_exp/executor.
   down rows and the FP32 sum of the expert parts round differently than one device, so logits are
   close to one device's, not identical.
 - **Refused.** Host or disk experts and native expert banks (`--expert-residency device` with GGUF
-  banks only), `--kv-resident` and `--stage-layers`.
+  banks only), `--embedding-residency host` and `--stage-layers`. `--kv-resident` below the context
+  length runs only on two devices with Qwen4-35B-A3B without a loop adapter: one request,
+  `--kv-dtype int8`, and plain decoding or 1 to 15 MTP drafts without lookup or sampled drafts.
 - **Measured** (2026-10-27; GSQ-RCO Q2_0 with `--no-ngram-table`, the workload of [the
   measurements above](#tensor-parallelism), against two pipeline stages and master's expert
   parallelism). It is a decode trade: every layer crosses the bus twice per step, which a long
@@ -639,8 +656,9 @@ heads each (their query, gate, key and value rows, the matching input columns of
 projection and those heads' planes of the full blocks' KV cache and the sliding blocks' rings) and
 a range of the MLP's 19,968 gate and up rows with those input columns of down. With more ranks than
 KV heads the others hold no attention. Every rank holds the norms and the token table (one copy in
-mapped host memory with `--embedding-residency host`); rank 0 alone holds the head, the DFlash2
-drafter and the vision tower, whose image rows it copies to the other ranks before a prompt pass.
+mapped host memory with `--embedding-residency host`); rank 0 alone holds the vision tower, whose
+image rows it copies to the other ranks before a prompt pass. The head and the DFlash2 drafter divide
+as "The head and the drafter" below says.
 `--tensor-split` sizes the MLP ranges (shares end on whole stored blocks); without it the shares
 follow each card's copy bandwidth within its free memory (`models::default_expert_split`). The
 shared KV page pool (`--kv-page-budget`) divides with the heads: rank r maps its heads' planes from
@@ -652,13 +670,59 @@ shared KV page pool (`--kv-page-budget`) divides with the heads: rank r maps its
   between two sets of events. A pass exchanges twice a block, 104 times a decode step (102 when the
   last block skips its MLP). The decode and verification graphs are captured once over every rank's
   stream.
+- **The head and the drafter.** Each rank projects its range of the head's rows and caps its logits;
+  rank 0 gathers the other ranks' (`RankTeam::gather`, a `StageLink` from each rank, which a graph
+  over the ranks' streams captures) beside its own. A row is the same product on either rank, so the
+  logits are the same bits as an undivided head's. The drafter divides with the head over two ranks
+  (`dflash2::Share`): each runs 16 of its 32 query heads with their 4 KV heads, whose ring it keeps,
+  and a range of the MLP's middle rows, and the ranks sum both branches' FP32 partials into the
+  BF16 residual every rank holds. The norms, the convolutions, the feature projection and the
+  selector's projection run whole on each. A proposal ends with each rank's 16 best rows of its
+  range (`candidate_topk_shard`), which rank 0 merges and chains into drafts. The partial sums round
+  otherwise than one device's rows, so a draft can differ where two candidates nearly tie. With
+  three to eight ranks the head divides only without a drafter; a stored head or drafter whose
+  blocks cut nowhere near the shares stays on rank 0 (`models::muse_glimmer::divides_head`).
+  Two RTX 5060 Ti on PCIe 3.0 x8 without peer access, NVFP4 weights, 7 drafts: a proposal with the
+  commit before it takes 4.5 ms in place of 6.4, a verification of 8 rows 28.5 in place of 29.1 and
+  a plain step decodes 47.4 tok/s in place of 45.6; chat answers went from 60.9 to 65.5 tok/s and
+  code from 110.3 to 119.0. GPU 0 keeps 1.1 GiB more free, GPU 1 1.5 GiB less.
+- **Prompt passes in runs.** A pass of 512 rows or more divides its rows into up to four runs of
+  whole 64-row blocks (at least 256 rows, but for the last), and each run is a piece of both of a
+  block's exchanges (`RankTeam::exchange_piece`): its partials cross on streams beside the compute
+  stream, which goes on with the next run. A run attends over the keys up to its own last row; a
+  pass of several sequences or branches, or over quantized or sealed keys, attends in one call. The
+  block's MLP exchange stays under way into the next block, whose first step on each run adds it to
+  the residual. Two things keep the crossing off the compute stream's time: with rounded partials
+  over host memory, a card copies the other ranks' partials into device memory before it adds them
+  (`stage_pieces`), since a kernel that reads them over the bus holds the shaders meanwhile; and
+  each card publishes on a stream of its own, so that one run leaves while the run before arrives.
+  Prompt tok/s of the NVFP4 artifact without peer access, whole exchanges against runs (24 December
+  2026, no drafts, chunks of 2,048 tokens, 4,081 / 11,659 prompt tokens):
+
+  | GPUs | Partials | Whole | Runs |
+  | --- | --- | ---: | ---: |
+  | Two RTX 5060 Ti, PCIe 3.0 x8 | FP32 | 935 / 933 | 1,770 / 1,800 |
+  | | `bf16` | 1,510 / 1,500 | 3,100 / 3,240 |
+  | | `int8` | 1,790 / 1,800 | 3,660 / 3,840 |
+  | Two RTX 3090, PCIe 4.0 x8 | FP32 | 1,170 / 1,160 | 1,900 / 1,950 |
+  | | `bf16` | 1,460 / 1,450 | 1,850 / 1,940 |
+  | | `int8` | 1,680 / 1,670 | 1,910 / 1,930 |
+
+  On the RTX 5060 Ti `int8` runs without the second stream read 3,460 / 3,520 tok/s, without the
+  device copies 2,000 / 2,030. A 63,807-token prompt with `int8` KV reads at 1,620 tok/s with FP32
+  partials and at 3,300 with `int8` ones. Perplexity over 95,557 tokens of WikiText (windows of 4,096)
+  on the RTX 5060 Ti is 5.9428 with FP32 partials, 5.9518 with `bf16` and 5.9446 with `int8`.
 - **Numerics.** A rank's partial is its own heads' or rows' FP32 sum; the exchange adds the
   partials in rank order, so the result differs from one device's sum in the last bits and the
   greedy text can differ from one card's. One device keeps its own path, bit for bit as before.
+  Under Muse Glimmer's `--fast-prefill` each rank also rounds its own rows of a matrix and its own
+  part of a split input to int8, with scales of its own, so a team rounds a prompt differently from
+  one card.
 
 ### Expert parallelism of the other MoE families
 
-Gemma 4, Flint, DeepSeek-V4.1-Flash, Mistral 5 Nano and Inkling 2 keep every layer on rank 0 and divide only the
+Gemma 4, Flint, DeepSeek-V4.1-Flash, Mistral 5 Nano, Inkling 2 and Hy4-Flash (with device experts
+only) keep every layer on rank 0 and divide only the
 routed experts of each MoE block: rank r holds `e_{r+1} - e_r` experts of every block, a share of
 `--tensor-split`'s weights (`split_shares` over single experts). By default these are experts
 `[e_r, e_{r+1})`. With `--expert-placement hot` (Gemma 4, Flint, Inkling 2 and Mistral 5 Nano with device experts) each block's experts
@@ -666,9 +730,11 @@ ranked by a routing profile's counts (`--expert-profile`, then embedded v4 count
 lower id first on a tie) are dealt in rank order, so rank 0 holds the block's most routed
 (`models::place_experts`); the startup line then gives each rank's count and its share of the
 profile's routes. Rank 0 runs attention, the
-router, the shared expert, the head, the drafters and Vision, as one device does (Inkling 2 also
+router, the shared expert, the drafters and Vision, as one device does (Inkling 2 also
 its depth mixes and controllers; it has no shared expert, and its pairs' expert scales travel with
-the weights). Inkling 2's decode text over two RTX 3090s equals one card's byte for byte, and its
+the weights). It also runs the head, except that Gemma 4, Flint, DeepSeek-V4.1-Flash and Inkling 2
+divide the rows of a GGUF head over the ranks for calls of up to eight tokens where every other card
+has room for its rows (`models::DividedHead`). Inkling 2's decode text over two RTX 3090s equals one card's byte for byte, and its
 DSpark rounds draft there by default ([measurements](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#measurements)).
 
 - **A MoE call** (`ExpertParallelExchange`, `core/expert_parallel.h`). Rank 0 routes the call, then

@@ -157,7 +157,7 @@ sent during the switch waited for Qwen's answer and Bonsai's load (8.8 s).
 
 | Method and path | Behavior |
 |---|---|
-| `GET /models` | every catalog model: `status.value` (`unloaded`, `loading`, `loaded`, `sleeping`, `unloading`), `status.args` (its serve arguments), `status.held` while the model stays out of memory until you load or resume it, `status.loading_phase` and `status.loading_progress` while it loads, `status.draining` while a loaded model takes no new requests to make way for another, `status.memory` (structured per-GPU, host RAM, and pinned byte views under `minimum`, `preferred`, `load_peak`, `wake_peak`, `effective`, `guaranteed`, `suspended.predicted`, `suspended.observed`, plus `blocked.resource` and `blocked.missing_bytes` when admission was blocked), `status.last_load_ms`, `status.last_evict_ms`, `status.last_eviction_reason` (`vram`, `ram`, `pinned_memory`, `count_limit`, `idle`, `manual`, `oom_recovery`), `status.failed` and `status.error` after a failed load, `aliases`, and `path`. A loaded or sleeping model adds the fields of [`GET /v1/models`](server-endpoints.md#models) |
+| `GET /models` | every catalog model: `status.value` (`unloaded`, `loading`, `loaded`, `sleeping`, `unloading`), `status.args` (its serve arguments), `status.held` while the model stays out of memory until you load or resume it, `status.loading_phase` and `status.loading_progress` while it loads, `status.draining` while a loaded model takes no new requests to make way for another, `status.memory` (structured per-GPU, host RAM, and pinned byte views under `minimum`, `preferred`, `load_peak`, `wake_peak`, `effective`, `guaranteed`, `suspended.predicted`, `suspended.observed`, plus `blocked.resource` and `blocked.missing_bytes` when admission was blocked), `status.last_load_ms`, `status.last_evict_ms`, `status.last_eviction_reason` (`vram`, `ram`, `pinned_memory`, `count_limit`, `idle`, `manual`, `oom_recovery`), `status.failed` and `status.error` after a failed load, `aliases`, `path`, `max_model_len` (`--max-context`). A loaded or sleeping model adds the fields of [`GET /v1/models`](server-endpoints.md#models) |
 | `POST /models/load` | `{"model": "<id>"}`: load the model, or wake it when it sleeps |
 | `POST /models/unload` | `{"model": "<id>"}`: unload it once its requests have finished. `{"model": "<id>", "wait": false}` does not wait: it answers `409` with the outcome `busy`, `loading`, or `unloading` instead. `{"all": true}` releases every model (see below) |
 | `POST /models/sleep` | `{"model": "<id>"}`: NInfer's addition, put an idle model to sleep; `409 model_busy` while it has requests. `"auto_resume": false` holds the model. When the model cannot suspend, host RAM cannot hold its snapshot, or the suspension fails, the router unloads the model instead, so the request always frees GPU memory. `{"all": true}` releases every model (see below) |
@@ -205,7 +205,9 @@ most every 250 ms inside a phase.
 If an HTTP client disconnects while waiting for model admission, the router polls the connection status, removes the caller from the shared attempt, transfers ownership when other callers remain, and releases queue entries and drain flags when the last caller leaves before eviction or reservation commitment.
 
 Read-only endpoints (`/props`, `/slots`, `/v1/load`, `/metrics`, `/v1/models/{id}/residency`) report
-a sleeping model as it is and neither load nor wake it. Neither do `/tokenize`, `/detokenize` and
+a sleeping model as it is and neither load nor wake it. `/props` without a `model` carries
+llama.cpp's router fields `role: "router"`, `max_instances` and `models_autoload`, by which its
+WebUI recognises a router, also while no model is loaded. Neither do `/tokenize`, `/detokenize` and
 `/apply-template`, which run on the host. The `/models` routes exist on a single-model server too,
 whose catalog is its one model.
 
