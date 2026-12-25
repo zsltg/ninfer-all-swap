@@ -381,6 +381,42 @@ void a_client_that_leaves_stops_waiting() {
         expect(gap >= std::chrono::milliseconds(150),
                "client_poll controls the disconnect polling interval");
     }
+
+    // Verify a request waiting on an Unloading model cancels on client_poll while an observer
+    // still holds the model.
+    {
+        RegistryPolicy unload_poll;
+        unload_poll.models_max   = 1;
+        unload_poll.room_timeout = std::chrono::seconds(3);
+        unload_poll.client_poll  = std::chrono::milliseconds(50);
+        ModelRegistry unload_registry({model("a"), model("b")}, unload_poll, factory(journal),
+                                      true);
+        { auto lease = unload_registry.acquire("a"); }
+        auto observer = unload_registry.observe("a");
+        expect(observer.has_value(), "observer holds model a");
+        std::thread evictor([&] { auto lease = unload_registry.acquire("b"); });
+        expect(wait_for([&] { return state_of(unload_registry, "a") == ModelState::Unloading; },
+                        std::chrono::seconds(5)),
+               "evicting a enters Unloading while observer holds it");
+        std::atomic<bool> gone{false};
+        std::atomic<bool> waiter_done{false};
+        bool unload_cancelled = false;
+        std::thread waiter([&] {
+            try {
+                (void)unload_registry.acquire("a", std::nullopt, {}, [&] { return gone.load(); });
+            } catch (const ModelAdmissionCancelled&) { unload_cancelled = true; }
+            waiter_done = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        gone = true;
+        const bool cancelled_while_held =
+            wait_for([&] { return waiter_done.load(); }, std::chrono::milliseconds(1000));
+        observer.reset();
+        waiter.join();
+        evictor.join();
+        expect(cancelled_while_held && unload_cancelled,
+               "disconnected request waiting on Unloading model cancels before observer releases");
+    }
 }
 
 void sleep_that_fails() {

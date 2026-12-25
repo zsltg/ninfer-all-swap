@@ -2149,7 +2149,12 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             continue;
         }
         if (slot.state == ModelState::Unloading) {
-            if (changed_.wait_until(lock, deadline) == std::cv_status::timeout) {
+            const auto step_wake =
+                is_cancelled
+                    ? std::min(deadline, Clock::now() + effective_client_poll(policy_.client_poll))
+                    : deadline;
+            if (changed_.wait_until(lock, step_wake) == std::cv_status::timeout &&
+                Clock::now() >= deadline) {
                 throw ModelRoomTimeout("model '" + slot.definition.id + "' did not become ready");
             }
             continue;
