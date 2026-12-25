@@ -1,7 +1,7 @@
-# Updates the dynamic "based on ninfer-all" README badge by computing the latest
-# upstream iamwavecut/ninfer-all commit merged into master (and how many commits
-# upstream is ahead) and publishing a Shields.io endpoint JSON file on the
-# orphan `badges` branch.
+# Updates the "based on ninfer-all" README badge with the latest upstream
+# iamwavecut/ninfer-all commit merged into master and whether upstream has
+# newer commits. Publishes a Shields.io endpoint JSON file on the orphan
+# `badges` branch.
 name: Upstream base badge
 
 on:
@@ -45,15 +45,17 @@ jobs:
           if [ "$behind" -eq 0 ]; then
             message="${commit_date} (${short_sha})"
             color="blue"
+            state="up to date"
           else
-            message="${commit_date} (${short_sha}) · ${behind} behind"
+            message="${commit_date} (${short_sha}) · behind"
             color="yellow"
+            state="behind"
           fi
           {
             echo "base=$base"
             echo "short_sha=$short_sha"
             echo "commit_date=$commit_date"
-            echo "behind=$behind"
+            echo "state=$state"
           } >> "$GITHUB_OUTPUT"
           printf '{\n  "schemaVersion": 1,\n  "label": "based on ninfer-all",\n  "message": "%s",\n  "color": "%s"\n}\n' \
             "$message" "$color" > /tmp/upstream.json
@@ -81,5 +83,5 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -q -m "chore: update upstream base badge (${{ steps.upstream.outputs.commit_date }} ${{ steps.upstream.outputs.short_sha }}, ${{ steps.upstream.outputs.behind }} behind)"
+          git commit -q -m "chore: update upstream base badge (${{ steps.upstream.outputs.commit_date }} ${{ steps.upstream.outputs.short_sha }}, ${{ steps.upstream.outputs.state }})"
           git push origin HEAD:refs/heads/badges
