@@ -405,8 +405,9 @@ void a_client_that_leaves_stops_waiting() {
         std::thread waiter([&] {
             try {
                 (void)unload_registry.acquire("a", std::nullopt, {}, [&] {
+                    const bool cancelled = gone.load();
                     ++polls;
-                    return gone.load();
+                    return cancelled;
                 });
             } catch (const ModelAdmissionCancelled&) { unload_cancelled = true; }
             waiter_done = true;
