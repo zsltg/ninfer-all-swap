@@ -33,9 +33,16 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: python3.11 .github/scripts/master_push.py route "$BEFORE" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
+  # When a push starts both release and CI, CI waits for release to finish so CI
+  # can reuse the fresh shared object cache. CI still runs when release is skipped
+  # or fails, unless the run is cancelled.
   ci:
-    needs: changes
-    if: needs.changes.outputs.ci == 'true'
+    needs: [changes, release]
+    if: >-
+      !cancelled() &&
+      needs.changes.result == 'success' &&
+      needs.release.result != 'cancelled' &&
+      needs.changes.outputs.ci == 'true'
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read

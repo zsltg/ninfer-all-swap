@@ -125,7 +125,8 @@ Legacy `native-<commit12>` releases remain valid retry targets; new releases use
 Archive filenames still identify their full source through `<commit12>` and `BUILD-INFO.json`.
 
 [Master changes](../../.github/workflows/master.yml) compares the trees before and after each push.
-It calls CI for the checks selected by direct changes. Merged PRs keep their own CI, including
+It calls CI for the checks selected by direct changes. When a push starts both Native release and CI,
+CI waits for Native release to finish so CI can reuse the fresh object cache. Merged PRs keep their own CI, including
 checks still running at merge time. For mixed pushes, the router checks each first-parent commit
 against the merged PRs that GitHub associates with it. A branch rewrite checks the net diff. A merged Dockerfile change publishes the CI toolchain image
 when its stage has a new content tag.
