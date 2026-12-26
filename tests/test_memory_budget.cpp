@@ -1544,6 +1544,31 @@ void test_v3_bindings_routed_expert_and_component_classification() {
     }
 }
 
+void test_clamp_rank_free_bytes() {
+    // Without a budget, measured per-rank free VRAM stays unchanged.
+    const std::vector<std::uint64_t> raw_free = {20 * kGiB, 20 * kGiB};
+    const std::vector<int> two_gpus           = {0, 1};
+    const auto unclamped = clamp_rank_free_bytes(raw_free, two_gpus, std::nullopt);
+    expect(unclamped == raw_free, "clamp_rank_free_bytes preserves raw free bytes without budget");
+
+    // A pending 4 GiB reservation on GPU 1 lowers its router ceiling to 16 GiB while GPU 0 keeps
+    // 20 GiB. Both initial and retry expert splits must see at most 16 GiB on GPU 1.
+    EngineMemoryBudget budget;
+    budget.devices = {{.device = 0, .budget_bytes = 22 * kGiB},
+                      {.device = 1, .budget_bytes = 16 * kGiB}};
+    const auto clamped = clamp_rank_free_bytes(raw_free, two_gpus, budget);
+    expect(clamped.size() == 2 && clamped[0] == 20 * kGiB && clamped[1] == 16 * kGiB,
+           "clamp_rank_free_bytes clamps GPU 1 to router budget without raising GPU 0");
+
+    // Two ranks on the same CUDA device divide that device's ceiling evenly.
+    const std::vector<std::uint64_t> shared_raw = {10 * kGiB, 10 * kGiB};
+    const std::vector<int> shared_devs          = {1, 1};
+    const auto shared_clamped = clamp_rank_free_bytes(shared_raw, shared_devs, budget);
+    expect(shared_clamped.size() == 2 && shared_clamped[0] == 8 * kGiB &&
+               shared_clamped[1] == 8 * kGiB,
+           "clamp_rank_free_bytes divides a shared device ceiling across ranks");
+}
+
 int main() {
     test_windows_vram_and_headroom_rules();
     test_multi_gpu_and_host_admission();
@@ -1552,6 +1577,7 @@ int main() {
     test_live_transition_estimates();
     test_exact_limit_and_one_byte_below();
     test_v3_bindings_routed_expert_and_component_classification();
+    test_clamp_rank_free_bytes();
     if (failures == 0) { std::cout << "memory budget and load estimate tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }

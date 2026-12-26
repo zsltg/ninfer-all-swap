@@ -33,6 +33,7 @@
 #include "runtime/engine/context_image_store.h"
 #include "runtime/engine/session_slots.h"
 #include "runtime/engine/diagnostics.h"
+#include "runtime/engine/memory_budget.h"
 #include "runtime/engine/numerical_failure.h"
 #include "runtime/engine/worker_fault.h"
 #include "runtime/engine/worker_recovery.h"
@@ -235,8 +236,10 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
             load.expert_split = models::inkling2::default_expert_split(
-                reader, load, rank_free_bytes(device), rank_copy_bandwidth(device),
-                options.first_device_reserve_bytes);
+                reader, load,
+                runtime::clamp_rank_free_bytes(rank_free_bytes(device), device.device_ids(),
+                                               options.memory_budget),
+                rank_copy_bandwidth(device), options.first_device_reserve_bytes);
         }
         if (hot) {
             const auto config = models::inkling2::parse_text_config(

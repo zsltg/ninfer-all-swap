@@ -243,4 +243,29 @@ build_engine_memory_budget(std::span<const DeviceAdmissionBudget> device_budgets
     return out;
 }
 
+// Clamp each rank's measured free VRAM to the per-device ceiling in `memory_budget`.
+// When several ranks share one CUDA device, divide that device's ceiling evenly across them.
+[[nodiscard]] inline std::vector<std::uint64_t>
+clamp_rank_free_bytes(std::span<const std::uint64_t> free_bytes,
+                      std::span<const int> rank_devices,
+                      const std::optional<EngineMemoryBudget>& memory_budget) {
+    std::vector<std::uint64_t> out(free_bytes.begin(), free_bytes.end());
+    if (!memory_budget || memory_budget->devices.empty()) { return out; }
+    const std::size_t count = std::min(out.size(), rank_devices.size());
+    for (std::size_t rank = 0; rank < count; ++rank) {
+        const int dev = rank_devices[rank];
+        const auto it = std::find_if(
+            memory_budget->devices.begin(), memory_budget->devices.end(),
+            [dev](const DeviceMemoryCeiling& c) { return c.device == dev; });
+        if (it == memory_budget->devices.end()) { continue; }
+        std::size_t sharing = 0;
+        for (std::size_t other = 0; other < count; ++other) {
+            if (rank_devices[other] == dev) { ++sharing; }
+        }
+        const std::uint64_t cap = sharing > 0 ? it->budget_bytes / sharing : it->budget_bytes;
+        out[rank]               = std::min(out[rank], cap);
+    }
+    return out;
+}
+
 } // namespace ninfer::runtime

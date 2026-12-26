@@ -33,6 +33,7 @@
 #include "runtime/engine/effective_thinking_budget.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/host_memory.h"
+#include "runtime/engine/memory_budget.h"
 #include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/score_window.h"
@@ -216,8 +217,10 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
             load.expert_split = models::hy4_flash::default_expert_split(
-                reader, rank_free_bytes(device), rank_copy_bandwidth(device),
-                options.first_device_reserve_bytes);
+                reader,
+                runtime::clamp_rank_free_bytes(rank_free_bytes(device), device.device_ids(),
+                                               options.memory_budget),
+                rank_copy_bandwidth(device), options.first_device_reserve_bytes);
         }
         if (hot) {
             const std::vector<std::size_t> widths(text_cfg.moe_layer_count(),

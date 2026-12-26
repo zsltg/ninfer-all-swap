@@ -33,6 +33,7 @@
 #include "ninfer/ops/speculative_round.h"
 #include "runtime/contract/draft_sampling.h"
 #include "runtime/contract/execution.h"
+#include "runtime/engine/memory_budget.h"
 #include "runtime/contract/grammar_masks.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/contract/mtp_adaptive.h"
@@ -538,7 +539,10 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         load.tensor_split = options.tensor_split;
         if (load.tensor_split.empty()) {
             load.tensor_split = models::qwen4_exp::default_tensor_split(
-                reader, load, rank_free_bytes(device), rank_copy_bandwidth(device));
+                reader, load,
+                runtime::clamp_rank_free_bytes(rank_free_bytes(device), device.device_ids(),
+                                               options.memory_budget),
+                rank_copy_bandwidth(device));
         }
     }
     // A tower that crowds the context off the device costs every prompt and round more than an

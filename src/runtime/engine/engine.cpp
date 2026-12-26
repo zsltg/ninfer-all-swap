@@ -27,6 +27,7 @@
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/load_estimate.h"
+#include "runtime/engine/memory_budget.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/deepseek_v41_core.h"
 #include "runtime/engine/flint_core.h"
@@ -566,7 +567,11 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // code, Russian and a proof changed by -2.4 to +2.1% with device experts and -2.9 to +1.8%
         // with host experts, a document's summary and quotes by -1.8 and +0.5%.
         const bool device = options.expert_residency == ExpertResidency::Device;
-        if (options.max_concurrency > (device ? kMaximumSpeculativeRows : 1) ||
+        const bool zero_multi_model_cache =
+            !device && !options.expert_cache_bytes && options.memory_budget &&
+            options.memory_budget->multi_model_sizing;
+        if (zero_multi_model_cache ||
+            options.max_concurrency > (device ? kMaximumSpeculativeRows : 1) ||
             !artifact::Reader(options.artifact_path).directory().components.contains("dspark")) {
             return options;
         }
@@ -1253,7 +1258,8 @@ public:
                         : 0ULL;
                 cap = std::min(cap, avail);
             }
-            options.hybrid_experts.host_bytes = cap;
+            options.hybrid_experts.host_bytes        = cap;
+            engine_options.hybrid_experts.host_bytes = cap;
         }
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
         construct(std::move(engine_options));
@@ -1303,13 +1309,22 @@ public:
             }
         }();
         if (layers.empty()) { return; }
-        const auto& held                      = layers.front(); // each device's experts of a layer
-        constexpr double kept                 = double(1ULL << 30);
-        const std::vector<std::uint64_t> free = rank_free_bytes(device);
+        const auto& held                          = layers.front(); // each device's experts of a layer
+        constexpr double kept                     = double(1ULL << 30);
+        const std::vector<std::uint64_t> raw_free = rank_free_bytes(device);
+        const std::vector<std::uint64_t> start_budget =
+            runtime::clamp_rank_free_bytes(free_at_start, device.device_ids(),
+                                           options.memory_budget);
         double room = 0.0, expert = std::numeric_limits<double>::max();
-        for (std::size_t rank = 1; rank < free.size(); ++rank) {
-            room += std::max(0.0, double(free[rank]) - kept);
-            expert = std::min(expert, (double(free_at_start[rank]) - double(free[rank])) /
+        for (std::size_t rank = 1; rank < raw_free.size(); ++rank) {
+            const std::uint64_t used = free_at_start[rank] > raw_free[rank]
+                                           ? free_at_start[rank] - raw_free[rank]
+                                           : 0ULL;
+            const std::uint64_t budgeted_free =
+                start_budget[rank] > used ? start_budget[rank] - used : 0ULL;
+            const std::uint64_t rank_free = std::min(raw_free[rank], budgeted_free);
+            room += std::max(0.0, double(rank_free) - kept);
+            expert = std::min(expert, double(used) /
                                           double(std::max<std::size_t>(held[rank].size(), 1)));
         }
         const double movable = std::min(room, expert * (double(held[0].size()) - 1.0));
@@ -1424,7 +1439,7 @@ public:
                                own_family_artifact(options.artifact_path);
             const bool drafts = options.speculative.automatic &&
                                 options.speculative.backend != SpeculativeBackend::None;
-            if (!tower && !drafts && !divides) {
+            if (!tower && !drafts && !divides && !worked) {
                 attempt_family();
                 return;
             }

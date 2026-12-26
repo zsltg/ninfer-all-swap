@@ -13,6 +13,7 @@
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/diagnostics.h"
+#include "runtime/engine/memory_budget.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/weight_values.h"
 
@@ -162,7 +163,9 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                            (divided &&
                             (name == "text/output_head" || name.starts_with("dflash2/layers/")));
                 },
-                rank_free_bytes(device), rank_copy_bandwidth(device));
+                runtime::clamp_rank_free_bytes(rank_free_bytes(device), device.device_ids(),
+                                               options.memory_budget),
+                rank_copy_bandwidth(device));
         }
         if (load.tensor_split.size() != device.size()) {
             throw std::invalid_argument("--tensor-split: one share per device");

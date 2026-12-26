@@ -8,6 +8,7 @@
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/diagnostics.h"
+#include "runtime/engine/memory_budget.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/weight_values.h"
@@ -153,8 +154,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                 [](std::string_view name) {
                     return name.ends_with("/experts/w1") || name.ends_with("/experts/w2");
                 },
-                rank_free_bytes(device), rank_copy_bandwidth(device),
-                options.first_device_reserve_bytes);
+                runtime::clamp_rank_free_bytes(rank_free_bytes(device), device.device_ids(),
+                                               options.memory_budget),
+                rank_copy_bandwidth(device), options.first_device_reserve_bytes);
         }
         if (hot) {
             const std::string layout =

@@ -33,6 +33,7 @@
 #include "runtime/engine/effective_thinking_budget.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/host_memory.h"
+#include "runtime/engine/memory_budget.h"
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
@@ -157,7 +158,10 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
             load.expert_split = models::flint::default_expert_split(
-                reader, rank_free_bytes(device), rank_copy_bandwidth(device), load.dspine,
+                reader,
+                runtime::clamp_rank_free_bytes(rank_free_bytes(device), device.device_ids(),
+                                               options.memory_budget),
+                rank_copy_bandwidth(device), load.dspine,
                 options.first_device_reserve_bytes);
         }
         if (hot) {
