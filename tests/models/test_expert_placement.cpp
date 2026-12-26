@@ -339,6 +339,40 @@ void capacity_cases() {
                 four_adjusted[1][0].end();
         check(f0 <= 30720 * mib && f1 <= 22532 * mib && moved_l1_both,
               "place_experts_within_limits explores distinct exposed boundaries in search");
+
+        // Six-layer case where layers 0, 2..5 and layer 1 share the first two boundary sizes
+        // (36, 36 MiB) and differ only at the third expert (76 vs 20 MiB). Moving 36 + 36 + 20 MiB
+        // from layer 1 covers the 92 MiB deficit inside the 96 MiB slack.
+        std::vector<std::vector<std::uint64_t>> six_layers(6,
+                                                           std::vector<std::uint64_t>(256, 44 * mib));
+        for (std::size_t l : {0UL, 2UL, 3UL, 4UL, 5UL}) {
+            six_layers[l][127] = 28 * mib;
+            six_layers[l][128] = 36 * mib;
+            six_layers[l][129] = 36 * mib;
+            six_layers[l][130] = 76 * mib;
+        }
+        six_layers[1][127] = 28 * mib;
+        six_layers[1][128] = 36 * mib;
+        six_layers[1][129] = 36 * mib;
+        six_layers[1][130] = 20 * mib;
+        six_layers[1][131] = 100 * mib;
+        const auto six_adjusted = place_experts_within_limits(
+            256, 6, even_ends, {}, six_layers,
+            std::vector<std::uint64_t>{41984 * mib, 33796 * mib}, 8 * gib);
+        std::uint64_t s0 = 8 * gib, s1 = 0;
+        for (std::size_t l = 0; l < 6; ++l) {
+            for (const std::uint32_t e : six_adjusted[l][0]) { s0 += six_layers[l][e]; }
+            for (const std::uint32_t e : six_adjusted[l][1]) { s1 += six_layers[l][e]; }
+        }
+        const bool moved_l1_three =
+            std::find(six_adjusted[1][0].begin(), six_adjusted[1][0].end(), 128U) !=
+                six_adjusted[1][0].end() &&
+            std::find(six_adjusted[1][0].begin(), six_adjusted[1][0].end(), 129U) !=
+                six_adjusted[1][0].end() &&
+            std::find(six_adjusted[1][0].begin(), six_adjusted[1][0].end(), 130U) !=
+                six_adjusted[1][0].end();
+        check(s0 <= 41984 * mib && s1 <= 33796 * mib && moved_l1_three,
+              "place_experts_within_limits explores layers differing at the third boundary expert");
     }
 }
 
