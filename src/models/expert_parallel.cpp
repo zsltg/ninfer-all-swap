@@ -10,6 +10,7 @@
 #include <numeric>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 
 namespace ninfer::models {
 
@@ -438,19 +439,33 @@ ExpertOwners place_experts_within_limits(std::uint32_t experts, std::size_t laye
                 std::size_t layer;
                 int dir;
                 std::uint64_t sz;
+                std::uint64_t next_sz;
             };
             std::vector<Candidate> cands;
-            std::set<std::pair<int, std::uint64_t>> seen;
+            std::set<std::tuple<int, std::uint64_t, std::uint64_t>> seen;
             for (std::size_t layer = 0; layer < layers; ++layer) {
                 const std::uint64_t lo = layer_cuts[layer][r];
                 const std::uint64_t hi = layer_cuts[layer][r + 1];
                 if (hi - lo <= 1) { continue; }
-                auto add = [&](int dir, std::uint64_t sz, std::size_t neighbor) {
+                auto add = [&](int dir, std::uint64_t sz, std::uint64_t next_sz,
+                               std::size_t neighbor) {
                     if (rank_bytes[neighbor] + sz > free_bytes[neighbor]) { return; }
-                    if (seen.insert({dir, sz}).second) { cands.push_back({layer, dir, sz}); }
+                    if (seen.insert({dir, sz, next_sz}).second) {
+                        cands.push_back({layer, dir, sz, next_sz});
+                    }
                 };
-                if (r > 0) { add(-1, bytes[layer].at(orders[layer][lo]), r - 1); }
-                if (r + 1 < ranks) { add(+1, bytes[layer].at(orders[layer][hi - 1]), r + 1); }
+                if (r > 0) {
+                    const std::uint64_t sz = bytes[layer].at(orders[layer][lo]);
+                    const std::uint64_t next_sz =
+                        hi - lo > 2 ? bytes[layer].at(orders[layer][lo + 1]) : 0ULL;
+                    add(-1, sz, next_sz, r - 1);
+                }
+                if (r + 1 < ranks) {
+                    const std::uint64_t sz = bytes[layer].at(orders[layer][hi - 1]);
+                    const std::uint64_t next_sz =
+                        hi - lo > 2 ? bytes[layer].at(orders[layer][hi - 2]) : 0ULL;
+                    add(+1, sz, next_sz, r + 1);
+                }
             }
             for (const auto& c : cands) {
                 apply_move(layer_cuts, rank_bytes, r, c.layer, c.dir, c.sz);

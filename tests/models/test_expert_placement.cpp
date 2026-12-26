@@ -309,6 +309,36 @@ void capacity_cases() {
                 three_adjusted[0][0].end();
         check(t0 <= 25089 * mib && t1 <= 16900 * mib && moved_l1_128,
               "place_experts_within_limits picks single deficit-covering move on layer 1");
+
+        // P2: four-layer case where layers 0, 2, 3 and layer 1 share the same first boundary
+        // expert size (36 MiB), but layer 1 exposes a 24 MiB expert while the others expose 68 MiB.
+        // Moving 36 + 24 MiB from layer 1 covers the 60 MiB deficit inside the 64 MiB slack.
+        std::vector<std::vector<std::uint64_t>> four_layers(4,
+                                                            std::vector<std::uint64_t>(256, 44 * mib));
+        for (std::size_t l : {0UL, 2UL, 3UL}) {
+            four_layers[l][127] = 28 * mib;
+            four_layers[l][128] = 36 * mib;
+            four_layers[l][129] = 68 * mib;
+        }
+        four_layers[1][127] = 28 * mib;
+        four_layers[1][128] = 36 * mib;
+        four_layers[1][129] = 24 * mib;
+        four_layers[1][130] = 88 * mib;
+        const auto four_adjusted = place_experts_within_limits(
+            256, 4, even_ends, {}, four_layers,
+            std::vector<std::uint64_t>{30720 * mib, 22532 * mib}, 8 * gib);
+        std::uint64_t f0 = 8 * gib, f1 = 0;
+        for (std::size_t l = 0; l < 4; ++l) {
+            for (const std::uint32_t e : four_adjusted[l][0]) { f0 += four_layers[l][e]; }
+            for (const std::uint32_t e : four_adjusted[l][1]) { f1 += four_layers[l][e]; }
+        }
+        const bool moved_l1_both =
+            std::find(four_adjusted[1][0].begin(), four_adjusted[1][0].end(), 128U) !=
+                four_adjusted[1][0].end() &&
+            std::find(four_adjusted[1][0].begin(), four_adjusted[1][0].end(), 129U) !=
+                four_adjusted[1][0].end();
+        check(f0 <= 30720 * mib && f1 <= 22532 * mib && moved_l1_both,
+              "place_experts_within_limits explores distinct exposed boundaries in search");
     }
 }
 
