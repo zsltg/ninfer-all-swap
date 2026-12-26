@@ -4344,7 +4344,9 @@ int main() {
             std::atomic<std::uint64_t> m2_admitted_vram_cap{0};
             std::mutex gate_mu;
             std::condition_variable gate_cv;
-            int in_factory = 0;
+            int active_in_factory         = 0;
+            int max_concurrent_in_factory = 0;
+            std::atomic<bool> both_overlapped{true};
             RegistryPolicy policy;
             policy.models_max            = 0;
             policy.memory_aware          = true;
@@ -4360,11 +4362,21 @@ int main() {
                     }
                     {
                         std::unique_lock lk(gate_mu);
-                        ++in_factory;
+                        ++active_in_factory;
+                        max_concurrent_in_factory =
+                            std::max(max_concurrent_in_factory, active_in_factory);
                         gate_cv.notify_all();
-                        gate_cv.wait_for(lk, std::chrono::seconds(2), [&] { return in_factory >= 2; });
+                        const bool synced = gate_cv.wait_for(
+                            lk, std::chrono::seconds(2),
+                            [&] { return max_concurrent_in_factory >= 2; });
+                        if (!synced) { both_overlapped.store(false); }
                     }
-                    return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+                    auto svc = std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+                    {
+                        std::lock_guard lk(gate_mu);
+                        --active_in_factory;
+                    }
+                    return svc;
                 },
                 true,
                 {.probe     = [&](const auto& devs) { return mem.probe(devs); },
@@ -4381,7 +4393,8 @@ int main() {
             t2.join();
             expect(saw_multi_model_cold_estimate.load(),
                    "multi-model cold estimate passes multi_model_sizing = true to estimator");
-            expect(in_factory == 2 && m1_admitted_vram_cap.load() == 8 * kGiB &&
+            expect(both_overlapped.load() && max_concurrent_in_factory >= 2 &&
+                       active_in_factory == 0 && m1_admitted_vram_cap.load() == 8 * kGiB &&
                        m2_admitted_vram_cap.load() == 8 * kGiB,
                    "overlapping explicit concurrent loads cap each device budget to its own reservation");
         }

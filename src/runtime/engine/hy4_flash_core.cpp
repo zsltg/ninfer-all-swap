@@ -216,11 +216,12 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     if (options.tensor_parallel) {
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
+            const auto clamped_free = runtime::clamp_rank_free_bytes(
+                rank_free_bytes(device), device.device_ids(), options.memory_budget);
             load.expert_split = models::hy4_flash::default_expert_split(
-                reader,
-                runtime::clamp_rank_free_bytes(rank_free_bytes(device), device.device_ids(),
-                                               options.memory_budget),
-                rank_copy_bandwidth(device), options.first_device_reserve_bytes);
+                reader, clamped_free, rank_copy_bandwidth(device),
+                options.first_device_reserve_bytes);
+            if (options.memory_budget) { load.expert_rank_limits = clamped_free; }
         }
         if (hot) {
             const std::vector<std::size_t> widths(text_cfg.moe_layer_count(),

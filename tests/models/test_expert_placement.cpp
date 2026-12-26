@@ -205,6 +205,71 @@ void capacity_cases() {
         } catch (const ninfer::DeviceMemoryExhausted&) { threw = true; }
         check(threw, "bounded_expert_shares rejects infeasible hard limits");
     }
+
+    // P2: when rank 0 has less than one expert of room after fixed weights, bounded_expert_shares
+    // must throw DeviceMemoryExhausted rather than returning a 0.0 share (which fails split_shares
+    // with std::invalid_argument and bypasses memory recovery).
+    {
+        constexpr std::uint64_t mib = 1ULL << 20;
+        bool threw                  = false;
+        try {
+            (void)bounded_expert_shares(std::vector<std::uint64_t>{8232 * mib, 24576 * mib},
+                                        std::vector<double>{1.0, 3.0}, 8 * gib, 22 * gib, {}, 256);
+        } catch (const ninfer::DeviceMemoryExhausted&) { threw = true; }
+        check(threw, "bounded_expert_shares rejects rank 0 with room for zero experts");
+    }
+
+    // P1: unequal expert sizes (Hy4-Flash STQ) checked against actual per-rank placed bytes for
+    // both contiguous and profile-based placement.
+    {
+        constexpr std::uint64_t mib = 1ULL << 20;
+        std::vector<std::uint64_t> sizes(256, 88 * mib);
+        sizes[70] = 64 * mib;
+        sizes[71] = 112 * mib;
+        const std::vector<std::vector<std::uint64_t>> bytes{sizes};
+        const std::vector<std::uint64_t> ends{0, 71, 256};
+
+        // Contiguous: GPU 0 has 84 MiB free (cannot take 112 MiB expert 71) and GPU 1 is 16 MiB
+        // over its 16,288 MiB limit -> no boundary fits, must throw DeviceMemoryExhausted.
+        bool threw = false;
+        try {
+            (void)place_experts_within_limits(
+                256, 1, ends, {}, bytes, std::vector<std::uint64_t>{14500 * mib, 16288 * mib},
+                8 * gib);
+        } catch (const ninfer::DeviceMemoryExhausted&) { threw = true; }
+        check(threw, "place_experts_within_limits rejects unequal contiguous overrun");
+
+        // Contiguous with room on GPU 0 (14,600 MiB): shifts boundary expert 71 to GPU 0.
+        const auto adjusted = place_experts_within_limits(
+            256, 1, ends, {}, bytes, std::vector<std::uint64_t>{14600 * mib, 16288 * mib},
+            8 * gib);
+        std::uint64_t r0 = 8 * gib, r1 = 0;
+        for (const std::uint32_t e : adjusted[0][0]) { r0 += sizes[e]; }
+        for (const std::uint32_t e : adjusted[0][1]) { r1 += sizes[e]; }
+        check(r0 <= 14600 * mib && r1 <= 16288 * mib,
+              "place_experts_within_limits shifts contiguous boundary when adjacent rank has room");
+
+        // Profile-based placement: reverse order puts the heavy expert at the cut; verify both
+        // rejection when tight and boundary shift when room exists.
+        std::vector<std::uint64_t> profile(256);
+        for (std::uint32_t i = 0; i < 256; ++i) { profile[i] = 256 - i; }
+        bool threw_profile = false;
+        try {
+            (void)place_experts_within_limits(
+                256, 1, ends, std::vector<std::vector<std::uint64_t>>{profile}, bytes,
+                std::vector<std::uint64_t>{14500 * mib, 16288 * mib}, 8 * gib);
+        } catch (const ninfer::DeviceMemoryExhausted&) { threw_profile = true; }
+        check(threw_profile, "place_experts_within_limits rejects unequal profile overrun");
+
+        const auto adjusted_profile = place_experts_within_limits(
+            256, 1, ends, std::vector<std::vector<std::uint64_t>>{profile}, bytes,
+            std::vector<std::uint64_t>{14600 * mib, 16288 * mib}, 8 * gib);
+        std::uint64_t p0 = 8 * gib, p1 = 0;
+        for (const std::uint32_t e : adjusted_profile[0][0]) { p0 += sizes[e]; }
+        for (const std::uint32_t e : adjusted_profile[0][1]) { p1 += sizes[e]; }
+        check(p0 <= 14600 * mib && p1 <= 16288 * mib,
+              "place_experts_within_limits shifts profile boundary when adjacent rank has room");
+    }
 }
 
 } // namespace

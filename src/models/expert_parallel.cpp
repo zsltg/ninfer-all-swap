@@ -91,7 +91,7 @@ exact_expert_shares(std::span<const std::uint64_t> room_bytes, std::span<const d
                double(divided) * double(count) / double(experts) > double(room_bytes[r]) + 1e-6) {
             --count;
         }
-        if (r > 0 && count == 0) { return std::nullopt; }
+        if (count == 0) { return std::nullopt; }
         max_e[r] = count;
         max_sum += count;
     }
@@ -105,16 +105,16 @@ exact_expert_shares(std::span<const std::uint64_t> room_bytes, std::span<const d
     for (std::size_t r = 0; r < ranks; ++r) {
         const double target = ideal[r] * double(experts);
         std::uint64_t base  = std::min(max_e[r], static_cast<std::uint64_t>(std::floor(target)));
-        if (r > 0 && base == 0) { base = 1; }
+        if (base == 0) { base = 1; }
         counts[r] = base;
         frac[r]   = target - double(base);
         assigned += base;
     }
-    // If peer minimum clamping pushed assigned above experts, trim from ranks with slack.
+    // If minimum clamping pushed assigned above experts, trim from ranks with slack.
     while (assigned > experts) {
         std::size_t best = ranks;
         for (std::size_t r = 0; r < ranks; ++r) {
-            const std::uint64_t floor_min = r == 0 ? 0ULL : 1ULL;
+            constexpr std::uint64_t floor_min = 1ULL;
             if (counts[r] <= floor_min) { continue; }
             if (best == ranks || frac[r] < frac[best]) { best = r; }
         }
@@ -298,6 +298,114 @@ ExpertOwners place_experts(std::uint32_t experts, std::size_t layers,
             auto& held = owners[layer][r];
             held.assign(order.begin() + std::ptrdiff_t(cuts[r]),
                         order.begin() + std::ptrdiff_t(cuts[r + 1]));
+            std::sort(held.begin(), held.end());
+        }
+    }
+    return owners;
+}
+
+ExpertOwners place_experts_within_limits(std::uint32_t experts, std::size_t layers,
+                                         std::span<const std::uint64_t> ends,
+                                         std::span<const std::vector<std::uint64_t>> counts,
+                                         std::span<const std::vector<std::uint64_t>> bytes,
+                                         std::span<const std::uint64_t> free_bytes,
+                                         std::uint64_t first) {
+    ExpertOwners owners = place_experts(experts, layers, ends, counts, bytes);
+    if (free_bytes.empty() || bytes.empty()) { return owners; }
+    const std::size_t ranks = ends.size() - 1;
+    if (free_bytes.size() != ranks) {
+        throw std::invalid_argument("expert placement: limits need one entry per rank");
+    }
+
+    // Reconstruct each layer's placement order and boundary cuts so any adjustment preserves both
+    // the routing profile order and the minimum of one expert per rank.
+    std::vector<std::vector<std::uint32_t>> orders(layers, std::vector<std::uint32_t>(experts));
+    std::vector<std::vector<std::uint64_t>> layer_cuts(layers, std::vector<std::uint64_t>(ranks + 1, 0));
+    std::vector<std::uint64_t> rank_bytes(ranks, 0);
+    rank_bytes[0] = first;
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        auto& order = orders[layer];
+        std::iota(order.begin(), order.end(), 0U);
+        if (!counts.empty()) {
+            const auto& routed = counts[layer];
+            std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) {
+                return routed[a] > routed[b];
+            });
+        }
+        std::uint64_t pos = 0;
+        for (std::size_t r = 0; r < ranks; ++r) {
+            layer_cuts[layer][r] = pos;
+            pos += owners[layer][r].size();
+            for (const std::uint32_t e : owners[layer][r]) { rank_bytes[r] += bytes[layer].at(e); }
+        }
+        layer_cuts[layer][ranks] = pos;
+    }
+
+    const auto fits_all = [&]() {
+        for (std::size_t r = 0; r < ranks; ++r) {
+            if (rank_bytes[r] > free_bytes[r]) { return false; }
+        }
+        return true;
+    };
+    if (fits_all()) { return owners; }
+
+    // Greedily shift boundary experts off over-budget ranks onto adjacent ranks with room.
+    bool moved = true;
+    while (!fits_all() && moved) {
+        moved = false;
+        for (std::size_t r = 0; r < ranks; ++r) {
+            while (rank_bytes[r] > free_bytes[r]) {
+                // Find the smallest boundary expert on rank r that fits into r - 1 or r + 1.
+                std::size_t best_layer = layers;
+                int best_dir           = 0; // -1 moves first expert to r-1; +1 moves last to r+1
+                std::uint64_t best_sz  = std::numeric_limits<std::uint64_t>::max();
+                for (std::size_t layer = 0; layer < layers; ++layer) {
+                    const std::uint64_t lo = layer_cuts[layer][r];
+                    const std::uint64_t hi = layer_cuts[layer][r + 1];
+                    if (hi - lo <= 1) { continue; }
+                    if (r > 0) {
+                        const std::uint64_t sz = bytes[layer].at(orders[layer][lo]);
+                        if (rank_bytes[r - 1] + sz <= free_bytes[r - 1] && sz < best_sz) {
+                            best_sz    = sz;
+                            best_layer = layer;
+                            best_dir   = -1;
+                        }
+                    }
+                    if (r + 1 < ranks) {
+                        const std::uint64_t sz = bytes[layer].at(orders[layer][hi - 1]);
+                        if (rank_bytes[r + 1] + sz <= free_bytes[r + 1] && sz < best_sz) {
+                            best_sz    = sz;
+                            best_layer = layer;
+                            best_dir   = +1;
+                        }
+                    }
+                }
+                if (best_layer == layers) { break; }
+                if (best_dir < 0) {
+                    ++layer_cuts[best_layer][r];
+                    rank_bytes[r] -= best_sz;
+                    rank_bytes[r - 1] += best_sz;
+                } else {
+                    --layer_cuts[best_layer][r + 1];
+                    rank_bytes[r] -= best_sz;
+                    rank_bytes[r + 1] += best_sz;
+                }
+                moved = true;
+            }
+        }
+    }
+
+    if (!fits_all()) {
+        throw DeviceMemoryExhausted(
+            "expert parallelism: unequal expert placement exceeds device free memory limits");
+    }
+
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        const auto& order = orders[layer];
+        for (std::size_t r = 0; r < ranks; ++r) {
+            auto& held = owners[layer][r];
+            held.assign(order.begin() + std::ptrdiff_t(layer_cuts[layer][r]),
+                        order.begin() + std::ptrdiff_t(layer_cuts[layer][r + 1]));
             std::sort(held.begin(), held.end());
         }
     }

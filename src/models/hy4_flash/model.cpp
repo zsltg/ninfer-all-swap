@@ -157,11 +157,22 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             }
             bytes.push_back(expert_bytes(reader, banks, config.num_experts));
         }
-        owners = place_experts(config.num_experts, config.moe_layer_count(),
-                               split_shares(config.num_experts,
-                                            unit_positions(config.num_experts, 1),
-                                            options.expert_split),
-                               options.expert_counts, bytes);
+        const auto ends = split_shares(config.num_experts, unit_positions(config.num_experts, 1),
+                                       options.expert_split);
+        if (!options.expert_rank_limits.empty()) {
+            const std::uint64_t fixed = stored_bytes(reader, [](std::string_view name) {
+                return name.starts_with("text/") && !name.ends_with("/moe/gate_up") &&
+                       !name.ends_with("/moe/gate") && !name.ends_with("/moe/up") &&
+                       !name.ends_with("/moe/down") && !name.ends_with("/moe/gate_up_basis") &&
+                       !name.ends_with("/moe/down_basis");
+            });
+            owners = place_experts_within_limits(config.num_experts, config.moe_layer_count(), ends,
+                                                 options.expert_counts, bytes,
+                                                 options.expert_rank_limits, fixed);
+        } else {
+            owners = place_experts(config.num_experts, config.moe_layer_count(), ends,
+                                   options.expert_counts, bytes);
+        }
     } else if (!options.expert_counts.empty()) {
         throw std::invalid_argument("Hy4-Flash: expert placement requires --tensor-parallel");
     } else if (device.size() != 1) {

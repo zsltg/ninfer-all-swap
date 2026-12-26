@@ -96,6 +96,7 @@ struct LoadOptions {
     std::optional<std::uint64_t> expert_locked_bytes;
     ExpertPinning expert_pinning; // which experts those bytes hold
     std::vector<double> expert_split;
+    std::vector<std::uint64_t> expert_rank_limits;
     std::vector<std::vector<std::uint64_t>> expert_counts;
     bool load_engram = true;
     std::filesystem::path engram_table;

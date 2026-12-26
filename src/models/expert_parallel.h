@@ -61,6 +61,17 @@ using ExpertOwners = std::vector<std::vector<std::vector<std::uint32_t>>>;
                                          std::span<const std::vector<std::uint64_t>> counts,
                                          std::span<const std::vector<std::uint64_t>> bytes = {});
 
+// Same as `place_experts`, then checks actual per-rank placed bytes (summed across layers, plus
+// `first` fixed bytes on rank 0) against `free_bytes`. When any rank exceeds its limit, shifts
+// boundary experts within each layer's order to an adjacent rank that still has room (keeping at
+// least one expert on every rank). Throws `DeviceMemoryExhausted` when no placement fits.
+[[nodiscard]] ExpertOwners
+place_experts_within_limits(std::uint32_t experts, std::size_t layers,
+                            std::span<const std::uint64_t> ends,
+                            std::span<const std::vector<std::uint64_t>> counts,
+                            std::span<const std::vector<std::uint64_t>> bytes,
+                            std::span<const std::uint64_t> free_bytes, std::uint64_t first);
+
 // The stored bytes of each of a layer's `experts` experts in the parameters `names`, each of which
 // holds every expert's rows in order, in objects of one format or of several.
 [[nodiscard]] std::vector<std::uint64_t> expert_bytes(const artifact::Reader& reader,
