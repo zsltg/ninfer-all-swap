@@ -4326,7 +4326,7 @@ int main() {
         g1_held_unloaded_bulk_release_and_progress();
         g2_models_cache_dir_and_prefix_cache_rules();
 
-        // Follow-up review: explicit --models-load-concurrency > 1 caps each concurrent load's
+        // Follow-up review: explicit --models-load-concurrency > 1 caps each overlapping load's
         // device budget to its own reservation, and multi-model cold estimates pass
         // multi_model_sizing = true to the estimator.
         {
@@ -4339,8 +4339,12 @@ int main() {
                 {"m1", {.device = 0, .vram_bytes = 8 * kGiB, .ram_bytes = 2 * kGiB, .pinned_bytes = 1 * kGiB}},
                 {"m2", {.device = 0, .vram_bytes = 8 * kGiB, .ram_bytes = 2 * kGiB, .pinned_bytes = 1 * kGiB}},
             };
-            bool saw_multi_model_cold_estimate = false;
-            std::uint64_t m1_admitted_vram_cap = 0;
+            std::atomic<bool> saw_multi_model_cold_estimate{false};
+            std::atomic<std::uint64_t> m1_admitted_vram_cap{0};
+            std::atomic<std::uint64_t> m2_admitted_vram_cap{0};
+            std::mutex gate_mu;
+            std::condition_variable gate_cv;
+            int in_factory = 0;
             RegistryPolicy policy;
             policy.models_max            = 0;
             policy.memory_aware          = true;
@@ -4349,9 +4353,16 @@ int main() {
             ModelRegistry reg(
                 {model("m1"), model("m2")}, policy,
                 [&](const ModelDefinition& def) {
-                    if (def.id == "m1" && def.options.memory_budget &&
-                        !def.options.memory_budget->devices.empty()) {
-                        m1_admitted_vram_cap = def.options.memory_budget->devices[0].budget_bytes;
+                    if (def.options.memory_budget && !def.options.memory_budget->devices.empty()) {
+                        const std::uint64_t cap = def.options.memory_budget->devices[0].budget_bytes;
+                        if (def.id == "m1") { m1_admitted_vram_cap.store(cap); }
+                        if (def.id == "m2") { m2_admitted_vram_cap.store(cap); }
+                    }
+                    {
+                        std::unique_lock lk(gate_mu);
+                        ++in_factory;
+                        gate_cv.notify_all();
+                        gate_cv.wait_for(lk, std::chrono::seconds(2), [&] { return in_factory >= 2; });
                     }
                     return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
                 },
@@ -4360,15 +4371,19 @@ int main() {
                  .estimator = [&](const ModelDefinition& def,
                                   const std::optional<ninfer::EngineMemoryBudget>& budget) {
                      if (budget && budget->multi_model_sizing && budget->devices.empty()) {
-                         saw_multi_model_cold_estimate = true;
+                         saw_multi_model_cold_estimate.store(true);
                      }
                      return sim_estimator(specs)(def, budget);
                  }});
-            { auto l = reg.acquire("m1"); }
-            expect(saw_multi_model_cold_estimate,
+            std::thread t1([&] { auto l = reg.acquire("m1"); });
+            std::thread t2([&] { auto l = reg.acquire("m2"); });
+            t1.join();
+            t2.join();
+            expect(saw_multi_model_cold_estimate.load(),
                    "multi-model cold estimate passes multi_model_sizing = true to estimator");
-            expect(m1_admitted_vram_cap == 8 * kGiB,
-                   "explicit concurrent load caps device budget to its own reservation");
+            expect(in_factory == 2 && m1_admitted_vram_cap.load() == 8 * kGiB &&
+                       m2_admitted_vram_cap.load() == 8 * kGiB,
+                   "overlapping explicit concurrent loads cap each device budget to its own reservation");
         }
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';

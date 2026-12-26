@@ -168,17 +168,32 @@ void capacity_cases() {
         expert_capacities(std::vector<std::uint64_t>{gib, 2 * gib}, 8 * gib, 4 * gib, {});
     check(full[0] > 0.0 && near(full[0], 0.0) && near(full[1], 0.25), "no room on the first rank");
 
-    // When margin-reduced capacities sum below 1.0, bounded_expert_shares falls back to hard
-    // free-memory limits instead of pure speed ratios so a peer never exceeds its limit.
+    // When margin-reduced capacities sum below 1.0, bounded_expert_shares falls back to exact
+    // whole-expert shares so a peer never exceeds its limit even after rounding, and keeps the
+    // 1 GiB peer margin whenever the GPUs can still hold all experts.
     {
-        const std::vector<std::uint64_t> clamped{16 * gib, 16 * gib};
+        constexpr std::uint64_t mib = 1ULL << 20;
         const std::vector<double> speed{1.0, 3.0};
-        const auto shares = bounded_expert_shares(clamped, speed, 8 * gib, 22 * gib);
-        const auto ends   = ninfer::split_experts(256, shares);
-        const std::uint64_t peer_experts = ends[2] - ends[1];
-        const std::uint64_t peer_bytes   = (22 * gib * peer_experts) / 256;
-        check(shares[1] <= 16.0 / 22.0 + 1e-9 && peer_bytes <= 16 * gib,
-              "bounded_expert_shares caps peer GPU below its 16 GiB limit");
+        for (const std::uint64_t peer_limit : {16384 * mib, 16336 * mib}) {
+            const std::vector<std::uint64_t> clamped{16384 * mib, peer_limit};
+            const auto shares = bounded_expert_shares(clamped, speed, 8 * gib, 22 * gib, {}, 256);
+            const auto ends   = ninfer::split_experts(256, shares);
+            const std::uint64_t root_experts = ends[1] - ends[0];
+            const std::uint64_t peer_experts = ends[2] - ends[1];
+            const std::uint64_t root_bytes   = 8 * gib + (22 * gib * root_experts) / 256;
+            const std::uint64_t peer_bytes   = (22 * gib * peer_experts) / 256;
+            check(root_bytes <= 16384 * mib && peer_bytes + gib <= peer_limit,
+                  "bounded_expert_shares keeps rounded experts inside both limits with peer margin");
+        }
+        // Tight case with less than 1 GiB peer slack: falls back to exact hard whole-expert cap
+        // (16,336 MiB / 88 MiB = 185 experts -> 16,280 MiB <= 16,336 MiB).
+        const std::vector<std::uint64_t> tight{14500 * mib, 16336 * mib};
+        const auto tight_shares = bounded_expert_shares(tight, speed, 8 * gib, 22 * gib, {}, 256);
+        const auto tight_ends   = ninfer::split_experts(256, tight_shares);
+        const std::uint64_t tight_root_bytes = 8 * gib + (22 * gib * (tight_ends[1] - tight_ends[0])) / 256;
+        const std::uint64_t tight_peer_bytes = (22 * gib * (tight_ends[2] - tight_ends[1])) / 256;
+        check(tight_root_bytes <= 14500 * mib && tight_peer_bytes <= 16336 * mib,
+              "bounded_expert_shares prevents whole-expert rounding overrun on tight peer limit");
     }
 
     // When even hard limits cannot hold fixed + divided weights, bounded_expert_shares throws.
@@ -186,7 +201,7 @@ void capacity_cases() {
         bool threw = false;
         try {
             (void)bounded_expert_shares(std::vector<std::uint64_t>{12 * gib, 12 * gib},
-                                        std::vector<double>{1.0, 3.0}, 8 * gib, 22 * gib);
+                                        std::vector<double>{1.0, 3.0}, 8 * gib, 22 * gib, {}, 256);
         } catch (const ninfer::DeviceMemoryExhausted&) { threw = true; }
         check(threw, "bounded_expert_shares rejects infeasible hard limits");
     }

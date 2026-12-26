@@ -4,6 +4,7 @@
 #include "core/tensor_split.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <numeric>
@@ -51,33 +52,150 @@ std::vector<double> expert_capacities(std::span<const std::uint64_t> free_bytes,
     return capacity;
 }
 
+namespace {
+
+[[nodiscard]] std::uint64_t routed_expert_count(const artifact::Reader& reader) {
+    const auto it = reader.directory().components.find("text");
+    if (it == reader.directory().components.end()) { return 0; }
+    const auto& cfg = it->second.config;
+    if (const auto n = cfg.find("num_experts"); n != cfg.end() && n->is_number_unsigned()) {
+        return n->get<std::uint64_t>();
+    }
+    if (const auto n = cfg.find("n_routed_experts"); n != cfg.end() && n->is_number_unsigned()) {
+        return n->get<std::uint64_t>();
+    }
+    if (const auto moe = cfg.find("moe"); moe != cfg.end() && moe->is_object()) {
+        if (const auto n = moe->find("num_experts"); n != moe->end() && n->is_number_unsigned()) {
+            return n->get<std::uint64_t>();
+        }
+    }
+    return 0;
+}
+
+// Compute exact integer-multiple shares for `experts` whole experts so that `split_experts`
+// assigns each rank at most `max_e[r]` experts (and at least 1 to every peer rank r > 0).
+// Returns std::nullopt when no valid integer placement exists.
+[[nodiscard]] std::optional<std::vector<double>>
+exact_expert_shares(std::span<const std::uint64_t> room_bytes, std::span<const double> speed,
+                    std::uint64_t divided, std::uint64_t experts) {
+    const std::size_t ranks = room_bytes.size();
+    std::vector<std::uint64_t> max_e(ranks, 0);
+    std::uint64_t max_sum = 0;
+    for (std::size_t r = 0; r < ranks; ++r) {
+        std::uint64_t count =
+            std::min(experts, static_cast<std::uint64_t>(
+                                  std::floor(double(room_bytes[r]) * double(experts) /
+                                             double(divided))));
+        // Guard against floating-point overshoot by checking ceiling bytes per expert.
+        while (count > 0 &&
+               double(divided) * double(count) / double(experts) > double(room_bytes[r]) + 1e-6) {
+            --count;
+        }
+        if (r > 0 && count == 0) { return std::nullopt; }
+        max_e[r] = count;
+        max_sum += count;
+    }
+    if (max_sum < experts) { return std::nullopt; }
+    std::vector<double> cap(ranks, 0.0);
+    for (std::size_t r = 0; r < ranks; ++r) { cap[r] = double(max_e[r]) / double(experts); }
+    const std::vector<double> ideal = fill_shares(speed, cap);
+    std::vector<std::uint64_t> counts(ranks, 0);
+    std::vector<double> frac(ranks, 0.0);
+    std::uint64_t assigned = 0;
+    for (std::size_t r = 0; r < ranks; ++r) {
+        const double target = ideal[r] * double(experts);
+        std::uint64_t base  = std::min(max_e[r], static_cast<std::uint64_t>(std::floor(target)));
+        if (r > 0 && base == 0) { base = 1; }
+        counts[r] = base;
+        frac[r]   = target - double(base);
+        assigned += base;
+    }
+    // If peer minimum clamping pushed assigned above experts, trim from ranks with slack.
+    while (assigned > experts) {
+        std::size_t best = ranks;
+        for (std::size_t r = 0; r < ranks; ++r) {
+            const std::uint64_t floor_min = r == 0 ? 0ULL : 1ULL;
+            if (counts[r] <= floor_min) { continue; }
+            if (best == ranks || frac[r] < frac[best]) { best = r; }
+        }
+        if (best == ranks) { return std::nullopt; }
+        --counts[best];
+        --assigned;
+    }
+    while (assigned < experts) {
+        std::size_t best = ranks;
+        for (std::size_t r = 0; r < ranks; ++r) {
+            if (counts[r] >= max_e[r]) { continue; }
+            if (best == ranks || frac[r] > frac[best] ||
+                (frac[r] == frac[best] && speed[r] > speed[best])) {
+                best = r;
+            }
+        }
+        if (best == ranks) { return std::nullopt; }
+        ++counts[best];
+        ++assigned;
+    }
+    std::vector<double> out(ranks, 0.0);
+    for (std::size_t r = 0; r < ranks; ++r) { out[r] = double(counts[r]) / double(experts); }
+    return out;
+}
+
+} // namespace
+
 std::vector<double> bounded_expert_shares(std::span<const std::uint64_t> free_bytes,
                                           std::span<const double> speed, std::uint64_t first,
                                           std::uint64_t divided,
-                                          std::optional<std::uint64_t> reserve) {
+                                          std::optional<std::uint64_t> reserve,
+                                          std::uint64_t experts) {
     if (free_bytes.size() < 2 || speed.size() != free_bytes.size()) {
         throw std::invalid_argument("an expert split needs the free bytes and speed of each rank");
     }
     if (divided == 0) { return std::vector<double>(speed.begin(), speed.end()); }
-    const auto soft = expert_capacities(free_bytes, first, divided, reserve);
+    const auto soft            = expert_capacities(free_bytes, first, divided, reserve);
     std::vector<double> shares = fill_shares(speed, soft);
+    std::vector<std::uint64_t> hard_room(free_bytes.size(), 0);
+    std::vector<std::uint64_t> peer_safe_room(free_bytes.size(), 0);
     std::vector<double> hard(free_bytes.size(), 0.0);
-    double hard_sum = 0.0;
+    constexpr std::uint64_t kPeerMargin = 1ULL << 30;
+    double hard_sum                     = 0.0;
     for (std::size_t rank = 0; rank < free_bytes.size(); ++rank) {
         std::uint64_t room = free_bytes[rank];
         if (rank == 0) { room = room > first ? room - first : 0ULL; }
+        hard_room[rank] = room;
+        peer_safe_room[rank] =
+            rank == 0 ? room : (room > kPeerMargin ? room - kPeerMargin : 0ULL);
         hard[rank] = double(room) / double(divided);
         hard_sum += hard[rank];
     }
     const double share_sum = std::accumulate(shares.begin(), shares.end(), 0.0);
     bool exceeds_hard      = false;
-    for (std::size_t rank = 0; rank < shares.size(); ++rank) {
-        if (share_sum <= 0.0 || shares[rank] / share_sum > hard[rank] + 1e-9) {
-            exceeds_hard = true;
-            break;
+    if (experts > 0) {
+        const auto ends = split_experts(experts, shares);
+        for (std::size_t rank = 0; rank < shares.size(); ++rank) {
+            const std::uint64_t count = ends[rank + 1] - ends[rank];
+            if (double(divided) * double(count) / double(experts) >
+                double(hard_room[rank]) + 1e-6) {
+                exceeds_hard = true;
+                break;
+            }
+        }
+    } else {
+        for (std::size_t rank = 0; rank < shares.size(); ++rank) {
+            if (share_sum <= 0.0 || shares[rank] / share_sum > hard[rank] + 1e-9) {
+                exceeds_hard = true;
+                break;
+            }
         }
     }
     if (!exceeds_hard) { return shares; }
+    if (experts > 0) {
+        if (auto safe = exact_expert_shares(peer_safe_room, speed, divided, experts)) {
+            return *safe;
+        }
+        if (auto exact = exact_expert_shares(hard_room, speed, divided, experts)) { return *exact; }
+        throw DeviceMemoryExhausted(
+            "expert parallelism: device free memory limits cannot hold the model weights");
+    }
     if (hard_sum + 1e-9 < 1.0) {
         throw DeviceMemoryExhausted(
             "expert parallelism: device free memory limits cannot hold the model weights");
@@ -99,7 +217,8 @@ std::vector<double> default_expert_split(const artifact::Reader& reader,
     const std::uint64_t first =
         stored_bytes(reader, [&](std::string_view name) { return loaded(name) && !expert(name); });
     if (divided == 0) { return std::vector<double>(speed.begin(), speed.end()); }
-    return bounded_expert_shares(free_bytes, speed, first, divided, reserve);
+    return bounded_expert_shares(free_bytes, speed, first, divided, reserve,
+                                 routed_expert_count(reader));
 }
 
 std::vector<std::uint64_t> expert_bytes(const artifact::Reader& reader,
