@@ -17,7 +17,8 @@ filter = '''
   finding["rule_id"] == "generic-api-key"
   && matchesAny(attributes["path"], [
     `^docs/edge0\.md$`,
-    `^src/ops/linear(_swiglu)?/nvfp4/`
+    `^src/ops/linear(_swiglu)?/nvfp4/`,
+    `^tests/convert/test_muse_glimmer\.py$`
   ])
 ) || (
   finding["rule_id"] == "generic-credential-uri"
