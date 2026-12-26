@@ -249,26 +249,66 @@ void capacity_cases() {
         check(r0 <= 14600 * mib && r1 <= 16288 * mib,
               "place_experts_within_limits shifts contiguous boundary when adjacent rank has room");
 
-        // Profile-based placement: reverse order puts the heavy expert at the cut; verify both
-        // rejection when tight and boundary shift when room exists.
+        // Profile-based placement: ascending counts reverse the order (255 down to 0), placing
+        // indices 185 (64 MiB) and 184 (112 MiB) at positions 70 and 71.
         std::vector<std::uint64_t> profile(256);
-        for (std::uint32_t i = 0; i < 256; ++i) { profile[i] = 256 - i; }
+        for (std::uint32_t i = 0; i < 256; ++i) { profile[i] = i + 1; }
+        std::vector<std::uint64_t> profile_sizes(256, 88 * mib);
+        profile_sizes[185] = 64 * mib;
+        profile_sizes[184] = 112 * mib;
+        const std::vector<std::vector<std::uint64_t>> profile_bytes{profile_sizes};
         bool threw_profile = false;
         try {
             (void)place_experts_within_limits(
-                256, 1, ends, std::vector<std::vector<std::uint64_t>>{profile}, bytes,
+                256, 1, ends, std::vector<std::vector<std::uint64_t>>{profile}, profile_bytes,
                 std::vector<std::uint64_t>{14500 * mib, 16288 * mib}, 8 * gib);
         } catch (const ninfer::DeviceMemoryExhausted&) { threw_profile = true; }
         check(threw_profile, "place_experts_within_limits rejects unequal profile overrun");
 
         const auto adjusted_profile = place_experts_within_limits(
-            256, 1, ends, std::vector<std::vector<std::uint64_t>>{profile}, bytes,
+            256, 1, ends, std::vector<std::vector<std::uint64_t>>{profile}, profile_bytes,
             std::vector<std::uint64_t>{14600 * mib, 16288 * mib}, 8 * gib);
         std::uint64_t p0 = 8 * gib, p1 = 0;
-        for (const std::uint32_t e : adjusted_profile[0][0]) { p0 += sizes[e]; }
-        for (const std::uint32_t e : adjusted_profile[0][1]) { p1 += sizes[e]; }
-        check(p0 <= 14600 * mib && p1 <= 16288 * mib,
-              "place_experts_within_limits shifts profile boundary when adjacent rank has room");
+        for (const std::uint32_t e : adjusted_profile[0][0]) { p0 += profile_sizes[e]; }
+        for (const std::uint32_t e : adjusted_profile[0][1]) { p1 += profile_sizes[e]; }
+        const bool moved_184_to_gpu0 =
+            std::find(adjusted_profile[0][0].begin(), adjusted_profile[0][0].end(), 184U) !=
+                adjusted_profile[0][0].end() &&
+            std::find(adjusted_profile[0][1].begin(), adjusted_profile[0][1].end(), 184U) ==
+                adjusted_profile[0][1].end();
+        check(p0 <= 14600 * mib && p1 <= 16288 * mib && moved_184_to_gpu0,
+              "place_experts_within_limits shifts reversed-profile expert 184 to GPU 0");
+
+        // P2: three-layer case where moving the smallest boundary expert (36 MiB from layer 0)
+        // leaves too little slack for a second move, while moving expert 128 (44 MiB) from layer 1
+        // covers the 44 MiB deficit in a single move.
+        std::vector<std::vector<std::uint64_t>> three_layers(3,
+                                                             std::vector<std::uint64_t>(256, 44 * mib));
+        three_layers[0][127] = 28 * mib;
+        three_layers[0][128] = 36 * mib;
+        three_layers[0][129] = 68 * mib;
+        three_layers[1][127] = 28 * mib;
+        three_layers[1][128] = 44 * mib;
+        three_layers[1][129] = 60 * mib;
+        three_layers[2][127] = 28 * mib;
+        three_layers[2][128] = 52 * mib;
+        three_layers[2][129] = 52 * mib;
+        const std::vector<std::uint64_t> even_ends{0, 128, 256};
+        const auto three_adjusted = place_experts_within_limits(
+            256, 3, even_ends, {}, three_layers,
+            std::vector<std::uint64_t>{25089 * mib, 16900 * mib}, 8 * gib);
+        std::uint64_t t0 = 8 * gib, t1 = 0;
+        for (std::size_t l = 0; l < 3; ++l) {
+            for (const std::uint32_t e : three_adjusted[l][0]) { t0 += three_layers[l][e]; }
+            for (const std::uint32_t e : three_adjusted[l][1]) { t1 += three_layers[l][e]; }
+        }
+        const bool moved_l1_128 =
+            std::find(three_adjusted[1][0].begin(), three_adjusted[1][0].end(), 128U) !=
+                three_adjusted[1][0].end() &&
+            std::find(three_adjusted[0][0].begin(), three_adjusted[0][0].end(), 128U) ==
+                three_adjusted[0][0].end();
+        check(t0 <= 25089 * mib && t1 <= 16900 * mib && moved_l1_128,
+              "place_experts_within_limits picks single deficit-covering move on layer 1");
     }
 }
 

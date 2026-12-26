@@ -349,50 +349,126 @@ ExpertOwners place_experts_within_limits(std::uint32_t experts, std::size_t laye
     };
     if (fits_all()) { return owners; }
 
-    // Greedily shift boundary experts off over-budget ranks onto adjacent ranks with room.
+    // Try a smart greedy pass first: when an over-budget rank can cover its deficit in one
+    // boundary move, pick the smallest such move that fits; otherwise pick the largest fitting
+    // boundary move. If greedy gets stuck (for example on a subset-sum combination), fall back to
+    // bounded backtracking over distinct-size boundary moves.
+    const auto initial_cuts  = layer_cuts;
+    const auto initial_bytes = rank_bytes;
+
+    const auto apply_move = [&](std::vector<std::vector<std::uint64_t>>& cuts,
+                                std::vector<std::uint64_t>& rbytes, std::size_t r,
+                                std::size_t layer, int dir, std::uint64_t sz) {
+        if (dir < 0) {
+            ++cuts[layer][r];
+            rbytes[r] -= sz;
+            rbytes[r - 1] += sz;
+        } else {
+            --cuts[layer][r + 1];
+            rbytes[r] -= sz;
+            rbytes[r + 1] += sz;
+        }
+    };
+
     bool moved = true;
     while (!fits_all() && moved) {
         moved = false;
         for (std::size_t r = 0; r < ranks; ++r) {
             while (rank_bytes[r] > free_bytes[r]) {
-                // Find the smallest boundary expert on rank r that fits into r - 1 or r + 1.
-                std::size_t best_layer = layers;
-                int best_dir           = 0; // -1 moves first expert to r-1; +1 moves last to r+1
-                std::uint64_t best_sz  = std::numeric_limits<std::uint64_t>::max();
+                const std::uint64_t deficit = rank_bytes[r] - free_bytes[r];
+                std::size_t cover_layer = layers, part_layer = layers;
+                int cover_dir = 0, part_dir = 0;
+                std::uint64_t cover_sz = std::numeric_limits<std::uint64_t>::max();
+                std::uint64_t part_sz  = 0;
                 for (std::size_t layer = 0; layer < layers; ++layer) {
                     const std::uint64_t lo = layer_cuts[layer][r];
                     const std::uint64_t hi = layer_cuts[layer][r + 1];
                     if (hi - lo <= 1) { continue; }
-                    if (r > 0) {
-                        const std::uint64_t sz = bytes[layer].at(orders[layer][lo]);
-                        if (rank_bytes[r - 1] + sz <= free_bytes[r - 1] && sz < best_sz) {
-                            best_sz    = sz;
-                            best_layer = layer;
-                            best_dir   = -1;
+                    auto consider = [&](int dir, std::uint64_t sz, std::size_t neighbor) {
+                        if (rank_bytes[neighbor] + sz > free_bytes[neighbor]) { return; }
+                        if (sz >= deficit) {
+                            if (sz < cover_sz) {
+                                cover_sz    = sz;
+                                cover_layer = layer;
+                                cover_dir   = dir;
+                            }
+                        } else if (sz > part_sz) {
+                            part_sz    = sz;
+                            part_layer = layer;
+                            part_dir   = dir;
                         }
-                    }
+                    };
+                    if (r > 0) { consider(-1, bytes[layer].at(orders[layer][lo]), r - 1); }
                     if (r + 1 < ranks) {
-                        const std::uint64_t sz = bytes[layer].at(orders[layer][hi - 1]);
-                        if (rank_bytes[r + 1] + sz <= free_bytes[r + 1] && sz < best_sz) {
-                            best_sz    = sz;
-                            best_layer = layer;
-                            best_dir   = +1;
-                        }
+                        consider(+1, bytes[layer].at(orders[layer][hi - 1]), r + 1);
                     }
                 }
-                if (best_layer == layers) { break; }
-                if (best_dir < 0) {
-                    ++layer_cuts[best_layer][r];
-                    rank_bytes[r] -= best_sz;
-                    rank_bytes[r - 1] += best_sz;
+                if (cover_layer != layers) {
+                    apply_move(layer_cuts, rank_bytes, r, cover_layer, cover_dir, cover_sz);
+                    moved = true;
+                } else if (part_layer != layers) {
+                    apply_move(layer_cuts, rank_bytes, r, part_layer, part_dir, part_sz);
+                    moved = true;
                 } else {
-                    --layer_cuts[best_layer][r + 1];
-                    rank_bytes[r] -= best_sz;
-                    rank_bytes[r + 1] += best_sz;
+                    break;
                 }
-                moved = true;
             }
         }
+    }
+
+    if (!fits_all()) {
+        layer_cuts       = initial_cuts;
+        rank_bytes       = initial_bytes;
+        std::size_t step = 0;
+        constexpr std::size_t kMaxSearchSteps = 256;
+        constexpr int kMaxSearchDepth         = 8;
+        std::function<bool(int)> search       = [&](int depth) -> bool {
+            if (fits_all()) { return true; }
+            if (depth <= 0 || step >= kMaxSearchSteps) { return false; }
+            ++step;
+            std::size_t r = ranks;
+            for (std::size_t i = 0; i < ranks; ++i) {
+                if (rank_bytes[i] > free_bytes[i]) {
+                    r = i;
+                    break;
+                }
+            }
+            if (r == ranks) { return true; }
+            struct Candidate {
+                std::size_t layer;
+                int dir;
+                std::uint64_t sz;
+            };
+            std::vector<Candidate> cands;
+            std::set<std::pair<int, std::uint64_t>> seen;
+            for (std::size_t layer = 0; layer < layers; ++layer) {
+                const std::uint64_t lo = layer_cuts[layer][r];
+                const std::uint64_t hi = layer_cuts[layer][r + 1];
+                if (hi - lo <= 1) { continue; }
+                auto add = [&](int dir, std::uint64_t sz, std::size_t neighbor) {
+                    if (rank_bytes[neighbor] + sz > free_bytes[neighbor]) { return; }
+                    if (seen.insert({dir, sz}).second) { cands.push_back({layer, dir, sz}); }
+                };
+                if (r > 0) { add(-1, bytes[layer].at(orders[layer][lo]), r - 1); }
+                if (r + 1 < ranks) { add(+1, bytes[layer].at(orders[layer][hi - 1]), r + 1); }
+            }
+            for (const auto& c : cands) {
+                apply_move(layer_cuts, rank_bytes, r, c.layer, c.dir, c.sz);
+                if (search(depth - 1)) { return true; }
+                // Undo move.
+                if (c.dir < 0) {
+                    --layer_cuts[c.layer][r];
+                    rank_bytes[r] += c.sz;
+                    rank_bytes[r - 1] -= c.sz;
+                } else {
+                    ++layer_cuts[c.layer][r + 1];
+                    rank_bytes[r] += c.sz;
+                    rank_bytes[r + 1] -= c.sz;
+                }
+            }
+            return false;
+        };
+        (void)search(kMaxSearchDepth);
     }
 
     if (!fits_all()) {
