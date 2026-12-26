@@ -629,6 +629,7 @@ private:
     [[nodiscard]] std::size_t loaded_count_locked() const;
     [[nodiscard]] bool memory_routing_active() const noexcept;
     [[nodiscard]] bool concurrent_loading_enabled() const noexcept;
+    [[nodiscard]] std::optional<ninfer::EngineMemoryBudget> cold_estimate_budget() const;
     void release_active_load_locked(std::size_t index);
     [[nodiscard]] std::vector<int> all_tracked_devices_locked() const;
     void refresh_slot_backing_locked(std::size_t index);

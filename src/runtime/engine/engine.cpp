@@ -2302,6 +2302,7 @@ bool Engine::supports_suspend(const EngineOptions& options) {
 
 LoadMemoryEstimate Engine::estimate_load(EngineOptions options,
                                          std::optional<EngineMemoryBudget> budget) {
+    if (budget) { options.memory_budget = budget; }
     EngineOptions resolved = prepared_engine_options(std::move(options));
     if (resolved.speculative.backend == SpeculativeBackend::DMtp &&
         !runtime::is_qwen4_exp_artifact(resolved.artifact_path)) {

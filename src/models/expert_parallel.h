@@ -25,6 +25,14 @@ namespace ninfer::models {
                                                     std::uint64_t first, std::uint64_t divided,
                                                     std::optional<std::uint64_t> reserve);
 
+// Rank shares for `divided` bytes beside `first` fixed bytes on rank 0 within `free_bytes`.
+// Uses `expert_capacities` margins when they fit; if total margin-reduced capacity is below 1.0
+// and `fill_shares` would exceed a rank's hard limit (`free_bytes[0] - first` or `free_bytes[r]`),
+// falls back to hard limits. Throws `DeviceMemoryExhausted` when no split fits inside `free_bytes`.
+[[nodiscard]] std::vector<double> bounded_expert_shares(
+    std::span<const std::uint64_t> free_bytes, std::span<const double> speed,
+    std::uint64_t first, std::uint64_t divided, std::optional<std::uint64_t> reserve = {});
+
 // Expert parallelism's split when --tensor-split gives none: each rank's share of the routed
 // experts in proportion to its speed, except that a rank takes no more experts than fit in its free
 // memory beside what it holds anyway (rank 0 every other parameter the load binds) and a margin for

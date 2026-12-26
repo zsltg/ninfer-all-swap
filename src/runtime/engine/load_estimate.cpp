@@ -1048,7 +1048,8 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
         options.devices.empty() ? std::vector<int>{options.device} : options.devices;
     const std::size_t device_count    = target_devices.size();
     const std::vector<double> shares  = device_shares(options, device_count);
-    const bool multi_model_sizing     = budget && budget->multi_model_sizing;
+    const bool multi_model_sizing =
+        options.memory_budget && options.memory_budget->multi_model_sizing;
 
     // Classify each object from v3 parameter bindings and use auxiliaries when present so opaque
     // object ids map accurately to text, routed experts, vision, and drafter components.

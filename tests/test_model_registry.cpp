@@ -4325,6 +4325,51 @@ int main() {
         g1_catalog_tables_and_auto_suspend();
         g1_held_unloaded_bulk_release_and_progress();
         g2_models_cache_dir_and_prefix_cache_rules();
+
+        // Follow-up review: explicit --models-load-concurrency > 1 caps each concurrent load's
+        // device budget to its own reservation, and multi-model cold estimates pass
+        // multi_model_sizing = true to the estimator.
+        {
+            Journal journal;
+            SimMemory mem;
+            mem.free_vram[0] = 20 * kGiB;
+            mem.free_ram     = 48 * kGiB;
+            mem.free_pinned  = 48 * kGiB;
+            const std::map<std::string, SimModelSpec> specs{
+                {"m1", {.device = 0, .vram_bytes = 8 * kGiB, .ram_bytes = 2 * kGiB, .pinned_bytes = 1 * kGiB}},
+                {"m2", {.device = 0, .vram_bytes = 8 * kGiB, .ram_bytes = 2 * kGiB, .pinned_bytes = 1 * kGiB}},
+            };
+            bool saw_multi_model_cold_estimate = false;
+            std::uint64_t m1_admitted_vram_cap = 0;
+            RegistryPolicy policy;
+            policy.models_max            = 0;
+            policy.memory_aware          = true;
+            policy.load_concurrency      = 2;
+            policy.load_concurrency_auto = false;
+            ModelRegistry reg(
+                {model("m1"), model("m2")}, policy,
+                [&](const ModelDefinition& def) {
+                    if (def.id == "m1" && def.options.memory_budget &&
+                        !def.options.memory_budget->devices.empty()) {
+                        m1_admitted_vram_cap = def.options.memory_budget->devices[0].budget_bytes;
+                    }
+                    return std::make_unique<SimService>(def.id, specs.at(def.id), mem, journal);
+                },
+                true,
+                {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+                 .estimator = [&](const ModelDefinition& def,
+                                  const std::optional<ninfer::EngineMemoryBudget>& budget) {
+                     if (budget && budget->multi_model_sizing && budget->devices.empty()) {
+                         saw_multi_model_cold_estimate = true;
+                     }
+                     return sim_estimator(specs)(def, budget);
+                 }});
+            { auto l = reg.acquire("m1"); }
+            expect(saw_multi_model_cold_estimate,
+                   "multi-model cold estimate passes multi_model_sizing = true to estimator");
+            expect(m1_admitted_vram_cap == 8 * kGiB,
+                   "explicit concurrent load caps device budget to its own reservation");
+        }
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

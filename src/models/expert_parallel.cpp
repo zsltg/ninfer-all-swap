@@ -1,5 +1,6 @@
 #include "models/expert_parallel.h"
 
+#include "core/device_buffer.h"
 #include "core/tensor_split.h"
 
 #include <algorithm>
@@ -50,6 +51,40 @@ std::vector<double> expert_capacities(std::span<const std::uint64_t> free_bytes,
     return capacity;
 }
 
+std::vector<double> bounded_expert_shares(std::span<const std::uint64_t> free_bytes,
+                                          std::span<const double> speed, std::uint64_t first,
+                                          std::uint64_t divided,
+                                          std::optional<std::uint64_t> reserve) {
+    if (free_bytes.size() < 2 || speed.size() != free_bytes.size()) {
+        throw std::invalid_argument("an expert split needs the free bytes and speed of each rank");
+    }
+    if (divided == 0) { return std::vector<double>(speed.begin(), speed.end()); }
+    const auto soft = expert_capacities(free_bytes, first, divided, reserve);
+    std::vector<double> shares = fill_shares(speed, soft);
+    std::vector<double> hard(free_bytes.size(), 0.0);
+    double hard_sum = 0.0;
+    for (std::size_t rank = 0; rank < free_bytes.size(); ++rank) {
+        std::uint64_t room = free_bytes[rank];
+        if (rank == 0) { room = room > first ? room - first : 0ULL; }
+        hard[rank] = double(room) / double(divided);
+        hard_sum += hard[rank];
+    }
+    const double share_sum = std::accumulate(shares.begin(), shares.end(), 0.0);
+    bool exceeds_hard      = false;
+    for (std::size_t rank = 0; rank < shares.size(); ++rank) {
+        if (share_sum <= 0.0 || shares[rank] / share_sum > hard[rank] + 1e-9) {
+            exceeds_hard = true;
+            break;
+        }
+    }
+    if (!exceeds_hard) { return shares; }
+    if (hard_sum + 1e-9 < 1.0) {
+        throw DeviceMemoryExhausted(
+            "expert parallelism: device free memory limits cannot hold the model weights");
+    }
+    return fill_shares(speed, hard);
+}
+
 std::vector<double> default_expert_split(const artifact::Reader& reader,
                                          const std::function<bool(std::string_view)>& loaded,
                                          const std::function<bool(std::string_view)>& expert,
@@ -64,7 +99,7 @@ std::vector<double> default_expert_split(const artifact::Reader& reader,
     const std::uint64_t first =
         stored_bytes(reader, [&](std::string_view name) { return loaded(name) && !expert(name); });
     if (divided == 0) { return std::vector<double>(speed.begin(), speed.end()); }
-    return fill_shares(speed, expert_capacities(free_bytes, first, divided, reserve));
+    return bounded_expert_shares(free_bytes, speed, first, divided, reserve);
 }
 
 std::vector<std::uint64_t> expert_bytes(const artifact::Reader& reader,

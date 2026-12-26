@@ -333,6 +333,13 @@ bool ModelRegistry::concurrent_loading_enabled() const noexcept {
            (policy_.load_concurrency_auto || policy_.load_concurrency > 1);
 }
 
+std::optional<ninfer::EngineMemoryBudget> ModelRegistry::cold_estimate_budget() const {
+    if (policy_.models_max == 1) { return std::nullopt; }
+    ninfer::EngineMemoryBudget budget;
+    budget.multi_model_sizing = true;
+    return budget;
+}
+
 void ModelRegistry::release_active_load_locked(std::size_t index) {
     std::erase_if(active_loads_,
                   [&](const ActiveLoadReservation& reservation) { return reservation.index == index; });
@@ -1635,6 +1642,17 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
             const bool multi_model = policy_.models_max != 1;
             auto resolved = ninfer::runtime::build_engine_memory_budget(
                 self_dev_budgets, self_host_budget, multi_model);
+            if (!policy_.load_concurrency_auto && policy_.load_concurrency > 1) {
+                for (auto& ceiling : resolved.devices) {
+                    const auto it = std::find_if(
+                        self->device_demands.begin(), self->device_demands.end(),
+                        [&](const auto& d) { return d.device == ceiling.device; });
+                    if (it != self->device_demands.end()) {
+                        ceiling.budget_bytes =
+                            std::min(ceiling.budget_bytes, it->additional_peak_bytes);
+                    }
+                }
+            }
             resolved.prefer_host_snapshots     = self->prefer_host_snapshots;
             resolved.prefer_shared_streamed_kv = self->prefer_shared_streamed_kv;
             resolved.prefer_shared_sparse_kv   = self->prefer_shared_sparse_kv;
@@ -1930,8 +1948,20 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                         std::min(clamped.peak_pinned_bytes, pin_cap);
                     active_loads_.push_back(std::move(clamped));
                     const bool multi_model = policy_.models_max != 1;
-                    return ninfer::runtime::build_engine_memory_budget(
+                    auto resolved = ninfer::runtime::build_engine_memory_budget(
                         self_dev_budgets, self_host_budget, multi_model);
+                    if (!policy_.load_concurrency_auto && policy_.load_concurrency > 1) {
+                        for (auto& ceiling : resolved.devices) {
+                            const auto it = std::find_if(
+                                self->device_demands.begin(), self->device_demands.end(),
+                                [&](const auto& d) { return d.device == ceiling.device; });
+                            if (it != self->device_demands.end()) {
+                                ceiling.budget_bytes =
+                                    std::min(ceiling.budget_bytes, it->additional_peak_bytes);
+                            }
+                        }
+                    }
+                    return resolved;
                 }
             }
         }
@@ -2182,7 +2212,7 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                 ninfer::LoadMemoryEstimate est;
                 std::exception_ptr est_error;
                 try {
-                    est = memory_hooks_.estimator(definition, std::nullopt);
+                    est = memory_hooks_.estimator(definition, cold_estimate_budget());
                 } catch (...) { est_error = std::current_exception(); }
                 lock.lock();
                 if (est_error) {
@@ -3029,7 +3059,7 @@ AdmissionPlanPreview ModelRegistry::plan(std::string_view model) const {
         if (cached_est && cached_key == key) {
             cold_est = *cached_est;
         } else {
-            cold_est = memory_hooks_.estimator(target_def, std::nullopt);
+            cold_est = memory_hooks_.estimator(target_def, cold_estimate_budget());
         }
     }
 
@@ -3490,7 +3520,7 @@ void ModelRegistry::load_startup_models() {
         std::set<int> all_devs;
 
         for (const auto& [_, def] : startup) {
-            auto est = memory_hooks_.estimator(def, std::nullopt);
+            auto est = memory_hooks_.estimator(def, cold_estimate_budget());
             peak_observations_.apply(est);
             const std::uint64_t model_dev_hr =
                 def.options.kv_capacity.mode == ninfer::KvCapacityMode::Automatic
@@ -3888,7 +3918,7 @@ void ModelRegistry::background_estimate_loop() {
         std::optional<ninfer::LoadMemoryEstimate> est;
         std::string error_text;
         try {
-            est = memory_hooks_.estimator(def, std::nullopt);
+            est = memory_hooks_.estimator(def, cold_estimate_budget());
         } catch (const std::exception& err) {
             error_text = err.what();
         } catch (...) { error_text = "background estimation failed"; }

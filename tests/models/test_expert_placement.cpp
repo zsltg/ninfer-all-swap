@@ -5,6 +5,8 @@
 // Inkling 2 serve their device-expert geometries (models::placement_profile), and the startup line
 // names the shares of the profile's routes each rank holds.
 
+#include "core/device_buffer.h"
+#include "core/tensor_split.h"
 #include "models/expert_parallel.h"
 #include "models/expert_profile.h"
 
@@ -165,6 +167,29 @@ void capacity_cases() {
     const auto full =
         expert_capacities(std::vector<std::uint64_t>{gib, 2 * gib}, 8 * gib, 4 * gib, {});
     check(full[0] > 0.0 && near(full[0], 0.0) && near(full[1], 0.25), "no room on the first rank");
+
+    // When margin-reduced capacities sum below 1.0, bounded_expert_shares falls back to hard
+    // free-memory limits instead of pure speed ratios so a peer never exceeds its limit.
+    {
+        const std::vector<std::uint64_t> clamped{16 * gib, 16 * gib};
+        const std::vector<double> speed{1.0, 3.0};
+        const auto shares = bounded_expert_shares(clamped, speed, 8 * gib, 22 * gib);
+        const auto ends   = ninfer::split_experts(256, shares);
+        const std::uint64_t peer_experts = ends[2] - ends[1];
+        const std::uint64_t peer_bytes   = (22 * gib * peer_experts) / 256;
+        check(shares[1] <= 16.0 / 22.0 + 1e-9 && peer_bytes <= 16 * gib,
+              "bounded_expert_shares caps peer GPU below its 16 GiB limit");
+    }
+
+    // When even hard limits cannot hold fixed + divided weights, bounded_expert_shares throws.
+    {
+        bool threw = false;
+        try {
+            (void)bounded_expert_shares(std::vector<std::uint64_t>{12 * gib, 12 * gib},
+                                        std::vector<double>{1.0, 3.0}, 8 * gib, 22 * gib);
+        } catch (const ninfer::DeviceMemoryExhausted&) { threw = true; }
+        check(threw, "bounded_expert_shares rejects infeasible hard limits");
+    }
 }
 
 } // namespace
