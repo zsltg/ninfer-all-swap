@@ -288,7 +288,7 @@ The same server runs as for Bonsai 2, total generated tok/s:
 
 ### Drafts with several slots
 
-With `--max-concurrency` 2 to 8 on one Volta or newer card the 27B drafts with its MTP block without
+With `--max-concurrency` 2 to 8 on Volta or newer cards the 27B drafts with its MTP block without
 `--spec`: one to three drafts a request, chosen each round by measured times, and copies of up to 15
 tokens. Total generated tok/s under a steady load with eight slots, answers of 300 tokens at
 temperature 1 and an 8,192-token context, December 24, 2026; `--spec none` → the default:
@@ -321,6 +321,36 @@ instead of 78,464 and 27,712 instead of 52,928. Those builds kept 10 MiB for a c
 Ampere and Ada. The 16 MiB that newer drivers need take about 2,600 tokens more: Qwen3.8-27B
 GSQ-RCO IQ3_S on an RTX 3090 holds 118,400 tokens with drafts and 144,128 without. `--spec none`
 gives both back.
+
+### Drafts over several GPUs
+
+Layers divided over the cards (`--devices 0,1`) and heads and rows divided within every layer
+(`--devices 0,1 --tensor-parallel`) draft without `--spec` as the oldest of the cards does alone. Two
+RTX PRO 4000 Blackwell (24 GB, 145 W, PCIe 4.0 x16, peer access), the 2026-12-26.3 package, four
+greedy requests of up to 256 tokens in turn, decode tok/s without drafts → with the drafts that run by
+default, December 26, 2026:
+
+| Model | Division | chat | code | file edit | table |
+|---|---|---:|---:|---:|---:|
+| Qwen3.8-27B GSQ-RCO IQ3_S | `--tensor-parallel` | 86.8 → 147.4 | 86.7 → 159.4 | 78.6 → 189.2 | 86.5 → 213.3 |
+| | layers | 47.2 → 103.6 | 51.7 → 112.2 | 46.8 → 128.0 | 51.4 → 161.0 |
+| Qwen3.6-35B-A3B NVFP4 | layers | 211.6 → 329.4 | 211.5 → 337.1 | 211.1 → 402.2 | 211.5 → 358.9 |
+| | layers, `--expert-residency host` | 194.3 → 278.9 | 195.3 → 306.2 | 191.3 → 375.5 | 191.3 → 336.8 |
+| | layers, `--expert-residency disk` | 194.4 → 218.9 | 195.6 → 273.6 | 194.8 → 365.6 | 193.2 → 330.7 |
+
+One card of the pair decodes the 27B at 92.8, 102.7, 147.7 and 123.0 with its default drafts. The 27B
+takes five DFlash2 drafts, which led three MTP drafts by 1 to 16% with `--tensor-parallel` and by 12 to
+27% over layers; the 35B-A3B takes three MTP drafts. With `--tensor-parallel --max-concurrency 8
+--kv-dtype int8`, one, two, four and eight clients that each send three prompts got 145.6, 222.4,
+373.9 and 462.6 tokens a second together, prompts included, against 78.0, 137.6, 234.0 and 329.0;
+over layers 98.8, 141.5, 246.7 and 327.8 against 47.0, 88.3, 150.8 and 206.4.
+As on one card, a drafted answer of these two models can part from the plain one where two tokens
+nearly tie. The expert banks of the NVFP4 35B-A3B have no tensor-parallel division.
+
+In the two rows with experts in host memory or on disk the caches of the two cards, 8.8 GiB each, hold
+every expert. With `--expert-cache-mib 3000`, 1.5 GiB a card or about a sixth of the experts, the
+drafts still pay: 101.3, 103.6, 87.0 and 96.1 → 113.3, 119.0, 100.0 and 110.3 tok/s from host memory,
+and 61.0, 61.9, 53.4 and 58.9 → 72.0, 75.8, 63.4 and 68.9 from disk with the file in the page cache.
 
 ### Up to 64 requests at once
 
@@ -426,7 +456,7 @@ RTX 5060 Ti.
 
 ### Drafter choice
 
-Without `--spec`, one request on one Ampere or newer card drafts with DFlash2 5 beside the copy
+Without `--spec`, one request on Ampere or newer cards drafts with DFlash2 5 beside the copy
 proposals `--spec dflash2` gives, on Volta with DFlash2 7 ([rates](#drafts-on-volta)). Turing, and a GGUF such as IQ3_S on Volta
 ([above](#server)), draft with MTP 3 ([engine rates](#engine-and-cli-rates-1)). One RTX 3090 at its stock 350 W,
 `ninfer-serve`, a 16,384-token window, 512 tokens each of code, prose, arithmetic and a file edit
@@ -520,6 +550,38 @@ The [MXFP8 tune](https://huggingface.co/WaveCut/Qwen3.8-27B-MXFP8-CRACK-NInfer-a
 large for 16 GB. On the TITAN RTX (engine, `rk8v4`) it prompts at 810 tok/s (512 tokens) and 832
 (2,048) and decodes at 30.9.
 
+## Qwen3.5 9B, 4B, 2B and 0.8B
+
+Unsloth's UD-Q4_K_XL files with their MTP blocks, [converted](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#qwen35-9b-4b-2b-and-08b)
+with `qwen3_8_27b_gguf`. One RTX 3060 (12 GB, 170 W), CLI, BF16 KV, a 70,000-token context, 256 greedy
+tokens after a document of 4,066 or 64,020 tokens, tok/s, December 25, 2026:
+
+| Model | File, GiB | Prompt, 4K / 64K | Decode, 4K / 64K | With three MTP drafts, 4K / 64K | GPU memory left |
+|---|---:|---:|---:|---:|---:|
+| 9B | 5.97 | 2,240 / 1,640 | 55.5 / 41.9 | 109.8 / 73.2 | 3.1 GiB |
+| 4B | 2.98 | 3,820 / 2,340 | 95.1 / 61.0 | 163.4 / 95.4 | 6.1 GiB |
+| 2B | 1.48 | 8,640 / 6,070 | 198.0 / 137.8 | 283.6 / 200.3 | 9.1 GiB |
+| 0.8B | 0.60 | 15,200 / 8,680 | 369.5 / 204.3 | 414.1 / 257.8 | 9.9 GiB |
+
+The last column is what the runs with drafts left free. Drafting speed depends on the text: another
+build's answers to the same prompts gave 0.8B 459 / 272 tok/s and 2B 268 / 181. Without `--spec` these
+models draft with three MTP drafts too.
+
+Over six windows of 1,023 tokens of an English article, NInfer and llama.cpp b13710 give the same
+GGUFs these nats a token: 1.9471 and 1.9533 (9B), 2.1305 and 2.1261 (4B), 2.2895 and 2.2897 (2B),
+2.6015 and 2.6042 (0.8B). The largest difference of one window is 0.030, 0.010, 0.006 and 0.007.
+Each size named the shape and the colors of a test picture.
+
+Unsloth's IQ4_NL and IQ4_XS files of the 9B (5.24 and 5.08 GiB converted) on the RTX 3060 of 8 GB,
+whose memory bus is a third narrower (128 bits, 170 W), with an 8,192-token context, tok/s, December
+26, 2026. One request reads 4,066 tokens first; four and eight requests answer short questions, and
+their columns count all of them together:
+
+| File | No drafts | Three MTP drafts | Four requests, no drafts | Eight requests, no drafts |
+|---|---:|---:|---:|---:|
+| IQ4_NL | 44.5 | 89.2 | 156.6 | 259.3 |
+| IQ4_XS | 48.1 | 85.9 | 148.0 | 245.5 |
+
 ## Looped Qwen3.8-27B
 
 Jason Titus's [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html) (three passes over layers 24-39 with LoopCD) on each base,
@@ -553,7 +615,7 @@ two cards, the RTX PRO 6000 and AIME 2025 are in [the guide's measurements](http
 
 ### MTP on one RTX 3090
 
-Without `--spec`, one slot on one Volta or newer card drafts with MTP 3 and two to eight slots with one
+Without `--spec`, one slot on Volta or newer cards drafts with MTP 3 and two to eight slots with one
 to three MTP drafts adapting ([below](#moe-drafts-with-several-slots)). One RTX 3090 at its
 stock 350 W, the official
 [`groupwise-int` artifact](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) (with MTP and DFlash), `ninfer-serve`, a

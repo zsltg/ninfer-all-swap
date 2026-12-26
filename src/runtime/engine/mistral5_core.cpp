@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -142,7 +143,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
             split = models::default_expert_split(
                 reader,
                 [&](std::string_view name) {
-                    if (name.starts_with("vision/")) { return options.enable_vision && !stream_vision; }
+                    if (name.starts_with("vision/")) {
+                        return options.enable_vision && !stream_vision;
+                    }
                     if (name.starts_with("mtp/")) { return mtp; }
                     return name.starts_with("text/") &&
                            !(host_embedding && name == "text/tok_embeddings/weight");
@@ -150,7 +153,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                 [](std::string_view name) {
                     return name.ends_with("/experts/w1") || name.ends_with("/experts/w2");
                 },
-                rank_free_bytes(device), rank_copy_bandwidth(device));
+                rank_free_bytes(device), rank_copy_bandwidth(device),
+                options.first_device_reserve_bytes);
         }
         if (hot) {
             const std::string layout =
@@ -221,10 +225,26 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.lookup_tokens = lookup_widths(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
                                       "Mistral 5")
                             .rows;
-    run.trail_rows = verification_rows(run.sequences, std::max(run.lookup_tokens, run.mtp_tokens));
+    // Several requests verify their drafts in one pass while its rows are few; the Engine plans how
+    // many each request's drafts are worth.
+    const std::uint32_t widest = std::max(run.lookup_tokens, run.mtp_tokens);
+    run.trail_rows             = verification_rows(run.sequences, widest);
+    if (run.sequences > 1 && widest != 0) {
+        // With device experts on four RTX 3090 rounds of sixteen rows decoded file edits at 485,
+        // 513 and 547 tok/s for three, four and eight clients against 447, 456 and 458 with eight
+        // rows, code of eight at 494 against 468 and the rest within 1.3%. Host and disk experts
+        // keep eight: every row brings experts that the GPU's cache may lack.
+        run.shared_rows = model->banks.empty() ? Executor::kMaxSharedRows : 8;
+        run.trail_rows =
+            std::max(run.trail_rows, std::min(run.shared_rows - 2, run.sequences * widest));
+    }
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.image_blocks = options.context_cache.host_cache_sharing.value();
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
+    // The start that measures what the first device needs (Engine::Impl::first_device_need) counts
+    // no memory that a prompt call takes only where it is free.
+    run.wide_spans =
+        options.first_device_reserve_bytes != std::numeric_limits<std::uint64_t>::max();
     run.experts_per_token = hybrid.experts_per_token.value_or(0);
     run.holds = options.structured_output;
     run.expert_cache_bytes =

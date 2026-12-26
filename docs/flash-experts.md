@@ -203,7 +203,8 @@ starts always fits, then gives the memory past what each sequence holds to the c
 pass runs past what its sequence has reached, the cache returns the memory of the next 4,096
 positions: the warmest experts in those slots move into the slots of colder ones, the rest
 leave. A reset sequence's memory goes back to the cache with its next short pass, which fills the
-slots with the warmest experts the cache lacks. Disk experts neither move nor come ahead: the
+slots with the warmest experts the cache lacks, or before a prompt that borrows a
+[prefill buffer](#a-prefill-buffer-from-unused-context-memory). Disk experts neither move nor come ahead: the
 slots the cache returns are emptied, and later calls read what they route to into the slots it gets.
 With several sequences, one that has been idle for ten seconds while another decodes moves to the
 [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families) in host memory, and the next prompt
@@ -252,6 +253,47 @@ prompt, the mean of two rounds, the answers the same:
 | 11,600 MiB | 65,536, four | 63.7 -> 90.6 | 79.8 -> 106.1 | 79.2 -> 97.8 |
 
 Prompts took between 5% more and 22% less time.
+
+## Prompt spans on small cards
+
+A layer of a prompt span copies its missing experts once, so a longer span copies less for each
+token. At `--max-concurrency 1` with host experts the limit is sixteen chunks. A card with little
+free memory at startup takes sixteen only while its [prefill buffers](https://iamwavecut.github.io/ninfer-all/docs/flash-execution.html#execution) stay as many beside
+them, and keeps eight otherwise. A buffer holds a whole layer's experts and may take half of the
+free memory. Without one every chunk brings its own experts, and prompts run three to five times
+slower.
+
+One request on an RTX 5060 Ti 8 GB (PCIe 4.0 x8), Qwen4-35B-A3B with host experts and 65,536 tokens
+of context, prompt tokens per second with eight and with sixteen chunks:
+
+| Artifact | 9,252 tokens | 29,820 tokens |
+|---|---:|---:|
+| NVFP4 | 2,574 -> 3,619 | 3,532 -> 3,943 |
+| UD-IQ4_XS | 2,915 -> 3,879 | 4,134 -> 4,176 |
+
+### A prefill buffer from unused context memory
+
+Startup plans for full contexts, and several request slots or a long BF16 context can leave no room
+for a prefill buffer beside them. A long prompt then takes the buffer from
+[the context memory that no conversation has reached](#experts-in-unused-context-memory). Contexts
+come first: as the prompt fills its own context, the buffer gives way, and the rest of the prompt
+runs without one. The expert cache gets the memory back at the next decode step. INT8 KV
+(`--kv-dtype int8`) takes about half the memory of BF16 KV and leaves more room for the buffer.
+
+The same card with four slots of 32,768 tokens (`--max-concurrency 4`), UD-IQ4_XS and BF16 KV,
+without and with this buffer:
+
+| Load | Without | With |
+|---|---:|---:|
+| one prompt of 9,252 tokens, tokens/s | 850 | 2,828 |
+| one prompt of 29,820 tokens, tokens/s | 869 | 4,132 |
+| four requests of 5,100 tokens and 200 of output each, all done in | 32.1 s | 20.4 s |
+| four requests of 23,400 tokens and 200 of output each, all done in | 126.0 s | 48.7 s |
+
+A card with 6 GB gains less on long prompts. With 2 GiB of this card taken and one slot of 32,768
+tokens, the prompt of 9,252 tokens goes from 775 to 2,478 tokens/s, but the one of 29,820 tokens only
+from 787 to 988, since its own context soon needs the memory. With INT8 KV the buffer fits at startup,
+and that prompt runs at 3,946.
 
 ## Long prompts with disk experts
 
@@ -303,17 +345,21 @@ The engine pins host experts within available RAM. On Windows and WSL2 each phys
 the same pages, and all the mappings share one WDDM budget, the smallest a GPU reports. The engine
 subtracts what every GPU has mapped already, divides the rest by the number of physical GPUs in the
 group, then reserves 4 GiB and the sizes `--host-cache-mib N` and `--kv-host-mib N` ask for.
+Where a KV cache that streams from RAM (`--kv-resident`) needs more than 3.5 GiB, the reserve is
+its size and 512 MiB instead of 4 GiB. Requests that may share one context on one GPU count as one.
 Repeated ranks on one card count once. This allowance can move more experts to ordinary RAM or
 files, which can increase transfer time. The engine checks the allowance again after uploading
 device weights. Required blocks such as streamed Vision weights take priority.
 
 `--expert-host-mib N` replaces the automatic allowance with a ceiling of `N` MiB of expert data.
-Available RAM and registration failures still limit the block. If registration fails, the engine
-releases up to 4 GiB of earlier parts for later allocations. The startup log separates the pinned
+Available RAM and registration failures still limit the block, and on Windows and WSL2 a streamed KV
+cache with 512 MiB beside it. If registration fails, the engine releases earlier parts for later
+allocations, up to the reserve above. The startup log separates the pinned
 expert payload from the total pinned weights, which can also include Vision and mapped embeddings.
 
 The experts the pinned block leaves go, in the same order, to a second block of ordinary host
-memory while the available memory past the pinned block, less 4 GiB, holds them
+memory while the available memory past the pinned block, less 4 GiB (or a larger streamed KV cache
+and 512 MiB), holds them
 (`--expert-locked-mib N` caps it, `0` leaves them all in the files). The engine locks it (`mlock`,
 `VirtualLock`) where the host allows, so it is not paged out; WDDM does not charge it. A miss on
 such an expert is copied from that memory into the staging buffers instead of read from the files,
@@ -484,11 +530,47 @@ left unpinned.
 The default pool has a thread per physical core, and leaves one usable CPU in eight free where cores
 have no second hardware thread. Qwen4-35B-A3B UD-IQ4_XS with its experts in host memory and a 4 GiB
 device cache, one request without drafting, on an RTX 5090 D and a Core Ultra 7 270K Plus (24 cores
-without hyper-threading, 8 of them performance cores, a container quota of 23 CPUs):
+without hyper-threading, 8 of them performance cores, a container quota of 23 CPUs, where the default
+is 19 threads):
 
-| threads | 4, performance cores | 7, performance cores | 8 | 12 | 16 | 20 (default) | 22 | 24 |
+| threads | 4, performance cores | 7, performance cores | 8 | 12 | 16 | 20 | 22 | 24 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | decode, tok/s | 154.6 | 163.8 | 158.1 | 164.8 | 170.3 | 176.5 | 168.1 | 59.7 |
+
+#### CPU threads under a quota
+
+A container's CPU limit (`docker run --cpus`, most rented hosts) counts processor time and not cores.
+One GPU's pool takes one thread per physical core up to 24 threads, or the quota's share of the cores
+where that is more, and leaves an eighth of the quota and half a CPU to the other threads. Pools of
+several GPUs together take the share, because each GPU has threads of its own to run. A pool that
+needs the whole quota is throttled: it stops until the next scheduling period.
+
+One greedy request of 256 tokens at a time, experts in host memory, tok/s for a chat, code, an edit
+and a table, 2026-12-26. The texts do not depend on the thread count:
+
+| Host, card and model | Drafts | Threads | Chat | Code | Edit | Table |
+|---|---|---|---:|---:|---:|---:|
+| i7-4930K (6 cores, 12 CPUs), quota 5.76, RTX 3060 12 GB, Qwen4-35B-A3B IQ3_XXS Uncensored | none | 2 | 66.4 | 69.5 | 57.6 | 65.5 |
+| | | 3 | 70.8 | 73.1 | 61.2 | 66.3 |
+| | | 4 (default) | 74.2 | 76.6 | 65.0 | 69.8 |
+| | | 5 | 69.0 | 71.1 | 60.6 | 68.1 |
+| | MTP | 2 | 91.5 | 95.0 | 134.8 | 103.2 |
+| | | 4 (default) | 100.5 | 102.9 | 145.7 | 118.0 |
+| | | 5 | 98.9 | 98.9 | 144.8 | 109.8 |
+| Ryzen 9 5900XT (16 cores, 32 CPUs), quota 10.24, RTX 5060 Ti 8 GB, Qwen4-35B-A3B UD-IQ4_XS | none | 5 | 50.6 | 50.8 | 46.4 | 51.6 |
+| | | 8 (default) | 52.2 | 52.4 | 49.1 | 53.5 |
+| | | 10 | 48.1 | 47.3 | 43.5 | 49.6 |
+| | MTP | 5 | 93.3 | 96.7 | 102.4 | 100.6 |
+| | | 8 (default) | 95.3 | 111.4 | 117.9 | 103.2 |
+| | | 10 | 93.8 | 97.0 | 98.1 | 93.8 |
+| i5-9600K (6 cores), quota 2.88, RTX 3060 8 GB, Tess 4.5 | none | 1 | 19.0 | 18.4 | 17.3 | 18.4 |
+| | | 2 (default) | 19.8 | 19.2 | 18.2 | 19.1 |
+| | | 3 | 16.0 | 15.2 | 14.9 | 14.4 |
+
+The Ryzen host's rows are its first round. A second one, with 5 and 8 threads only, was faster and had
+the two level: 54.5 and 55.6 tok/s for the chat without drafts, 109.7 and 109.3 with MTP. On the i5
+host the default of two threads still meets the quota's limit in 680 of 879 scheduling periods, and
+decodes 4 to 5% faster than one thread.
 
 The CPU computes the GPU's decode products bit for bit, so outputs, log probabilities and context
 images do not depend on the share, on `auto`'s choices or on the thread count. The activations are
@@ -508,9 +590,10 @@ operations only, and the middle is rounded to BF16 before it is quantized for th
 compiler fuses these steps on either side: the GPU kernels spell them with `_rn` intrinsics and the
 CPU sources build without floating-point contraction. Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
 Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, NVFP4
-and the trellis types TQ2_T, TQK6, TQK7, TQP5, TQP6 and TQP7 have CPU products. The CPU selects AVX2 with FMA and F16C when available. On x86 machines with AVX
-and SSE4.1 but without that combination, including Ivy Bridge, it uses 128-bit integer operations.
-Each half of a 32-value slice widens signed bytes to 16 bits before the dot product.
+and the trellis types TQ2_T, TQK6, TQK7, TQP5, TQP6 and TQP7 have CPU products, as have
+TernaryNet's T3_2 and P5_1. The CPU selects AVX2 with FMA and F16C when available. On x86 machines
+with AVX and SSE4.1 but without that combination, including Ivy Bridge, it uses 128-bit integer
+operations. Each half of a 32-value slice widens signed bytes to 16 bits before the dot product.
 This route shares the portable scale arithmetic, explicit fused operations, reduction and
 activations. Other CPUs use portable C++ throughout. All routes produce the same bits.
 

@@ -76,6 +76,19 @@ Both use `rms_norm_eps=1e-6`, `rope_theta=1e7`, `partial_rotary_factor=0.25` and
 stored in config. Both have untied embedding and output matrices. Qwen3.6-27B and Qwen3.8-27B share
 this Dense geometry, while training results, representations and frontend semantics can differ.
 
+The smaller dense Qwen3.5 releases share every row that this table leaves out, run from
+[GGUF blocks](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#qwen35-9b-4b-2b-and-08b) and tie their
+output head to the embedding, except 9B:
+
+| Quantity | 9B | 4B | 2B | 0.8B |
+|---|---:|---:|---:|---:|
+| Hidden width H | 4096 | 2560 | 2048 | 1024 |
+| Text layers | 32 | 32 | 24 | 24 |
+| Q heads / KV heads | 16 / 4 | 16 / 4 | 8 / 2 | 8 / 2 |
+| GDN key heads / value heads | 16 / 32 | 16 / 32 | 16 / 16 | 16 / 16 |
+| Dense intermediate width | 12288 | 9216 | 6144 | 3584 |
+| Vision depth / width / heads | 27 / 1152 / 16 | 24 / 1024 / 16 | 24 / 1024 / 16 | 12 / 768 / 12 |
+
 Config parsing accepts structural variation. Actual execution remains bounded by implemented
 Ops: the current fused input projections have explicit Dense/MoE shapes, GDN uses the implemented
 128-dimensional recurrence, and the native sparse-MoE path uses 256 experts with top-8 routing by default.
@@ -357,7 +370,7 @@ memory summary reports the cache, the banks and table storage.
 ## Hadamard-rotated checkpoints
 
 Some checkpoints, such as the ternary Bonsai releases, store a projection as `W * diag(s) * H`
-per 1024-column block, where `H` is the normalized Sylvester Walsh-Hadamard matrix and `s` a
+per block of columns (1,024 in the 27B, 512 or 4,096 in the smaller Bonsai 2 models), where `H` is the normalized Sylvester Walsh-Hadamard matrix and `s` a
 fixed sign vector per input width. The rotation spreads outliers so the rotated matrix quantizes
 well; the product is unchanged when the activation is rotated the same way:
 
@@ -379,6 +392,88 @@ can share it:
 
 A rotated Use anywhere else, including MoE experts, is refused at load time. A token embedding
 stored rotated is converted back to the primal basis by the converter.
+
+## OrbitQuant checkpoints
+
+An artifact converted with `qwen3_8_27b_orbitquant` stores its text projections as
+[STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) in a rotated basis. Unlike
+`hadamard_signs`, the rotation belongs to the product: a Use's `rpbh_*` and `activation_*`
+auxiliaries reach the Op as `Weight::rpbh`, and `src/ops/linear/stq/orbit_linear.cpp` calls
+OrbitQuant's `orbitquant_stq` library to rotate and quantize the input and to multiply. The execution
+layer sees primal inputs and outputs only.
+
+A matrix takes its input in one basis at most: `MatrixBasis` (`src/core/matrix_basis.h`), the
+`basis` of a `WeightInput`, holds `HadamardSigns`, `RpbhInput` or neither. The loader refuses a Use
+with the auxiliaries of both, and signs other than 1 and -1. Both follow one rule for the rotation:
+an RPBH round with the identity permutation writes the bits of `hadamard_transform` with the same
+signs and block (`ninfer_hadamard_rpbh_test`). They differ in what follows. `hadamard_transform`
+rounds to BF16, and RPBH quantizes the FP32 values, so neither replaces the other.
+
+The parts of a GDN or attention input projection may differ in bit width but share one basis: the
+input is quantized once for all of them, and contiguous rows of one parent run as one product. FFN
+gate and up are one parent. The product ignores the Use's activation policy, because the format fixes
+its INT8 arithmetic. The input goes through in chunks of 512 columns, which bound the workspace: whole
+calls of 2,048 columns would take 3 % less time on the RTX 4060 Ti, 9 % on the RTX 3090 and 14 % on
+the RTX 4090 and 5090, and four times the workspace. One column runs on integer dot products and more
+columns on INT8 tensor cores from Turing on. Volta takes its FP16 tensor cores past 32 columns where
+they are faster and dot products otherwise, and Pascal has dot products only.
+
+The kernels round the values `v` of the tiles to INT8. OrbitQuant's CPU layers multiply by the
+unrounded values, so a column of their output differs from the engine's by up to 1.3 % of its norm (13
+projections of two Qwen3.8-27B layers at 2, 3 and 4 bits).
+
+Time of the four products of one GDN layer of Qwen3.8-27B (input projection, mixer output, FFN gate and
+up, FFN down) by the columns of the call, in microseconds, the mean of two runs with the weights read
+from device memory. The packages have one rotation round and INT8 activations; Q4_0 is the GGUF format
+with the routes of each card's built-in profile. Every card ran at its default power limit:
+
+| Card | Weights | 1 | 4 | 8 | 32 | 128 | 512 | 2,048 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| GeForce GTX 1080 Ti, 260 W | Q4_0 | 2,430 | 3,367 | 4,750 | 2,056 | 6,337 | 24,238 | 96,124 |
+|  | STQ 4 bits | 1,080 | 1,321 | 1,379 | 2,793 | 6,092 | 22,796 | 90,454 |
+|  | STQ 3 bits | 1,096 | 1,360 | 1,397 | 2,798 | 6,158 | 22,867 | 91,041 |
+|  | STQ 2 bits | 1,221 | 1,443 | 1,495 | 2,857 | 6,234 | 23,542 | 93,592 |
+| Tesla V100 SXM2, 300 W | Q4_0 | 301 | 397 | 665 | 1,170 | 6,981 | 9,328 | 23,862 |
+|  | STQ 4 bits | 400 | 518 | 523 | 1,056 | 2,184 | 8,132 | 32,656 |
+|  | STQ 3 bits | 399 | 521 | 525 | 1,149 | 2,144 | 8,074 | 32,376 |
+|  | STQ 2 bits | 364 | 488 | 490 | 1,093 | 2,088 | 7,880 | 31,722 |
+| GeForce RTX 2080 Ti, 260 W | Q4_0 | 383 | 428 | 734 | 894 | 2,274 | 7,990 | 31,526 |
+|  | STQ 4 bits | 421 | 473 | 479 | 658 | 1,668 | 5,723 | 22,783 |
+|  | STQ 3 bits | 384 | 470 | 473 | 666 | 1,648 | 5,736 | 22,826 |
+|  | STQ 2 bits | 364 | 436 | 440 | 634 | 1,590 | 5,557 | 22,076 |
+| GeForce RTX 3090, 390 W | Q4_0 | 269 | 291 | 394 | 538 | 1,061 | 3,842 | 14,803 |
+|  | STQ 4 bits | 283 | 321 | 324 | 470 | 1,117 | 2,742 | 11,334 |
+|  | STQ 3 bits | 283 | 320 | 323 | 458 | 1,060 | 2,742 | 11,327 |
+|  | STQ 2 bits | 253 | 290 | 293 | 427 | 1,041 | 2,706 | 11,152 |
+| GeForce RTX 4060 Ti, 165 W | Q4_0 | 813 | 831 | 850 | 967 | 1,494 | 6,064 | 23,615 |
+|  | STQ 4 bits | 740 | 759 | 766 | 824 | 1,436 | 4,327 | 17,305 |
+|  | STQ 3 bits | 574 | 586 | 592 | 670 | 1,522 | 4,399 | 17,650 |
+|  | STQ 2 bits | 408 | 438 | 443 | 628 | 1,397 | 4,353 | 17,350 |
+| GeForce RTX 4090, 450 W | Q4_0 | 244 | 248 | 267 | 326 | 491 | 1,656 | 6,376 |
+|  | STQ 4 bits | 238 | 241 | 242 | 263 | 504 | 1,340 | 5,403 |
+|  | STQ 3 bits | 192 | 196 | 197 | 215 | 491 | 1,327 | 5,452 |
+|  | STQ 2 bits | 147 | 156 | 158 | 204 | 496 | 1,332 | 5,352 |
+| GeForce RTX 5090, 600 W | Q4_0 | 155 | 159 | 181 | 209 | 379 | 1,241 | 4,902 |
+|  | STQ 4 bits | 161 | 162 | 163 | 187 | 370 | 1,018 | 4,079 |
+|  | STQ 3 bits | 136 | 137 | 138 | 187 | 359 | 1,003 | 3,994 |
+|  | STQ 2 bits | 116 | 118 | 120 | 163 | 346 | 996 | 3,989 |
+| RTX PRO 6000 Blackwell, 600 W | Q4_0 | 148 | 154 | 171 | 195 | 384 | 1,225 | 4,835 |
+|  | STQ 4 bits | 152 | 154 | 155 | 180 | 346 | 966 | 3,844 |
+|  | STQ 3 bits | 124 | 127 | 129 | 174 | 344 | 949 | 3,780 |
+|  | STQ 2 bits | 100 | 106 | 110 | 152 | 323 | 942 | 3,752 |
+
+The tiles take fewer bytes than Q4_0 blocks and more arithmetic to read. At 2 bits they take less time
+than Q4_0 at nearly every width on Ada and Blackwell cards, and half of it for one column on the RTX
+4060 Ti, whose memory is the slowest for its arithmetic. At 4 bits calls of up to 4 columns take from
+9 % less (RTX 4060 Ti) to 10 % more time (RTX 2080 Ti and 3090) from Turing on. At 512 columns every card
+from Volta on is faster with STQ, by 13 to 30 %. The Tesla V100 takes a third longer than with Q4_0 for
+one column at 3 and 4 bits and at 2,048 columns, where Q4_0 runs through cuBLAS. The GTX 1080 Ti takes
+at most half the time of Q4_0 for up to 8 columns, 36 to 39 % more at 32 and 2 to 6 % less from 128 on.
+It decodes the tiles in FP32, because GTX 10 cards run FP16 instructions at 1/64 of that rate.
+
+The tables of one basis are uploaded once for all matrices that share it, and once to each further
+device whose layers read them. A tensor-parallel rank can hold rows of an STQ matrix, not columns, so
+`--tensor-parallel` refuses these artifacts where a projection would divide its columns.
 
 ## GGUF block checkpoints
 
@@ -531,7 +626,7 @@ frame to supply the temporal pair. Each merged image token covers a 32×32 cell.
 `--vision-max-merged 64`, a 4096×32 image resizes to 2048×32, one row of 64 cells.
 
 The official Vision towers have depth 27, hidden width 1152, intermediate width 4304 and 16 heads
-of dimension 72. The learned position table is a 48×48 grid. Patch projection and interpolated
+of dimension 72; those of Qwen3.5 4B, 2B and 0.8B have heads of dimension 64. The learned position table is a 48×48 grid. Patch projection and interpolated
 position addition precede the transformer stack. Each block performs:
 
 ```text

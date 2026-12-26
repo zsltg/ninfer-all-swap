@@ -8,10 +8,13 @@
 // slow and fewer when its products do, and probe a side it left unused. The pinned pool must run
 // every index of a job exactly once, run after run, rethrow a job's failure, run a side once on the
 // calling thread, finish every job before a failing side's error and stamp its last job's end
-// before it returns; row tasks must cover a phase's rows once in about three tasks per thread.
+// before it returns; row tasks must cover a phase's rows once in about three tasks per thread. A
+// prompt span must take what an elastic cache can lend while it saves more copies than it costs,
+// and a bounded share of the memory beside a cache that lends nothing.
 #include "core/cpu_spin_pool.h"
 #include "core/expert_split.h"
 #include "core/expert_tier.h"
+#include "core/prompt_span.h"
 
 #include <algorithm>
 #include <atomic>
@@ -134,26 +137,44 @@ void tier_admission() {
     for (std::int32_t e = 0; e < 4; ++e) { tier.set(0, e, State::Held); }
     tier.route(0, std::vector<std::int32_t>{0, 0, 0, 1, 2, 2});
     std::vector<unsigned char> busy(8, 0);
-    require(tier.admission_victim(0, busy).expert < 0, "no order before the first pass ends");
+    require(tier.admission_victim(0, 0, busy).expert < 0, "no order before the first pass ends");
     require(tier.end_pass().empty(), "every = 0 runs no rounds");
     // Coldest first: 3 (0 routes), 1 (1), 2 (2), 0 (3), all of one age.
-    require(tier.admission_victim(0, busy).expert == 3, "the coldest expert leaves");
+    require(tier.admission_victim(0, 0, busy).expert == 3, "the coldest expert leaves");
     busy[3] = 1;
-    require(tier.admission_victim(0, busy).expert == 1,
+    require(tier.admission_victim(0, 0, busy).expert == 1,
             "the coldest expert the call does not route leaves");
     tier.set(0, 1, State::Out);
-    require(tier.admission_victim(0, busy).expert == 2, "an expert that left is not offered again");
+    require(tier.admission_victim(0, 0, busy).expert == 2, "an expert that left is not offered again");
     tier.set(0, 2, State::Out);
     busy[0] = 1;
-    require(tier.admission_victim(0, busy).expert < 0, "a call that holds every slot takes none");
+    require(tier.admission_victim(0, 0, busy).expert < 0, "a call that holds every slot takes none");
     require(tier.end_pass().empty(), "a pass ends");
     std::fill(busy.begin(), busy.end(), 0);
     // Expert 0 scores 3 / 3 by now; expert 3, routed twice since the pass began, 2.
-    require(tier.admission_victim(0, busy).expert == 3, "an unrouted expert is the coldest");
+    require(tier.admission_victim(0, 0, busy).expert == 3, "an unrouted expert is the coldest");
     tier.route(0, std::vector<std::int32_t>{3, 3});
-    require(tier.admission_victim(0, busy).expert == 0, "a scan passes an expert routed since");
+    require(tier.admission_victim(0, 0, busy).expert == 0, "a scan passes an expert routed since");
     tier.route(0, 0, 1);
-    require(tier.admission_victim(0, busy).expert == 3, "of experts routed since, the coldest");
+    require(tier.admission_victim(0, 0, busy).expert == 3, "of experts routed since, the coldest");
+
+    // A layer's experts in two pools: a miss takes a slot of its own pool.
+    ExpertTier sized({{0, 1, 0, 1}, {1, 1, 0, 0}}, plain(1));
+    for (std::int32_t e = 0; e < 2; ++e) {
+        sized.set(0, e, State::Held);
+        sized.set(1, e, State::Held);
+    }
+    sized.route(0, std::vector<std::int32_t>{0, 0, 0, 1, 1});
+    sized.route(1, std::vector<std::int32_t>{0, 0, 0, 0, 0});
+    require(sized.end_pass().empty(), "a pass ends");
+    const std::vector<unsigned char> idle(4, 0);
+    const auto narrow = sized.admission_victim(1, 2, idle), wide = sized.admission_victim(0, 3, idle);
+    require(narrow.layer == 0 && narrow.expert == 0 && wide.layer == 1 && wide.expert == 1,
+            "a miss takes the coldest slot of its own pool");
+    sized.route(0, 2, 20);
+    const auto swaps = sized.end_pass();
+    require(swaps.size() == 1 && swaps[0].in == 2 && swaps[0].out_layer == 0 && swaps[0].out == 0,
+            "a round swaps within a pool");
 
     // One pool for two layers: the victim may be another layer's.
     ExpertTier shared({4, 4}, {0, 0}, plain(0));
@@ -161,7 +182,7 @@ void tier_admission() {
     shared.set(0, 1, State::Held);
     shared.route(0, std::vector<std::int32_t>{1, 1, 1});
     require(shared.end_pass().empty(), "a pass ends");
-    const auto other = shared.admission_victim(0, std::vector<unsigned char>(4, 0));
+    const auto other = shared.admission_victim(0, 0, std::vector<unsigned char>(4, 0));
     require(other.layer == 1 && other.expert == 2, "a shared pool's coldest expert may be another layer's");
 }
 
@@ -184,7 +205,7 @@ void tier_settle() {
     require(close(tier.count(0, 0), 96) && close(tier.count(0, 1), 32) && close(tier.count(0, 2), 0),
             "a seed takes the profile's shares of the steady sum");
     const std::vector<unsigned char> busy(4, 0);
-    require(tier.admission_victim(0, busy).expert == 1, "the coldest seeded expert leaves first");
+    require(tier.admission_victim(0, 0, busy).expert == 1, "the coldest seeded expert leaves first");
 
     // A short prompt joins as is; a long one scales the layer down to the steady sum.
     tier.prompt(0, std::vector<std::uint32_t>{0, 0, 0, 0}, 8);
@@ -194,7 +215,7 @@ void tier_settle() {
     require(close(tier.count(0, 0), 96 * scale) && close(tier.count(0, 1), 32 * scale) &&
                 close(tier.count(0, 2), 1000 * scale),
             "a long prompt scales the layer down to the steady sum");
-    require(tier.admission_victim(0, busy).expert == 1, "a prompt keeps the cold order current");
+    require(tier.admission_victim(0, 0, busy).expert == 1, "a prompt keeps the cold order current");
     // A prompt's routes end the age of the experts it routed to, and of no other.
     require(tier.end_pass().empty(), "a pass ends");
     tier.prompt(0, std::vector<std::uint32_t>{0, 1, 0, 0}, 8);
@@ -414,7 +435,7 @@ void tier_matches_plain_search() {
                 layer_busy[routed % kExperts] = 1;
             }
             const auto expected = plain.victim(plain.pool_of[miss], busy);
-            const auto got      = tier.admission_victim(l, layer_busy);
+            const auto got      = tier.admission_victim(l, at(miss).second, layer_busy);
             const std::int64_t got_entry =
                 got.expert < 0 ? -1 : std::int64_t(got.layer) * kExperts + got.expert;
             require(got_entry == expected, "pass " + std::to_string(pass) + ": admission victim " +
@@ -430,7 +451,7 @@ void tier_matches_plain_search() {
         // Pool 1's misses enter themselves from the tenth pass on.
         const std::uint32_t entered_pool = pass < 10 ? 0 : std::uint32_t(random(2));
         if (entered != 0) {
-            tier.admitted(entered_pool * 2, entered);
+            tier.admitted(entered_pool, entered);
             plain.admitted += entered;
             plain.admits[entered_pool] = true;
         }
@@ -583,16 +604,23 @@ void pool() {
         } catch (const std::runtime_error&) { thrown = true; }
         require(thrown && late.load() == 32, "a failing side waits for every job");
     }
-    require(pool_cpu_count() >= 1 && pool_cpu_count() <= std::max(1U, usable_cpus() - 1),
-            "the default pool leaves a CPU to the rest of the process");
-    require(pool_cpu_count(16, 32, 32) == 16 && pool_cpu_count(128, 256, 61) == 30 &&
-                pool_cpu_count(64, 128, 30) == 15,
-            "cores with siblings get a thread each, as many as a quota's share of them");
-    require(pool_cpu_count(24, 24, 23) == 20 && pool_cpu_count(8, 8, 8) == 7 &&
-                pool_cpu_count(24, 32, 32) == 24,
+    require(pool_cpu_count() >= 1 && pool_cpu_count() <= std::max(1.0, usable_cpu_time() - 0.5),
+            "the default pool leaves CPU time to the rest of the process");
+    require(pool_cpu_count(16, 32, 32) == 16 && pool_cpu_count(6, 12, 12) == 6 &&
+                pool_cpu_count(128, 256, 256) == 128,
+            "cores with siblings get a thread each");
+    require(pool_cpu_count(6, 6, 2.88) == 2 && pool_cpu_count(6, 12, 5.76) == 4 &&
+                pool_cpu_count(16, 32, 10.24) == 8 && pool_cpu_count(64, 128, 30) == 24 &&
+                pool_cpu_count(128, 256, 61.44) == 30,
+            "a quota leaves an eighth and half a CPU, up to 24 threads or its share of the cores");
+    require(pool_cpu_count(6, 12, 5.76, 2) == 2 && pool_cpu_count(64, 128, 30, 4) == 15 &&
+                pool_cpu_count(16, 32, 32, 2) == 16,
+            "pools of several devices keep to the quota's share of the cores");
+    require(pool_cpu_count(24, 24, 24) == 21 && pool_cpu_count(24, 24, 23) == 19 &&
+                pool_cpu_count(8, 8, 8) == 7 && pool_cpu_count(24, 32, 32) == 24,
             "cores without siblings leave one CPU in eight");
     require(pool_cpu_count(1, 1, 1) == 1 && pool_cpu_count(1, 2, 2) == 1 &&
-                pool_cpu_count(2, 2, 2) == 1,
+                pool_cpu_count(2, 2, 2) == 1 && pool_cpu_count(8, 16, 1.5) == 1,
             "the smallest machines keep one thread");
     {
         using Split = std::vector<std::uint32_t>;
@@ -603,9 +631,9 @@ void pool() {
                     divide_pool_threads(1, 5) == Split{5},
                 "pools divide their threads as evenly as they go, the first pools first");
         for (std::uint32_t pools = 2; pools <= 8; ++pools) {
-            require(sum(shared_pool_threads(pools, 0)) == pool_cpu_count() &&
+            require(sum(shared_pool_threads(pools, 0)) == pool_cpu_count(pools) &&
                         shared_pool_threads(pools, 0).front() >= 1,
-                    "devices' pools together take one pool's default threads");
+                    "devices' pools together take the default threads of their count");
 #ifdef _WIN32
             const auto cores = std::uint32_t(physical_core_cpus().size());
             require(sum(shared_pool_threads(pools, 256)) == std::min(256U, cores),
@@ -673,7 +701,7 @@ void miss_costs() {
         require(tier.count(0, 1) == 5 && tier.weight(0, 1) == 5 * kFileMissCost &&
                     tier.score(0, 3) == 5 * kStagedMissCost,
                 "a cost weighs the score and leaves the count");
-        const auto victim = tier.admission_victim(0, std::vector<unsigned char>(6, 0));
+        const auto victim = tier.admission_victim(0, 0, std::vector<unsigned char>(6, 0));
         require(victim.expert == 0, "the expert that pinned memory holds leaves first");
         std::vector<ExpertTier::Swap> round;
         for (int pass = 0; pass < 4; ++pass) { round = tier.end_pass(); }
@@ -696,6 +724,34 @@ void miss_costs() {
     require(refused, "a miss without a cost is refused");
 }
 
+void prompt_spans() {
+    constexpr std::uint64_t MiB = 1ULL << 20, GiB = 1ULL << 30;
+    // A 12 GB card whose cache holds 1% of 48 GiB of experts: the widest span that fits.
+    const auto small = span_memory(true, std::nullopt, 500 * MiB, 48 * GiB);
+    require(span_pays(small, 500 * MiB, 7) && !span_pays(small, 500 * MiB + 1, 7),
+            "a small cache lends all of its memory and no more");
+    // The buffers cost two copies of what they displace, every other chunk one of the 2 GiB that
+    // the cache lacks.
+    const auto large = span_memory(true, std::nullopt, 12 * GiB, 14 * GiB);
+    require(span_pays(large, GiB - 1, 1) && !span_pays(large, GiB, 1) && span_pays(large, GiB, 3),
+            "a span that saves fewer copies than it costs does not pay");
+    require(!span_pays(span_memory(true, std::nullopt, 14 * GiB, 14 * GiB), 1, 7),
+            "nothing to save beside a cache of every expert");
+    const auto given = span_memory(false, 4 * GiB, 2 * GiB, 14 * GiB);
+    require(span_pays(given, GiB, 1) && !span_pays(given, GiB + 1, 1),
+            "half the memory beside a cache of a given size");
+    require(!span_pays(span_memory(false, 14 * GiB, 2 * GiB, 14 * GiB), 1, 1),
+            "nothing to save beside a given cache of every expert");
+    const auto automatic = span_memory(false, std::nullopt, 8 * GiB, 14 * GiB);
+    require(span_pays(automatic, GiB, 1) && !span_pays(automatic, GiB + 1, 1),
+            "an eighth of an automatic cache that lends nothing");
+    // Halves of a span the cache cannot lend to end at whole chunks, down to one chunk or less.
+    require(half_span(16384, 2048) == 8192 && half_span(6000, 2048) == 4096 &&
+                half_span(2049, 2048) == 2048,
+            "a span's first half is whole chunks and leaves a rest");
+    require(half_span(2048, 2048) == 0 && half_span(1, 256) == 0, "a chunk has no halves");
+}
+
 } // namespace
 
 int main() {
@@ -705,6 +761,7 @@ int main() {
         tier_matches_plain_search();
         tier_settle();
         miss_costs();
+        prompt_spans();
         split();
         pool();
         rows();

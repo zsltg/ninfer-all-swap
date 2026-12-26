@@ -427,6 +427,7 @@ struct SequenceCore<Instance>::Impl {
                 mtp_controller->avoid(i.costly_drafts.first, i.costly_drafts.second);
             }
         }
+        if (shared_rows != 0) { shared_plan.limit(shared_rows); }
         if constexpr (requires { i.executor->shared_round_seconds(); }) {
             for (const auto& [rows, round_seconds] : i.executor->shared_round_seconds()) {
                 shared_plan.seed(rows, round_seconds);
@@ -2560,7 +2561,7 @@ struct SequenceCore<Instance>::Impl {
         };
         for (std::size_t j = 0; j < copying.size(); ++j) {
             const Request& r = *copying[j];
-            rows.push_back({.yield  = r.lookup_yield.ratio(),
+            rows.push_back({.yield  = r.lookup_yield.copy_yield(),
                             .copied = within_budget(r, copied[j].size())});
         }
         for (std::size_t j = 0; j < drafting.size(); ++j) {
@@ -2577,7 +2578,8 @@ struct SequenceCore<Instance>::Impl {
             (copy ? copied[j] : drafted[j - copying.size()]).resize(extents[j]);
             // A request whose drafts no longer pay a row learns nothing about them: every round
             // that leaves them out brings them nearer to another try.
-            if (!copy && extents[j] == 0) { r.draft_yield.skip(); }
+            if (extents[j] == 0 && !copy) { r.draft_yield.skip(); }
+            if (extents[j] == 0 && rows[j].copied != 0) { r.lookup_yield.leave_out(); }
             rows[j].yield      = 1.0F;
             r.predicted_drafts = rows[j].expected(extents[j]);
         }
@@ -2587,6 +2589,8 @@ struct SequenceCore<Instance>::Impl {
     // run one speculative round together, the rest one batched decode step.
     void decode_step() {
         std::vector<std::shared_ptr<Request>> alone, batch, speculative, drafting;
+        // The requests of a planned round without a drafter whose lookup found nothing.
+        std::vector<std::shared_ptr<Request>> unmatched;
         std::vector<std::vector<TokenId>> proposals;
         // Which of the round's proposals came from a context lookup.
         std::vector<std::uint32_t> model_prefix;
@@ -2632,9 +2636,9 @@ struct SequenceCore<Instance>::Impl {
                 std::vector<TokenId> proposal(room);
                 std::uint32_t found = room != 0 ? lookup(*request, room, proposal.data()) : 0;
                 // In a planned round the drafter takes the rows of a request whose lookups keep
-                // failing, each skipped one counted as an even one so that they are tried again.
-                if (planned && found != 0 && steps > 0 && request->lookup_yield.ratio() < 0.5F) {
-                    request->lookup_yield.skip();
+                // failing or pay no row, for a while (DraftYield::rests).
+                if (planned && found != 0 && steps > 0 && request->lookup_yield.rests()) {
+                    request->lookup_yield.rest();
                     found = 0;
                 }
                 if (found != 0) {
@@ -2648,8 +2652,23 @@ struct SequenceCore<Instance>::Impl {
                     drafting.push_back(request);
                     continue;
                 }
+                if (planned && steps == 0) {
+                    unmatched.push_back(request);
+                    continue;
+                }
             }
             batch.push_back(request);
+        }
+        // They verify their next token alone in the others' round, one pass for all of them, or
+        // decode plainly where no lookup found anything.
+        for (const auto& request : unmatched) {
+            if (speculative.empty()) {
+                batch.push_back(request);
+            } else {
+                proposals.emplace_back();
+                speculative.push_back(request);
+                model_prefix.push_back(0);
+            }
         }
         if (alone.empty() && batch.empty() && speculative.empty() && drafting.empty() &&
             deferred.empty()) {
@@ -3198,8 +3217,11 @@ struct SequenceCore<Instance>::Impl {
             r.speculative.drafted_tokens += draft_extents[j];
             r.speculative.accepted_tokens += std::uint32_t(drafts_n);
             if (const float predicted = std::exchange(r.predicted_drafts, 0.0F); predicted > 0.0F) {
-                (model_prefix[j] == 0 ? r.lookup_yield : r.draft_yield)
-                    .observe(predicted, std::uint32_t(drafts_n));
+                if (model_prefix[j] == 0) {
+                    r.lookup_yield.observe_copy(predicted, std::uint32_t(drafts_n));
+                } else {
+                    r.draft_yield.observe(predicted, std::uint32_t(drafts_n));
+                }
             }
             if (draft_extents[j] > model_prefix[j]) {
                 // A mixed round counts only the verified suffix as lookup drafts.

@@ -13,6 +13,7 @@
 #include "core/tensor_split.h"
 #include "core/cpu_spin_pool.h"
 #include "core/host_copy.h"
+#include "core/prompt_span.h"
 #include "core/vmm.h"
 #include "models/kv_page_pool.h"
 #include "models/mistral5/cpu_experts.h"
@@ -217,7 +218,6 @@ struct Core {
     std::unique_ptr<ExpertParallelExchange> exchange;
     DeviceBuffer pack, local; // rank 0's input of a call and its pairs' IDs
     DeviceBuffer place;       // a hot placement's position of every expert of every MoE layer
-    std::size_t slot = 0;     // the exchange's, of the call that runs
     // Per-slot and ordered pair graphs, adapted from Kim OpenSourcer's E2 and B2
     // (2026 Nano graph recipe contributors, #1170). Bound graph storage independently
     // of the request limit. The two orders bind different KV and recurrence pointers.
@@ -281,9 +281,10 @@ struct Core {
     std::uint32_t span_tokens                  = 0;
     // Beside an elastic expert cache the workspace and residual rows of kept_tokens stay reserved,
     // enough for decoding and verification; a prompt call of more tokens borrows its residual rows
-    // and, past kept_tokens, the workspace of its chunk from the cache (borrow(), give_back()), so
-    // that the cache keeps that memory while the sequences decode. A fixed cache leaves all of them
-    // in the workspace. `span_rows` and `prompt_scratch`: the borrowed memory of the call that runs.
+    // and, past kept_tokens, the workspace of its chunk from the cache (borrow_span(),
+    // give_back()), so that the cache keeps that memory while the sequences decode. A fixed cache
+    // leaves all of them in the workspace. `span_rows` and `prompt_scratch`: the borrowed memory of
+    // the call that runs.
     static constexpr std::uint32_t kKeptTokens = 2048;
     std::uint32_t kept_tokens                  = 0;
     bool borrows                               = false;
@@ -560,7 +561,10 @@ struct Core {
         }
         reserve(branch, recurrent_bytes());
         reserve(logits, std::size_t(Executor::kMaxLogitRows) * vocab * sizeof(B));
-        reserve(position, kSpanChunks * sizeof(int));
+        // A call's first positions, or those of every draft step of several sequences (propose()).
+        reserve(position, std::max({kSpanChunks, std::uint32_t(kernels::projection_tokens),
+                                    options.mtp_tokens * draft_rows()}) *
+                              sizeof(int));
         reserve(router, n * experts * sizeof(float));
         reserve(indices, n * routes * sizeof(int));
         reserve(weights, n * routes * sizeof(float));
@@ -615,20 +619,25 @@ struct Core {
             }
         }
         if (m.mtp) {
-            draft_ids   = DeviceBuffer((1 + options.mtp_tokens) * sizeof(int));
-            draft_probs = DeviceBuffer(options.mtp_tokens * sizeof(float));
-            draft_state = DeviceBuffer(hidden * sizeof(B));
-            auto bytes  = ops::argmax_logprobs_workspace_bytes(vocab, 1);
+            const std::uint32_t rows = draft_rows();
+            draft_ids                = DeviceBuffer((1 + options.mtp_tokens) * rows * sizeof(int));
+            draft_probs              = DeviceBuffer(options.mtp_tokens * rows * sizeof(float));
+            draft_state              = DeviceBuffer(rows * hidden * sizeof(B));
+            auto bytes               = ops::argmax_logprobs_workspace_bytes(vocab, int(rows));
             if (const auto& head = m.mtp->head) {
-                bytes = std::max(
-                    bytes, ops::linear_workspace_capacity_bytes(head->qtype, vocab, hidden,
-                                                                ops::LinearPolicy::AllowA8, 1, 1));
+                bytes = std::max(bytes, ops::linear_workspace_capacity_bytes(
+                                            head->qtype, vocab, hidden, ops::LinearPolicy::AllowA8,
+                                            1, int(rows)));
             }
             head_space = std::make_unique<WorkspaceArena>(bytes);
-            drafted    = std::make_unique<PinnedHostBuffer>(options.mtp_tokens * 2 * sizeof(float));
+            drafted =
+                std::make_unique<PinnedHostBuffer>(options.mtp_tokens * rows * 2 * sizeof(float));
             memory.drafter_bytes = draft_ids.bytes + draft_probs.bytes + draft_state.bytes + bytes;
         }
-        if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
+        // A decode graph that waits for the experts' delivery and exchanges experts with other
+        // devices keeps few branches open (core/expert_parallel.h).
+        const bool graph_waits = options.expert_parallel && !m.banks.empty() && options.cuda_graphs;
+        if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(graph_waits); }
         if (ahead && !ahead->active()) { ahead.reset(); }
         if (m.banks.empty() && n >= 64) { // fork_experts() needs room in `scratch`
             CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
@@ -693,8 +702,8 @@ struct Core {
         if (!ranges.empty()) {
             reserve(pack, input_bytes(int(n)));
             reserve(local, n * routes * sizeof(int));
-            exchange = std::make_unique<ExpertParallelExchange>(device, input_bytes(int(n)),
-                                                                n * routes * latent * sizeof(B));
+            exchange = std::make_unique<ExpertParallelExchange>(
+                device, input_bytes(int(n)), n * routes * latent * sizeof(B), false, graph_waits);
             peers.resize(device.size());
             for (std::size_t r = 1; r < peers.size(); ++r) {
                 RankBinding bind(device, r);
@@ -716,30 +725,41 @@ struct Core {
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
             const std::uint64_t keep = launch_reserve() + (growing ? kKvHeadroom : 0);
-            // The widest prompt call borrows its memory from a cache that can give back every slot
-            // but the delivery's two transfer banks.
+            // A chunk wider than kept_tokens borrows its memory from a cache that can give back
+            // every slot but the delivery's two transfer banks. A span that finds less runs as its
+            // halves (step()).
             const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
-            const std::uint64_t lent =
-                borrows ? borrowed_bytes(span_tokens) + 2 * transfer_slot() * held : 0;
+            // One transfer bank stays whatever the rows need (ExpertDelivery::make_room).
+            const std::uint64_t bank = transfer_slot() * held;
+            const auto borrowing     = [&](std::uint32_t tokens) -> std::uint64_t {
+                return borrowed_bytes(tokens) + 2 * bank;
+            };
+            const std::uint64_t lent = growing && kept_tokens < n ? borrowing(std::uint32_t(n)) : 0;
+            // Contexts that share their room leave that of a two-chunk span where one fits whole.
+            const std::uint64_t context = context_bytes(options.max_context);
+            const std::uint64_t pair =
+                borrows ? borrowing(std::min(span_tokens, 2 * std::uint32_t(n))) : 0;
+            const std::uint64_t left =
+                std::max({context + keep + pair <= free ? pair : 0, lent, bank});
             // Where the sequences' caches cannot all reach max_context, they share the room there
             // is, when it holds one sequence's whole context: the Engine core admits a request
             // when the rows of its prompt and output fit beside the running requests'.
             if (growing && options.share_context && options.sequences > 1 &&
-                unbacked() + keep + lent > free && free > keep + lent &&
-                context_bytes(options.max_context) <= free - keep - lent) {
-                shared          = free - keep - lent;
+                unbacked() + keep + left > free && free > keep + left &&
+                context <= free - keep - left) {
+                shared          = free - keep - left;
                 memory.kv_bytes = kv_fixed + shared;
-            } else if (unbacked() + keep > free) {
+            } else if (unbacked() + keep + bank > free) {
                 throw DeviceMemoryExhausted(
                     "Mistral 5: " + std::to_string(unbacked() >> 20) +
-                    " MiB of growing attention caches and " + std::to_string(keep >> 20) +
-                    " MiB kept free for CUDA graphs and kernel loading need more than the " +
+                    " MiB of growing attention caches, " + std::to_string(keep >> 20) +
+                    " MiB kept free for CUDA graphs and kernel loading and " +
+                    std::to_string(bank >> 20) + " MiB for a block's experts need more than the " +
                     std::to_string(free >> 20) +
                     " MiB free beside the workspace; lower --max-concurrency or --max-context");
             }
             if (!shared && unbacked() + keep + lent > free) {
-                throw DeviceMemoryExhausted("Mistral 5: a prompt span of " +
-                                            std::to_string(span_tokens) +
+                throw DeviceMemoryExhausted("Mistral 5: a prompt chunk of " + std::to_string(n) +
                                             " tokens needs more memory than the device keeps "
                                             "beside the workspace; lower --prefill-chunk");
             }
@@ -771,7 +791,7 @@ struct Core {
             }
             // Under expert parallelism every device leaves a share of a narrow call's misses to
             // CPU threads too, each with a pool of its own on cores of its own: the pools divide
-            // the threads one device's pool takes alone (shared_pool_threads()), and a device
+            // the threads of shared_pool_threads(), and a device
             // past them copies all its misses.
             const std::uint32_t pools = std::uint32_t(std::max<std::size_t>(peers.size(), 1));
             const std::vector<std::uint32_t> threads =
@@ -892,6 +912,13 @@ struct Core {
         return bytes;
     }
 
+    // What the start leaves for the growing caches: all of them, or where the sequences may share
+    // the room (share_context), one sequence's whole context.
+    std::uint64_t growable() const {
+        if (!options.share_context || options.sequences < 2) { return unbacked(); }
+        return std::min<std::uint64_t>(unbacked(), context_bytes(options.max_context));
+    }
+
     void count_backed() {
         std::uint64_t bytes = kv_fixed;
         if (pages) {
@@ -939,9 +966,9 @@ struct Core {
             const std::uint64_t keep = launch_reserve();
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            if (free < need + keep) { delivery->shrink_cache(need + keep - free); }
+            if (free < need + keep) { delivery->make_room(need + keep - free); }
             while (!apply()) {
-                if (delivery->shrink_cache(std::max(need, std::size_t(64) << 20)) == 0) {
+                if (delivery->make_room(std::max(need, std::size_t(64) << 20)) == 0) {
                     count_backed();
                     throw DeviceMemoryExhausted(
                         "Mistral 5: no device memory left to grow the attention caches to " +
@@ -1093,30 +1120,27 @@ struct Core {
 
     static constexpr std::size_t span_row = 3 * hidden * sizeof(float); // a token's residual
 
-    // The most chunks (kSpanChunks, 4 or 2, within the context) whose residual rows fit beside two
-    // whole-layer banks: beside an automatic expert cache in an eighth of its memory, which the
-    // span's other chunks must save in copies, beside a fixed one in half the memory left.
+    // The most chunks (kSpanChunks, 4 or 2, within the context) whose residual rows fit the device
+    // beside two whole-layer banks and save more copies than they cost (core/prompt_span.h).
     std::uint32_t plan_span() const {
         const std::uint32_t chunk = options.prefill_chunk;
         if (chunk < 64) { return chunk; }
         if (model.banks.empty()) { return coded_span(); }
         const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
-        const std::uint64_t bank = transfer_slot() * held, all = expert_slots() * held;
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        const std::uint64_t fixed = launch_reserve() + (growing ? kKvHeadroom : 0) +
-                                    chunk * span_row + 2 * bank +
+        // A wide chunk borrows its workspace with its rows (borrowed_bytes()).
+        const std::uint64_t borrowed =
+            growing ? borrowed_bytes(chunk) + kKvHeadroom : chunk * std::uint64_t(span_row);
+        const std::uint64_t fixed = launch_reserve() + borrowed + 2 * transfer_slot() * held +
                                     options.expert_cache_bytes.value_or(0);
         if (free <= fixed) { return chunk; }
-        const std::uint64_t room = free - fixed, cache = options.expert_cache_bytes.value_or(room);
-        if (cache >= all) { return chunk; }
+        const PromptSpanMemory memory =
+            span_memory(growing, options.expert_cache_bytes, free - fixed, expert_slots() * held);
         for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
             const std::uint32_t tokens = std::min(options.max_context, chunks * chunk);
             if (tokens <= chunk) { continue; }
-            const std::uint64_t extra  = std::uint64_t(tokens - chunk) * span_row;
-            const std::uint64_t others = (tokens + chunk - 1) / chunk - 1;
-            if (options.expert_cache_bytes ? 2 * extra <= room
-                                           : 8 * extra <= room && others * (all - cache) > extra) {
+            if (span_pays(memory, std::uint64_t(tokens - chunk) * span_row, (tokens - 1) / chunk)) {
                 return tokens;
             }
         }
@@ -1136,29 +1160,6 @@ struct Core {
     std::size_t borrowed_bytes(std::uint32_t n) const {
         const std::uint32_t chunk = std::min(n, options.prefill_chunk);
         return std::size_t(n) * span_row + (chunk > kept_tokens ? scratch_bytes(chunk) : 0);
-    }
-
-    // Before a prompt call of `n` tokens, beside an elastic expert cache: its borrowed_bytes(), the
-    // cache giving memory back when the device keeps less than them and launch_reserve(), as Gemma
-    // 4's and DeepSeek-V4.1's spans borrow their rows. Empty, the cache whole again, when the cache
-    // has no more to give. Outside capture.
-    DeviceBuffer borrow(std::uint32_t n) {
-        const std::size_t bytes = borrowed_bytes(n), need = bytes + launch_reserve();
-        std::size_t free = 0, total = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        while (free < need &&
-               delivery->shrink_cache(std::max(need - free, std::size_t(64) << 20)) != 0) {
-            CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        }
-        if (free >= need) {
-            try {
-                return DeviceBuffer(bytes);
-            } catch (const DeviceMemoryExhausted&) {
-                (void)cudaGetLastError(); // the failed allocation's error
-            }
-        }
-        delivery->grow_cache();
-        return {};
     }
 
     // A prompt call's borrowed memory, the first device's and every other device's, given back
@@ -1202,9 +1203,9 @@ struct Core {
 
     // Under expert parallelism beside an elastic expert cache, before a prompt call of `n` tokens
     // whose chunk is wider than kept_tokens: every other device's pair buffers for the chunk, its
-    // own cache giving memory back as borrow() does on the first device, so that those caches keep
-    // the memory while the sequences decode. False, every cache whole again, when one has no more
-    // to give. Outside capture.
+    // own cache giving memory back as borrow_span() does on the first device, so that those caches
+    // keep the memory while the sequences decode. False, every cache whole again, when one has no
+    // more to give. Outside capture.
     bool lend_peers(std::uint32_t n) {
         const int chunk = int(std::min(n, options.prefill_chunk));
         if (!growing || chunk <= int(kept_tokens)) { return true; }
@@ -1216,8 +1217,7 @@ struct Core {
             CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            while (free < need && peer.delivery->shrink_cache(
-                                      std::max(need - free, std::size_t(64) << 20)) != 0) {
+            while (free < need && peer.delivery->make_room(need - free) != 0) {
                 CUDA_CHECK(cudaMemGetInfo(&free, &total));
             }
             if (free >= need) {
@@ -1278,7 +1278,7 @@ struct Core {
     // residual rows and a layer's words take at most half the free memory.
     std::uint32_t coded_span() const {
         const std::uint32_t chunk = options.prefill_chunk;
-        if (!model.coded) { return chunk; }
+        if (!model.coded || !options.wide_spans) { return chunk; }
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const std::uint64_t words = std::uint64_t(layer_values()) * sizeof(B);
@@ -1936,7 +1936,7 @@ struct Core {
         CUDA_CHECK(cudaMemcpyAsync(in + rows, ids, pairs * sizeof(int), cudaMemcpyDeviceToDevice,
                                    stream));
         const std::size_t bytes = input_bytes(n);
-        slot                    = exchange->send(pack.p, bytes, stream);
+        const std::size_t slot  = exchange->send(pack.p, bytes, stream);
         for (std::size_t r = 1; r < peers.size(); ++r) {
             RankBinding bind(device, r);
             Peer& peer  = peers[r];
@@ -2007,8 +2007,7 @@ struct Core {
                                       call.cpu, n, routes, stream);
             }
             if (!ranges.empty()) {
-                const auto parts =
-                    exchange->collect(std::size_t(n) * routes * latent * sizeof(B), slot, stream);
+                const auto parts = exchange->collect(stream);
                 for (std::size_t r = 1; r < peers.size(); ++r) {
                     kernels::gather_rows<G>(static_cast<const B*>(parts[r - 1]), products, ids,
                                             int(ranges[r].first), int(ranges[r].second), n, routes,
@@ -2056,18 +2055,27 @@ struct Core {
 
     // Only the MTP block's keys, values and index keys survive a target pass.
     // The target token at p pairs with the previous hidden state in cell p-1.
-    void advance_draft(Sequence& seq, const int* ids, const int* at, B* current, B* tmp, int n,
+    // Sequence i of `parts`, whose first position is in cell at[i], has its rows after sequence
+    // i-1's.
+    void advance_draft(Parts parts, const int* ids, const int* at, B* current, B* tmp, int n,
                        bool image) {
-        auto& d     = *model.mtp;
-        auto& l     = d.layer;
-        auto* prior = last_hidden(seq);
+        auto& d = *model.mtp;
+        auto& l = d.layer;
+        kernels::Sequences sequences;
+        sequences.count = int(parts.size());
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            sequences.cache[i]    = layer_cache(*parts[i].sequence, l.state);
+            sequences.position[i] = at + i;
+            sequences.prior[i]    = last_hidden(*parts[i].sequence);
+            sequences.first[i]    = parts[i].first;
+        }
         B* projected = tmp + 2 * n * hidden;
         const auto [at_row, rows] =
             image ? std::pair{static_cast<const int*>(nullptr), Weight(image_input.p)}
                   : embedded(ids, n, projected);
-        kernels::draft_input<G>(at_row, rows, prior, current, d.norm_e, d.norm_h, tmp, n, stream);
-        CUDA_CHECK(cudaMemcpyAsync(prior, current + (n - 1) * hidden, hidden * sizeof(B),
-                                   cudaMemcpyDeviceToDevice, stream));
+        kernels::draft_input<G>(at_row, rows, sequences, current, d.norm_e, d.norm_h, tmp, n,
+                                stream);
+        kernels::draft_prior<G>(sequences, current, n, stream);
         linear(d.linear, tmp, projected, hidden, 2 * hidden, n);
         kernels::residual_norm<G>(projected, nullptr, nullptr, l.mixer.norm, nullptr, tmp, n, stream);
         kernels::Attention a{};
@@ -2082,96 +2090,125 @@ struct Core {
             linear(l.idx_k, tmp, a.idx_k, 128, hidden, n);
             kernels::norm(a.idx_k, l.idx_k_norm, l.idx_k_bias, a.idx_k, 128, n, stream);
         }
-        kernels::draft_cache<G>(a, layer_cache(seq, l.state), at, n, stream);
+        kernels::draft_cache<G>(a, sequences, n, stream);
     }
 
-    // Draft step j of `seq`, whose position is in cell j; `limit` is the context after it.
-    void draft_step(Sequence& seq, int j, int limit) {
+    // The sequences that draft together, a row each.
+    std::uint32_t draft_rows() const {
+        return std::min(options.sequences, std::uint32_t(kernels::projection_tokens));
+    }
+
+    // Draft step j of the sequences of `parts`, a row each, whose positions, tokens and
+    // probabilities are in row j of their cells; `limit` is the longest context after it.
+    void draft_step(Parts parts, int j, int limit) {
+        const int n               = int(parts.size());
         const auto& d   = *model.mtp;
         const auto& l   = d.layer;
         B* x            = static_cast<B*>(scratch.p);
-        B* y            = x + hidden;
-        B* routed       = y + hidden;
-        B* sum          = routed + hidden;
-        B* down         = sum + hidden;
-        B* tmp          = down + latent;
-        const int* at   = static_cast<int*>(position.p) + j;
-        auto* ids       = static_cast<int*>(draft_ids.p);
+        B* y                      = x + n * hidden;
+        B* routed                 = y + n * hidden;
+        B* sum                    = routed + n * hidden;
+        B* down                   = sum + n * hidden;
+        B* tmp                    = down + n * latent;
+        const int* at             = static_cast<int*>(position.p) + j * n;
+        auto* ids                 = static_cast<int*>(draft_ids.p) + j * n;
         auto* state     = static_cast<B*>(draft_state.p);
-        const Part part = {&seq, 0, 1, {}};
-        const auto [number, row] = embedded(ids + j, 1, sum);
-        kernels::draft_input<G>(number, row, j ? state : last_hidden(seq), nullptr, d.norm_e,
-                                d.norm_h, tmp, 1, stream);
-        linear(d.linear, tmp, sum, hidden, 2 * hidden, 1);
-        const bool forked = forks(1);
+        const auto [number, rows] = embedded(ids, n, sum);
+        kernels::Sequences sequences;
+        sequences.count = n;
+        for (int i = 0; i < n; ++i) {
+            sequences.first[i] = i;
+            sequences.prior[i] = j ? state + i * hidden : last_hidden(*parts[i].sequence);
+        }
+        kernels::draft_input<G>(number, rows, sequences, nullptr, d.norm_e, d.norm_h, tmp, n,
+                                stream);
+        linear(d.linear, tmp, sum, hidden, 2 * hidden, n);
+        const bool forked = forks(n);
         const auto routes = [&] {
             if (forked) {
-                fork_experts(l, routed, 1);
+                fork_experts(l, routed, n);
             } else {
-                route(l, routed, down, 1);
+                route(l, routed, down, n);
             }
         };
         // Nano's routed experts take the block's normed input (its shortcut), Flash's the FFN's.
         if constexpr (G::mtp_shortcut) {
-            kernels::residual_norm<G>(sum, nullptr, nullptr, l.pre_norm, nullptr, routed, 1, stream);
+            kernels::residual_norm<G>(sum, nullptr, nullptr, l.pre_norm, nullptr, routed, n,
+                                      stream);
             routes();
         }
-        kernels::residual_norm<G>(sum, nullptr, nullptr, l.mixer.norm, nullptr, x, 1, stream);
-        mixer(l, Parts(&part, 1), x, y, tmp, 1, at, limit);
-        kernels::residual_norm<G>(sum, y, nullptr, l.ffn.norm, sum, x, 1, stream);
+        kernels::residual_norm<G>(sum, nullptr, nullptr, l.mixer.norm, nullptr, x, n, stream);
+        mixer(l, parts, x, y, tmp, n, at, limit);
+        kernels::residual_norm<G>(sum, y, nullptr, l.ffn.norm, sum, x, n, stream);
         if constexpr (!G::mtp_shortcut) {
-            CUDA_CHECK(cudaMemcpyAsync(routed, x, hidden * sizeof(B), cudaMemcpyDeviceToDevice,
+            CUDA_CHECK(cudaMemcpyAsync(routed, x, n * hidden * sizeof(B), cudaMemcpyDeviceToDevice,
                                        stream));
             routes();
         }
-        feed_forward(l, x, y, tmp, 1);
+        feed_forward(l, x, y, tmp, n);
         if (forked) {
             join_experts();
         } else {
-            routed_experts(l, down, x, routed, tmp, 1);
+            routed_experts(l, down, x, routed, tmp, n);
         }
-        kernels::residual_norm<G>(sum, y, routed, d.norm, nullptr, state, 1, stream);
-        Tensor head(logits.p, DType::BF16, {vocab, 1});
+        kernels::residual_norm<G>(sum, y, routed, d.norm, nullptr, state, n, stream);
+        Tensor head(logits.p, DType::BF16, {vocab, n});
         if (d.head) {
             auto scope = head_space->scope();
-            ops::linear(Tensor(state, DType::BF16, {hidden, 1}), *d.head, head,
+            ops::linear(Tensor(state, DType::BF16, {hidden, n}), *d.head, head,
                         ops::LinearPolicy::AllowA8, *head_space, stream);
         } else {
-            linear(model.head, state, logits.p, vocab, hidden, 1);
+            linear(model.head, state, logits.p, vocab, hidden, n);
         }
-        Tensor token(ids + j + 1, DType::I32, {1}),
-            logprob(static_cast<float*>(draft_probs.p) + j, DType::FP32, {1});
+        Tensor token(ids + n, DType::I32, {n}),
+            logprob(static_cast<float*>(draft_probs.p) + j * n, DType::FP32, {n});
         auto scope = head_space->scope();
         ops::argmax_logprobs(head, nullptr, vocab, token, logprob, *head_space, stream);
     }
 
-    void propose(std::uint32_t slot, int anchor, int steps, int* result, float* confidence) {
-        auto& seq = sequences.at(slot);
-        back(seq, seq.position + std::uint32_t(steps));
-        std::array<int, kSpanChunks> at{};
-        for (int j = 0; j < steps; ++j) { at[j] = int(seq.position) - 1 + j; }
+    // `steps` drafts of each of up to draft_rows() sequences and their probabilities, a sequence's
+    // side by side.
+    void propose(Indices slots, Tokens anchors, int steps, int* result, float* confidence) {
+        const int n = int(slots.size());
+        std::array<Part, kernels::projection_tokens> parts;
+        std::vector<int> at(std::size_t(steps) * n);
+        int longest = 0;
+        for (int i = 0; i < n; ++i) {
+            auto& seq = sequences.at(slots[i]);
+            back(seq, seq.position + std::uint32_t(steps));
+            parts[i] = {&seq, i, 1, {}};
+            longest  = std::max(longest, int(seq.position));
+            for (int j = 0; j < steps; ++j) { at[j * n + i] = int(seq.position) - 1 + j; }
+        }
         auto* ids = static_cast<int*>(draft_ids.p);
-        CUDA_CHECK(cudaMemcpyAsync(ids, &anchor, sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(
-            cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
+            cudaMemcpyAsync(ids, anchors.data(), n * sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), at.size() * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream));
         for (int j = 0; j < steps; ++j) {
-            if (slot < graphs.size() && std::size_t(j) < graphs[slot].draft.size()) {
-                graphs[slot].draft[j].launch(stream);
+            if (n == 1 && slots[0] < graphs.size() &&
+                std::size_t(j) < graphs[slots[0]].draft.size()) {
+                graphs[slots[0]].draft[j].launch(stream);
             } else {
-                draft_step(seq, j, at[j] + 1);
+                draft_step(Parts(parts).first(n), j, longest + j);
             }
         }
         // A copy to pageable memory waits for the stream inside the driver, with the driver's lock:
         // the expert service, whose copies the graphs wait for, could then create no event.
-        auto* token = static_cast<int*>(drafted->data());
-        auto* log   = static_cast<float*>(drafted->data()) + options.mtp_tokens;
+        const std::size_t drafts = at.size();
+        auto* token              = static_cast<int*>(drafted->data());
+        auto* log                = static_cast<float*>(drafted->data()) + drafts;
         CUDA_CHECK(
-            cudaMemcpyAsync(token, ids + 1, sizeof(int) * steps, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(log, draft_probs.p, sizeof(float) * steps,
+            cudaMemcpyAsync(token, ids + n, sizeof(int) * drafts, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(log, draft_probs.p, sizeof(float) * drafts,
                                    cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(ninfer::wait_for_stream(stream));
-        std::copy_n(token, steps, result);
-        std::transform(log, log + steps, confidence, [](float p) { return std::exp(p); });
+        for (int i = 0; i < n; ++i) {
+            for (int j = 0; j < steps; ++j) {
+                result[i * steps + j]     = token[j * n + i];
+                confidence[i * steps + j] = std::exp(log[j * n + i]);
+            }
+        }
     }
 
     // The LoRA scales of a call whose rows come in chunks of up to `chunk` (Parts), each site's
@@ -2327,18 +2364,16 @@ struct Core {
             if (pending.connection && outputs < n) { connect(residual, {}, n); }
             connect(residual + std::int64_t(row + m - outputs) * 3 * hidden, {readout}, outputs);
             if (model.mtp) {
-                for (std::size_t i = 0; i < parts.size(); ++i) {
-                    const Part& part = parts[i];
-                    const int from = part.first, count = parts.size() == 1 ? m : part.n;
+                for (const Part& part : parts) {
+                    const int count = parts.size() == 1 ? m : part.n;
                     if (part.trail.p && count > 1) {
                         CUDA_CHECK(cudaMemcpy2DAsync(part.trail.p + model.recurrent * state_stride,
-                                                     part.trail.stride, x + from * hidden,
+                                                     part.trail.stride, x + part.first * hidden,
                                                      hidden * sizeof(B), hidden * sizeof(B),
                                                      count - 1, cudaMemcpyDeviceToDevice, stream));
                     }
-                    advance_draft(*part.sequence, ids + row + from, at + row / chunk + i,
-                                  x + from * hidden, tmp, count, image);
                 }
+                advance_draft(parts, ids + row, at + row / chunk, x, tmp, m, image);
             }
             if (kept) {
                 linear(model.head, x + (outputs - kept) * hidden,
@@ -2410,22 +2445,25 @@ struct Core {
         DeviceBuffer borrowed;
         Loan loan{*this, borrowed};
         if (borrows && input.size() > kept_tokens) {
-            borrowed = borrow(std::uint32_t(input.size()));
+            borrowed = borrow_span(*delivery, borrowed_bytes(std::uint32_t(input.size())),
+                                   launch_reserve());
             if (borrowed.p && !lend_peers(std::uint32_t(input.size()))) {
                 give_back(borrowed);
                 throw DeviceMemoryExhausted("Mistral 5: no device memory left on another device "
                                             "for the experts of a prompt chunk; lower "
                                             "--prefill-chunk");
             }
+            if (!borrowed.p && input.size() > options.prefill_chunk) {
+                // The cache cannot lend a span's rows now: its halves (whole chunks) as spans whose
+                // rows it may lend, down to chunk by chunk, which compute the same bits.
+                const std::size_t half = half_span(input.size(), options.prefill_chunk);
+                step(slot, input.first(half), 0);
+                step(slot, input.subspan(half), rows, first, verifies);
+                return;
+            }
             if (!borrowed.p && kept_tokens < options.prefill_chunk) {
                 throw DeviceMemoryExhausted("Mistral 5: no device memory left for the workspace "
                                             "of a prompt chunk; lower --prefill-chunk");
-            }
-            // The cache cannot lend a span's rows now: its chunks one after another, which
-            // compute the same bits.
-            for (; !borrowed.p && input.size() > options.prefill_chunk;
-                 input = input.subspan(options.prefill_chunk)) {
-                step(slot, input.first(options.prefill_chunk), 0);
             }
         }
         CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
@@ -2463,7 +2501,7 @@ struct Core {
     void together(Indices slots, Tokens input, Indices widths, bool verifies) {
         std::array<Part, kernels::projection_tokens> parts;
         std::array<int, kernels::projection_tokens> at{};
-        static_assert(kernels::projection_tokens <= int(kSpanChunks));
+        static_assert(kernels::projection_tokens >= int(Executor::kMaxSharedRows));
         for (std::size_t i = 0, row = 0; i < slots.size();) {
             int n = 0, count = 0, limit = 0;
             const std::size_t first = i;
@@ -2762,7 +2800,9 @@ void Executor::warm_up() {
                 }
                 seq.steered = false;
                 for (std::uint32_t j = 0; j < options().mtp_tokens; ++j) {
-                    g.draft.push_back(record([&] { p.draft_step(seq, int(j), limit); }));
+                    const typename Run::Part alone{&seq, 0, 1, {}};
+                    g.draft.push_back(record(
+                        [&] { p.draft_step(typename Run::Parts(&alone, 1), int(j), limit); }));
                 }
                 if (slots < 2) { continue; }
                 auto& peer = p.sequences[i ^ 1U];
@@ -2970,9 +3010,11 @@ Tensor Executor::logits(std::uint32_t rows) const {
 void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::span<int> drafts,
                      std::span<float> confidence) {
     (*impl_)([&](auto& p) {
-        for (std::size_t i = 0; i < slots.size(); ++i) {
-            p.propose(slots[i], anchors[i], int(steps), drafts.data() + i * steps,
-                      confidence.data() + i * steps);
+        const std::size_t most = p.draft_rows();
+        for (std::size_t i = 0; i < slots.size(); i += most) {
+            const std::size_t n = std::min(most, slots.size() - i);
+            p.propose(slots.subspan(i, n), anchors.subspan(i, n), int(steps),
+                      drafts.data() + i * steps, confidence.data() + i * steps);
         }
     });
 }
