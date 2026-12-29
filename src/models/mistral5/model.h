@@ -2,6 +2,7 @@
 
 #include "core/stage_plan.h"
 #include "core/weight.h"
+#include "models/mistral5/stage_plan.h"
 #include "models/mistral5/weights.h"
 #include "models/expert_banks.h"
 #include "models/expert_parallel.h"
@@ -160,6 +161,7 @@ struct StageSizing {
     std::uint64_t recurrent_bytes = 0; // a GDP layer's states
     std::uint64_t first_bytes     = 0; // the MTP block's caches and the image encoder's buffers
     std::uint64_t every_bytes     = 0; // a KV page pool
+    StagePoolConstraint pool;          // per-stage KV page pool limits when --kv-page-budget is set
 };
 
 // The layers of each pipeline stage where --stage-layers names none. `loaded` picks the parameters

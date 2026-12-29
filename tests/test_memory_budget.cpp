@@ -1,6 +1,9 @@
+#include "models/mistral5/stage_plan.h"
+#include "runtime/contract/draft_round.h"
 #include "runtime/engine/load_estimate.h"
 #include "runtime/engine/memory_budget.h"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -1569,6 +1572,800 @@ void test_clamp_rank_free_bytes() {
            "clamp_rank_free_bytes divides a shared device ceiling across ranks");
 }
 
+void test_upstream_merge_load_estimates() {
+    auto add_tensor = [](artifact::Directory& dir, std::string id, std::string format,
+                         std::uint64_t bytes) {
+        artifact::TensorObject obj;
+        obj.id     = id;
+        obj.format = std::move(format);
+        obj.bytes  = bytes;
+        dir.objects.push_back(obj);
+    };
+
+    // DFly2, Eagle3, split /moe/gate + /moe/up, and tok_embeddings classification.
+    {
+        artifact::Directory dir;
+        artifact::Component text;
+        text.config = artifact::Json{
+            {"architectures", artifact::Json::array({"Hy4FlashForCausalLM"})},
+            {"num_hidden_layers", 4},
+            {"num_key_value_heads", 4},
+            {"num_attention_heads", 8},
+            {"head_dim", 128},
+            {"hidden_size", 2048},
+        };
+        dir.components["text"] = text;
+        add_tensor(dir, "text/tok_embeddings/weight", "bf16", 200 * kMiB);
+        add_tensor(dir, "text/layers/0/self_attn/q", "bf16", 100 * kMiB);
+        add_tensor(dir, "text/layers/0/moe/gate", "bf16", 300 * kMiB);
+        add_tensor(dir, "text/layers/0/moe/up", "bf16", 300 * kMiB);
+        add_tensor(dir, "dfly2/head", "bf16", 150 * kMiB);
+        add_tensor(dir, "eagle3/head", "bf16", 120 * kMiB);
+
+        EngineOptions base;
+        base.device              = 0;
+        base.max_context         = 2048;
+        base.max_concurrency     = 1;
+        base.embedding_residency = EmbeddingResidency::Host;
+        base.expert_residency    = ExpertResidency::Host;
+        base.speculative.backend = SpeculativeBackend::None;
+
+        const LoadMemoryEstimate off = estimate_artifact_load(base, dir);
+        expect(off.devices[0].weights_bytes == 100 * kMiB,
+               "off-mode excludes dfly2/eagle3, moves tok_embeddings and /moe/gate|/moe/up off GPU");
+        expect(off.host.expert_bytes == 600 * kMiB,
+               "/moe/gate and /moe/up count as routed experts under host residency");
+
+        EngineOptions with_dfly2         = base;
+        with_dfly2.speculative.backend   = SpeculativeBackend::DFly2;
+        const LoadMemoryEstimate dfly2   = estimate_artifact_load(with_dfly2, dir);
+        expect(dfly2.devices[0].weights_bytes == 250 * kMiB,
+               "DFly2 drafter weights are charged when SpeculativeBackend::DFly2 is active");
+
+        EngineOptions with_eagle3        = base;
+        with_eagle3.speculative.backend  = SpeculativeBackend::Eagle3;
+        const LoadMemoryEstimate eagle3  = estimate_artifact_load(with_eagle3, dir);
+        expect(eagle3.devices[0].weights_bytes == 220 * kMiB,
+               "Eagle3 drafter weights are charged when SpeculativeBackend::Eagle3 is active");
+    }
+
+    // Qwen3.5 --kv-recall adds page index bytes to device state estimate.
+    {
+        artifact::Directory dir;
+        artifact::Component text;
+        text.config = artifact::Json{
+            {"architectures", artifact::Json::array({"Qwen3_5ForCausalLM"})},
+            {"num_hidden_layers", 8},
+            {"full_attention_interval", 4},
+            {"num_key_value_heads", 4},
+            {"num_attention_heads", 8},
+            {"head_dim", 256},
+            {"hidden_size", 2048},
+        };
+        dir.components["text"] = text;
+        add_tensor(dir, "text/layers/0/self_attn/q", "bf16", 64 * kMiB);
+
+        EngineOptions no_recall;
+        no_recall.device          = 0;
+        no_recall.max_context     = 8192;
+        no_recall.max_concurrency = 1;
+        EngineOptions with_recall = no_recall;
+        with_recall.kv_recall.tokens = 4096;
+
+        const LoadMemoryEstimate e_off = estimate_artifact_load(no_recall, dir);
+        const LoadMemoryEstimate e_on  = estimate_artifact_load(with_recall, dir);
+        expect(e_on.devices[0].recurrent_state_bytes > e_off.devices[0].recurrent_state_bytes,
+               "Qwen3.5 --kv-recall charges page index memory on device");
+    }
+
+    // Mistral5ForCausalLM Nano and Flash: actual config field names, 2 MiB VMM KV pool rounding,
+    // exact workspace bytes, and draft-width-dependent verification trail state counts.
+    {
+        auto make_mistral = [&](const char* pattern, std::uint64_t dim, std::uint64_t latent,
+                                std::uint64_t width, std::uint64_t v_heads) {
+            artifact::Directory dir;
+            artifact::Component text;
+            text.config = artifact::Json{
+                {"architectures", artifact::Json::array({"Mistral5ForCausalLM"})},
+                {"hybrid_layer_pattern", pattern},
+                {"n_layers", std::string_view(pattern).size()},
+                {"dim", dim},
+                {"moe", artifact::Json{{"expert_latent_dim", latent},
+                                       {"expert_hidden_dim", width},
+                                       {"num_experts_per_tok", 10}}},
+                {"gdp", artifact::Json{{"n_v_heads", v_heads},
+                                       {"qk_head_dim", 128},
+                                       {"v_head_dim", 64},
+                                       {"conv_kernel_size", 4},
+                                       {"num_householder", 3}}},
+            };
+            dir.components["text"] = text;
+            add_tensor(dir, "text/layers/0/q", "bf16", 64 * kMiB);
+            return dir;
+        };
+        const auto nano_dir = make_mistral(
+            "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+            3072, 768, 4096, 24);
+        const auto flash_dir = make_mistral(
+            "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-",
+            5632, 1536, 7168, 40);
+
+        EngineOptions base;
+        base.device          = 0;
+        base.max_context     = 2048;
+        base.max_concurrency = 1;
+        base.kv_cache        = KvCacheStorage::Fp8E4M3Row256;
+
+        const LoadMemoryEstimate nano = estimate_artifact_load(base, nano_dir);
+        expect(nano.devices[0].kv_cache_bytes == 8ULL * 2048ULL * 656ULL,
+               "Mistral 5 Nano sizes KV from its 8 '*' attention layers and FP8 row bytes");
+        expect(nano.devices[0].workspace_bytes == 1313865728ULL,
+               "Mistral 5 Nano workspace matches kLeastWorkspace using moe.expert_latent_dim");
+
+        const LoadMemoryEstimate flash = estimate_artifact_load(base, flash_dir);
+        const std::uint64_t expected_flash_ws =
+            (1ULL << 30) + 2048ULL * (3ULL * 5632ULL + 1536ULL + 10ULL * (7168ULL + 1536ULL)) * 2ULL;
+        expect(flash.devices[0].workspace_bytes == expected_flash_ws,
+               "Mistral 5 Flash workspace matches kLeastWorkspace using moe.expert_latent_dim");
+
+        // KV pool rounds down to 2 MiB VMM granules: 11 MiB -> 10 MiB (too small), 12 MiB fits.
+        bool threw_11 = false;
+        try {
+            EngineOptions budget11      = base;
+            budget11.kv_page_budget_mib = 11;
+            (void)estimate_artifact_load(budget11, nano_dir);
+        } catch (const std::invalid_argument&) { threw_11 = true; }
+        expect(threw_11, "Mistral 5 Nano rejects 11 MiB KV page budget under 2 MiB VMM rounding");
+
+        EngineOptions budget12      = base;
+        budget12.kv_page_budget_mib = 12;
+        const LoadMemoryEstimate e12 = estimate_artifact_load(budget12, nano_dir);
+        expect(e12.devices[0].kv_cache_bytes == 12ULL * kMiB,
+               "Mistral 5 Nano accepts 12 MiB KV page budget under 2 MiB VMM rounding");
+
+        // Verification trail rows scale with draft width and shared_rows.
+        EngineOptions lookup1                  = base;
+        lookup1.speculative.lookup_ngram        = 8;
+        lookup1.speculative.lookup_draft_tokens = 1;
+        EngineOptions lookup14                 = lookup1;
+        lookup14.speculative.lookup_draft_tokens = 14;
+        const auto s0  = nano.devices[0].recurrent_state_bytes;
+        const auto s1  = estimate_artifact_load(lookup1, nano_dir).devices[0].recurrent_state_bytes;
+        const auto s14 = estimate_artifact_load(lookup14, nano_dir).devices[0].recurrent_state_bytes;
+        expect(s0 > 0 && s1 > s0 && s14 > s1,
+               "Mistral 5 recurrent state increases with lookup draft width");
+        expect(s1 * 3 == s0 * 4 && s14 * 3 == s0 * 17,
+               "Mistral 5 1-slot state copies match 3 (base), 4 (1 draft), and 17 (14 drafts)");
+
+        EngineOptions two_dev              = base;
+        two_dev.max_concurrency            = 2;
+        two_dev.expert_residency           = ExpertResidency::Device;
+        two_dev.speculative.backend        = SpeculativeBackend::Mtp;
+        two_dev.speculative.draft_tokens   = 2;
+        EngineOptions two_host             = two_dev;
+        two_host.expert_residency          = ExpertResidency::Host;
+        const auto d2 = estimate_artifact_load(two_dev, nano_dir).devices[0].recurrent_state_bytes;
+        const auto h2 = estimate_artifact_load(two_host, nano_dir).devices[0].recurrent_state_bytes;
+        expect(d2 == h2,
+               "Mistral 5 2-slot draft=2 trail matches shared_rows floor on device and host");
+
+        // Multi-GPU KV pool ownership and custom VMM allocation units.
+        EngineOptions pp2      = base;
+        pp2.devices            = {0, 1};
+        pp2.tensor_parallel    = false;
+        pp2.kv_page_budget_mib = 12;
+        const LoadMemoryEstimate pp2_est =
+            estimate_artifact_load(pp2, nano_dir, std::nullopt, true, {2 * kMiB, 2 * kMiB});
+        expect(pp2_est.devices.size() == 2 && pp2_est.devices[0].kv_cache_bytes == 12 * kMiB &&
+                   pp2_est.devices[1].kv_cache_bytes == 12 * kMiB,
+               "Mistral 5 pipeline allocates the full 12 MiB KV pool on both GPUs");
+
+        EngineOptions tp2      = base;
+        tp2.devices            = {0, 1};
+        tp2.tensor_parallel    = true;
+        tp2.kv_page_budget_mib = 12;
+        const LoadMemoryEstimate tp2_est =
+            estimate_artifact_load(tp2, nano_dir, std::nullopt, true, {2 * kMiB, 2 * kMiB});
+        expect(tp2_est.devices.size() == 2 && tp2_est.devices[0].kv_cache_bytes == 12 * kMiB &&
+                   tp2_est.devices[1].kv_cache_bytes == 0 &&
+                   tp2_est.devices[1].recurrent_state_bytes == 0,
+               "Mistral 5 tensor parallelism allocates KV pool and recurrent state only on GPU 0");
+
+        // Non-2-MiB VMM allocation unit (4 MiB): 11 MiB rounds down to 8 MiB (< 12 MiB) and fails,
+        // 12 MiB fits, and 14 MiB rounds down to 12 MiB.
+        bool threw_4m_11 = false;
+        try {
+            EngineOptions b11      = base;
+            b11.kv_page_budget_mib = 11;
+            (void)estimate_artifact_load(b11, nano_dir, std::nullopt, true, {4 * kMiB});
+        } catch (const std::invalid_argument&) { threw_4m_11 = true; }
+        expect(threw_4m_11, "Mistral 5 Nano rejects 11 MiB KV pool with a 4 MiB allocation unit");
+
+        EngineOptions b12      = base;
+        b12.kv_page_budget_mib = 12;
+        const LoadMemoryEstimate est_4m_12 =
+            estimate_artifact_load(b12, nano_dir, std::nullopt, true, {4 * kMiB});
+        expect(est_4m_12.devices[0].kv_cache_bytes == 12 * kMiB,
+               "Mistral 5 Nano accepts 12 MiB KV pool with a 4 MiB allocation unit");
+
+        EngineOptions b14      = base;
+        b14.kv_page_budget_mib = 14;
+        const LoadMemoryEstimate est_4m_14 =
+            estimate_artifact_load(b14, nano_dir, std::nullopt, true, {4 * kMiB});
+        expect(est_4m_14.devices[0].kv_cache_bytes == 12 * kMiB,
+               "Mistral 5 Nano rounds 14 MiB KV pool down to 12 MiB with a 4 MiB allocation unit");
+
+        bool threw_sealed = false;
+        try {
+            EngineOptions sealed      = base;
+            sealed.kv_cache           = KvCacheStorage::SealedK4V4;
+            sealed.kv_page_budget_mib = 12;
+            (void)estimate_artifact_load(sealed, nano_dir);
+        } catch (const std::invalid_argument&) { threw_sealed = true; }
+        expect(threw_sealed, "Mistral 5 Nano rejects --kv-page-budget with sealed KV");
+
+        // Automatic pipeline sizing with --kv-page-budget chooses an uneven split when only an
+        // uneven split fits both stages' pools (Nano, 1792 pos, FP8, 2 MTP drafts, 6 MiB pool).
+        {
+            EngineOptions pp_uneven               = base;
+            pp_uneven.devices                     = {0, 1};
+            pp_uneven.tensor_parallel             = false;
+            pp_uneven.max_context                 = 1792;
+            pp_uneven.speculative.backend         = SpeculativeBackend::Mtp;
+            pp_uneven.speculative.draft_tokens    = 2;
+            pp_uneven.kv_page_budget_mib          = 6;
+            const LoadMemoryEstimate auto_uneven = estimate_artifact_load(
+                pp_uneven, nano_dir, std::nullopt, true, {2 * kMiB, 2 * kMiB});
+            expect(auto_uneven.devices.size() == 2 &&
+                       auto_uneven.devices[0].kv_cache_bytes == 6 * kMiB &&
+                       auto_uneven.devices[1].kv_cache_bytes == 6 * kMiB,
+                   "Mistral 5 automatic pipeline sizing picks an uneven split that fits 6 MiB/GPU");
+
+            bool threw_even22 = false;
+            try {
+                EngineOptions pp_even = pp_uneven;
+                pp_even.stage_layers  = {22, 22};
+                (void)estimate_artifact_load(pp_even, nano_dir, std::nullopt, true,
+                                             {2 * kMiB, 2 * kMiB});
+            } catch (const std::invalid_argument&) { threw_even22 = true; }
+            expect(threw_even22, "Mistral 5 explicit 22/22 split rejects 6 MiB/GPU pool");
+
+            EngineOptions pp_19_25 = pp_uneven;
+            pp_19_25.stage_layers  = {19, 25};
+            const LoadMemoryEstimate explicit_uneven = estimate_artifact_load(
+                pp_19_25, nano_dir, std::nullopt, true, {2 * kMiB, 2 * kMiB});
+            expect(explicit_uneven.devices[0].kv_cache_bytes == 6 * kMiB &&
+                       explicit_uneven.devices[1].kv_cache_bytes == 6 * kMiB,
+                   "Mistral 5 explicit 19/25 split accepts 6 MiB/GPU pool");
+
+            bool threw_4mib = false;
+            try {
+                EngineOptions pp_too_small    = pp_uneven;
+                pp_too_small.kv_page_budget_mib = 4;
+                (void)estimate_artifact_load(pp_too_small, nano_dir, std::nullopt, true,
+                                             {2 * kMiB, 2 * kMiB});
+            } catch (const std::invalid_argument&) { threw_4mib = true; }
+            expect(threw_4mib,
+                   "Mistral 5 automatic pipeline sizing rejects 4 MiB/GPU when no split fits");
+
+            // Per-stage weights follow the selected uneven boundary, and a budget 1 byte short on
+            // GPU 1 must be rejected.
+            auto make_bound_nano = [&](bool opaque_ids) {
+                artifact::Directory dir = nano_dir;
+                dir.objects.clear();
+                dir.bindings.clear();
+                const std::string_view pat =
+                    "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+                std::size_t next_id = 0;
+                auto bind_tensor = [&](const std::string& param, std::uint64_t bytes) {
+                    artifact::TensorObject obj;
+                    obj.id     = opaque_ids ? ("obj" + std::to_string(next_id++)) : param;
+                    obj.format = "bf16";
+                    obj.bytes  = bytes;
+                    const std::size_t idx = dir.objects.size();
+                    dir.objects.push_back(std::move(obj));
+                    artifact::Binding b;
+                    b.parts.push_back(artifact::Part{.object = artifact::ObjectHandle{idx}});
+                    dir.bindings[param] = std::move(b);
+                };
+                bind_tensor("text/tok_embeddings/weight", 128 * kMiB);
+                bind_tensor("text/output/weight", 128 * kMiB);
+                bind_tensor("mtp/layers/0/gate/weight", 64 * kMiB);
+                for (std::size_t i = 0; i < pat.size(); ++i) {
+                    if (pat[i] == 'E') { continue; }
+                    bind_tensor("text/layers/" + std::to_string(i) + "/q", 128 * kMiB);
+                }
+                return dir;
+            };
+
+            const auto weighted_nano = make_bound_nano(false);
+            const LoadMemoryEstimate w_est = estimate_artifact_load(
+                pp_uneven, weighted_nano, std::nullopt, true, {2 * kMiB, 2 * kMiB});
+            expect(w_est.devices.size() == 2 &&
+                       w_est.devices[0].weights_bytes == (19ULL * 128 + 320) * kMiB &&
+                       w_est.devices[1].weights_bytes == (25ULL * 128) * kMiB,
+                   "Mistral 5 uneven pipeline sums per-stage block weights and rank-0 fixed "
+                   "weights on their actual GPUs");
+
+            EngineMemoryBudget exact_budget;
+            exact_budget.devices = {
+                {.device = 0, .budget_bytes = w_est.devices[0].peak_bytes + 4 * kGiB},
+                {.device = 1, .budget_bytes = w_est.devices[1].peak_bytes},
+            };
+            const LoadMemoryEstimate fits_exact = estimate_artifact_load(
+                pp_uneven, weighted_nano, exact_budget, true, {2 * kMiB, 2 * kMiB});
+            expect(fits_exact.fits,
+                   "Mistral 5 uneven pipeline fits when GPU 1 meets its exact 25-block peak");
+
+            EngineMemoryBudget short_budget = exact_budget;
+            short_budget.devices[1].budget_bytes -= 1;
+            const LoadMemoryEstimate fails_short = estimate_artifact_load(
+                pp_uneven, weighted_nano, short_budget, true, {2 * kMiB, 2 * kMiB});
+            expect(!fails_short.fits,
+                   "Mistral 5 uneven pipeline rejects a GPU 1 budget one byte short of its peak");
+
+            // Opaque object IDs with identical bindings produce identical stage placement and
+            // per-device estimates (12 MiB pools, 5 GiB and 10 GiB GPU budgets).
+            const auto opaque_nano = make_bound_nano(true);
+            EngineOptions pp_asym  = pp_uneven;
+            pp_asym.kv_page_budget_mib = 12;
+            EngineMemoryBudget asym_budget;
+            asym_budget.devices = {
+                {.device = 0, .budget_bytes = 5 * kGiB},
+                {.device = 1, .budget_bytes = 10 * kGiB},
+            };
+            const LoadMemoryEstimate named_est = estimate_artifact_load(
+                pp_asym, weighted_nano, asym_budget, true, {2 * kMiB, 2 * kMiB});
+            const LoadMemoryEstimate opaque_est = estimate_artifact_load(
+                pp_asym, opaque_nano, asym_budget, true, {2 * kMiB, 2 * kMiB});
+            expect(named_est.devices.size() == 2 && opaque_est.devices.size() == 2 &&
+                       named_est.devices[0].weights_bytes == opaque_est.devices[0].weights_bytes &&
+                       named_est.devices[1].weights_bytes == opaque_est.devices[1].weights_bytes &&
+                       named_est.devices[0].kv_cache_bytes == opaque_est.devices[0].kv_cache_bytes &&
+                       named_est.devices[1].kv_cache_bytes == opaque_est.devices[1].kv_cache_bytes &&
+                       named_est.devices[0].recurrent_state_bytes ==
+                           opaque_est.devices[0].recurrent_state_bytes &&
+                       named_est.devices[1].recurrent_state_bytes ==
+                           opaque_est.devices[1].recurrent_state_bytes &&
+                       named_est.devices[0].peak_bytes == opaque_est.devices[0].peak_bytes &&
+                       named_est.devices[1].peak_bytes == opaque_est.devices[1].peak_bytes &&
+                       named_est.devices[0].weights_bytes < named_est.devices[1].weights_bytes,
+                   "Mistral 5 automatic pipeline placement and estimates are invariant to opaque "
+                   "tensor object IDs");
+
+            // Loader vs estimator stage-boundary parity across 5..12 GiB on GPU 0 (GPU 1 = 10 GiB)
+            // with 1 lookup draft and no MTP (4 state copies, not 18).
+            {
+                EngineOptions pp_lookup               = base;
+                pp_lookup.devices                     = {0, 1};
+                pp_lookup.tensor_parallel             = false;
+                pp_lookup.max_context                 = 1792;
+                pp_lookup.speculative.backend         = SpeculativeBackend::None;
+                pp_lookup.speculative.lookup_ngram    = 8;
+                pp_lookup.speculative.lookup_draft_tokens = 1;
+                pp_lookup.kv_page_budget_mib          = 12;
+
+                const std::string_view pat =
+                    "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+                const std::uint64_t state_stride =
+                    24ULL * 128ULL * 64ULL * 4ULL +
+                    3ULL * ((1ULL + 3ULL) * 24ULL * 128ULL + 3ULL * 24ULL * 64ULL) * 2ULL;
+                const std::uint64_t trail_rows =
+                    ninfer::runtime::mistral5_verification_trail_rows(1U, 1U, 0U);
+                const std::uint64_t loader_states = 1ULL * 2ULL + 1ULL + trail_rows; // 4
+                const auto held_no_mtp = [](std::string_view name) {
+                    return name.starts_with("text/") && !name.ends_with("/experts/w1") &&
+                           !name.ends_with("/experts/w2");
+                };
+                const auto loader_costs = ninfer::models::mistral5::build_mistral5_stage_costs(
+                    weighted_nano, pat, held_no_mtp, false, 0ULL, loader_states * state_stride);
+                const std::uint64_t least_ws = 1313865728ULL;
+                const std::uint64_t stage_ws =
+                    (1ULL << 30) + 4ULL * (least_ws - (1ULL << 30)) + 2ULL * 8192ULL * 3ULL * 3072ULL * 4ULL;
+                const std::array<std::uint64_t, 2> workspaces = {stage_ws, least_ws};
+                ninfer::models::mistral5::StagePoolConstraint pool_c;
+                pool_c.kv_page_budget_bytes = 12 * kMiB;
+                pool_c.attention_row_bytes  = 656ULL;
+                pool_c.mtp_row_bytes        = 0ULL;
+                pool_c.max_context          = 1792ULL;
+                pool_c.granules             = {2 * kMiB, 2 * kMiB};
+
+                for (std::uint64_t g0_gib = 5; g0_gib <= 12; ++g0_gib) {
+                    EngineMemoryBudget b;
+                    b.devices = {
+                        {.device = 0, .budget_bytes = g0_gib * kGiB},
+                        {.device = 1, .budget_bytes = 10 * kGiB},
+                    };
+                    const LoadMemoryEstimate est = estimate_artifact_load(
+                        pp_lookup, weighted_nano, b, true, {2 * kMiB, 2 * kMiB});
+                    const std::array<std::uint64_t, 2> free_b = {g0_gib * kGiB, 10 * kGiB};
+                    const auto loader_plan = ninfer::models::mistral5::plan_mistral5_stages(
+                        pat, loader_costs.layers, loader_costs.first_weight_bytes, 12 * kMiB,
+                        workspaces, free_b, pool_c);
+                    expect(loader_plan.has_value(), "loader planner finds a split for 5..12 GiB");
+                    std::uint64_t expected_w0 = loader_costs.first_weight_bytes;
+                    std::uint64_t expected_w1 = 0;
+                    for (std::size_t idx = 0; idx < loader_costs.layers.size(); ++idx) {
+                        if (idx < loader_plan->stage_layers(0)) {
+                            expected_w0 += loader_costs.layers[idx].weight_bytes;
+                        } else {
+                            expected_w1 += loader_costs.layers[idx].weight_bytes;
+                        }
+                    }
+                    expect(est.devices[0].weights_bytes == expected_w0 &&
+                               est.devices[1].weights_bytes == expected_w1,
+                           "Mistral 5 admission weights match loader stage placement for 1 lookup "
+                           "draft across 5..12 GiB GPU 0 budgets");
+                }
+            }
+
+            // Proposal head selection: requires a full-domain proposal declaration on the text
+            // component; --full-draft-head (ProposalHead::Full) omits proposal/head weights on GPU
+            // 0, and omitting the proposal declaration also skips proposal/head under Auto.
+            {
+                artifact::Directory with_prop_undeclared = weighted_nano;
+                artifact::TensorObject prop_obj;
+                prop_obj.id     = "proposal/head";
+                prop_obj.format = "bf16";
+                prop_obj.bytes  = 432 * kMiB;
+                const std::size_t prop_idx = with_prop_undeclared.objects.size();
+                with_prop_undeclared.objects.push_back(std::move(prop_obj));
+                artifact::Binding prop_bind;
+                prop_bind.parts.push_back(artifact::Part{.object = artifact::ObjectHandle{prop_idx}});
+                with_prop_undeclared.bindings["proposal/head"] = std::move(prop_bind);
+
+                artifact::Directory with_prop_declared = with_prop_undeclared;
+                with_prop_declared.components["text"].proposal =
+                    artifact::Proposal{.indexed = false, .rows = 0};
+
+                EngineOptions pp_prop_auto = pp_19_25;
+                pp_prop_auto.speculative.proposal_head = ProposalHead::Auto;
+                EngineOptions pp_prop_full = pp_19_25;
+                pp_prop_full.speculative.proposal_head = ProposalHead::Full;
+
+                const LoadMemoryEstimate est_decl_auto = estimate_artifact_load(
+                    pp_prop_auto, with_prop_declared, std::nullopt, true, {2 * kMiB, 2 * kMiB});
+                const LoadMemoryEstimate est_decl_full = estimate_artifact_load(
+                    pp_prop_full, with_prop_declared, std::nullopt, true, {2 * kMiB, 2 * kMiB});
+                expect(est_decl_auto.devices[0].weights_bytes ==
+                           est_decl_full.devices[0].weights_bytes + 432 * kMiB &&
+                           est_decl_auto.devices[1].weights_bytes ==
+                               est_decl_full.devices[1].weights_bytes,
+                       "Mistral 5 pipeline includes declared proposal/head under Auto and omits "
+                       "it under ProposalHead::Full");
+
+                const LoadMemoryEstimate est_undecl_auto = estimate_artifact_load(
+                    pp_prop_auto, with_prop_undeclared, std::nullopt, true, {2 * kMiB, 2 * kMiB});
+                expect(est_undecl_auto.devices[0].weights_bytes ==
+                           est_decl_full.devices[0].weights_bytes &&
+                           est_undecl_auto.devices[1].weights_bytes ==
+                               est_decl_full.devices[1].weights_bytes,
+                       "Mistral 5 pipeline omits undeclared proposal/head even under Auto");
+            }
+
+            // Vision buffers (resident and streamed) are included in rank-0 fixed cost when
+            // selecting the automatic pipeline stage boundary, matching the loader.
+            {
+                artifact::Directory with_vis = weighted_nano;
+                auto bind_vis = [&](const std::string& param, std::uint64_t bytes) {
+                    artifact::TensorObject obj;
+                    obj.id     = param;
+                    obj.format = "bf16";
+                    obj.bytes  = bytes;
+                    const std::size_t idx = with_vis.objects.size();
+                    with_vis.objects.push_back(std::move(obj));
+                    artifact::Binding b;
+                    b.parts.push_back(artifact::Part{.object = artifact::ObjectHandle{idx}});
+                    with_vis.bindings[param] = std::move(b);
+                };
+                bind_vis("vision/vision_encoder/transformer/layers/0/q", 64 * kMiB);
+                bind_vis("vision/vision_encoder/transformer/layers/1/q", 64 * kMiB);
+
+                const std::string_view pat =
+                    "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+                const std::uint64_t state_stride =
+                    24ULL * 128ULL * 64ULL * 4ULL +
+                    3ULL * ((1ULL + 3ULL) * 24ULL * 128ULL + 3ULL * 24ULL * 64ULL) * 2ULL;
+                const std::uint64_t loader_states = 4ULL;
+                const std::uint64_t least_ws      = 1313865728ULL;
+                const std::uint64_t stage_ws =
+                    (1ULL << 30) + 4ULL * (least_ws - (1ULL << 30)) +
+                    2ULL * 8192ULL * 3ULL * 3072ULL * 4ULL;
+                const std::array<std::uint64_t, 2> workspaces = {stage_ws, least_ws};
+                ninfer::models::mistral5::StagePoolConstraint pool_c;
+                pool_c.kv_page_budget_bytes = 12 * kMiB;
+                pool_c.attention_row_bytes  = 656ULL;
+                pool_c.mtp_row_bytes        = 0ULL;
+                pool_c.max_context          = 1792ULL;
+                pool_c.granules             = {2 * kMiB, 2 * kMiB};
+
+                for (const bool streamed : {false, true}) {
+                    EngineOptions pp_vis               = base;
+                    pp_vis.devices                     = {0, 1};
+                    pp_vis.tensor_parallel             = false;
+                    pp_vis.max_context                 = 1792;
+                    pp_vis.enable_vision               = true;
+                    pp_vis.vision_residency =
+                        streamed ? VisionResidency::Overlay : VisionResidency::Resident;
+                    pp_vis.speculative.backend             = SpeculativeBackend::None;
+                    pp_vis.speculative.lookup_ngram        = 8;
+                    pp_vis.speculative.lookup_draft_tokens = 1;
+                    pp_vis.kv_page_budget_mib              = 12;
+
+                    const auto held_vis = [&](std::string_view name) {
+                        if (name.starts_with("vision/")) {
+                            return !(streamed &&
+                                     name.starts_with("vision/vision_encoder/transformer/layers/"));
+                        }
+                        return name.starts_with("text/") && !name.ends_with("/experts/w1") &&
+                               !name.ends_with("/experts/w2");
+                    };
+                    const auto loader_costs = ninfer::models::mistral5::build_mistral5_stage_costs(
+                        with_vis, pat, held_vis, false, 0ULL, loader_states * state_stride);
+                    const std::uint64_t vis_buf =
+                        ninfer::models::mistral5::mistral5_vision_buffer_bytes(
+                            with_vis, true, streamed, false, 1792U, 1792U, 0U, 1U, 3072ULL);
+
+                    for (const std::uint64_t g0_gib : {6ULL, 7ULL, 8ULL, 10ULL, 11ULL}) {
+                        EngineMemoryBudget b;
+                        b.devices = {
+                            {.device = 0, .budget_bytes = g0_gib * kGiB},
+                            {.device = 1, .budget_bytes = 10 * kGiB},
+                        };
+                        const LoadMemoryEstimate est = estimate_artifact_load(
+                            pp_vis, with_vis, b, true, {2 * kMiB, 2 * kMiB});
+                        const std::array<std::uint64_t, 2> free_b = {g0_gib * kGiB, 10 * kGiB};
+                        const auto loader_plan = ninfer::models::mistral5::plan_mistral5_stages(
+                            pat, loader_costs.layers, loader_costs.first_weight_bytes + vis_buf,
+                            12 * kMiB, workspaces, free_b, pool_c);
+                        expect(loader_plan.has_value(),
+                               "loader planner finds a split with vision buffers");
+                        std::uint64_t expected_w0 = loader_costs.first_weight_bytes;
+                        std::uint64_t expected_w1 = 0;
+                        for (std::size_t idx = 0; idx < loader_costs.layers.size(); ++idx) {
+                            if (idx < loader_plan->stage_layers(0)) {
+                                expected_w0 += loader_costs.layers[idx].weight_bytes;
+                            } else {
+                                expected_w1 += loader_costs.layers[idx].weight_bytes;
+                            }
+                        }
+                        expect(est.devices[0].weights_bytes == expected_w0 &&
+                                   est.devices[1].weights_bytes == expected_w1,
+                               "Mistral 5 admission matches loader stage boundary with resident "
+                               "and streamed vision buffers");
+                    }
+                }
+
+                // Fixed 19/25 split: GPU 0 steady and peak totals must include vision buffers
+                // (234.5 MiB for resident, 362.5 MiB for streamed) and reject 1 byte short.
+                EngineOptions pp_vis_fixed               = base;
+                pp_vis_fixed.devices                     = {0, 1};
+                pp_vis_fixed.tensor_parallel             = false;
+                pp_vis_fixed.stage_layers                = {19, 25};
+                pp_vis_fixed.max_context                 = 1792;
+                pp_vis_fixed.cuda_graph_mode             = CudaGraphMode::Off;
+                pp_vis_fixed.speculative.backend         = SpeculativeBackend::None;
+                pp_vis_fixed.speculative.lookup_ngram    = 8;
+                pp_vis_fixed.speculative.lookup_draft_tokens = 1;
+                pp_vis_fixed.kv_page_budget_mib          = 12;
+
+                EngineOptions pp_vis_off      = pp_vis_fixed;
+                pp_vis_off.enable_vision      = false;
+                EngineOptions pp_vis_res      = pp_vis_fixed;
+                pp_vis_res.enable_vision      = true;
+                pp_vis_res.vision_residency   = VisionResidency::Resident;
+                EngineOptions pp_vis_stream   = pp_vis_fixed;
+                pp_vis_stream.enable_vision   = true;
+                pp_vis_stream.vision_residency = VisionResidency::Overlay;
+
+                const LoadMemoryEstimate est_off = estimate_artifact_load(
+                    pp_vis_off, with_vis, std::nullopt, true, {2 * kMiB, 2 * kMiB});
+                const LoadMemoryEstimate est_res = estimate_artifact_load(
+                    pp_vis_res, with_vis, std::nullopt, true, {2 * kMiB, 2 * kMiB});
+                const LoadMemoryEstimate est_str = estimate_artifact_load(
+                    pp_vis_stream, with_vis, std::nullopt, true, {2 * kMiB, 2 * kMiB});
+
+                const std::uint64_t expected_res_buf =
+                    (224ULL * kMiB) + (1792ULL * 3072ULL * 2ULL); // 234.5 MiB
+                const std::uint64_t expected_str_buf =
+                    expected_res_buf + (128ULL * kMiB); // 362.5 MiB
+                expect(est_res.devices[0].peak_bytes ==
+                           est_off.devices[0].peak_bytes + 128 * kMiB + expected_res_buf &&
+                           est_res.devices[0].steady_bytes ==
+                               est_off.devices[0].steady_bytes + 128 * kMiB + expected_res_buf,
+                       "Mistral 5 resident vision adds weights + 234.5 MiB buffers to GPU 0 "
+                       "steady and peak");
+                expect(est_str.devices[0].peak_bytes ==
+                           est_off.devices[0].peak_bytes + expected_str_buf &&
+                           est_str.devices[0].steady_bytes ==
+                               est_off.devices[0].steady_bytes + expected_str_buf,
+                       "Mistral 5 streamed vision adds 362.5 MiB buffers+window to GPU 0 steady "
+                       "and peak");
+
+                for (const auto& [opts, ref_est] :
+                     std::array<std::pair<EngineOptions, LoadMemoryEstimate>, 2>{
+                         {{pp_vis_res, est_res}, {pp_vis_stream, est_str}}}) {
+                    EngineMemoryBudget ok_b;
+                    ok_b.devices = {
+                        {.device = 0, .budget_bytes = ref_est.devices[0].peak_bytes},
+                        {.device = 1, .budget_bytes = ref_est.devices[1].peak_bytes + 4 * kGiB},
+                    };
+                    expect(estimate_artifact_load(opts, with_vis, ok_b, true, {2 * kMiB, 2 * kMiB})
+                               .fits,
+                           "Mistral 5 vision fixed split fits at exact GPU 0 peak");
+                    EngineMemoryBudget short_b = ok_b;
+                    short_b.devices[0].budget_bytes -= 1;
+                    expect(!estimate_artifact_load(opts, with_vis, short_b, true,
+                                                   {2 * kMiB, 2 * kMiB})
+                                .fits,
+                           "Mistral 5 vision fixed split rejects GPU 0 budget 1 byte short");
+                }
+
+                // Vision + MTP adds prompt_chunk * hidden * 2 bytes (image_input) to GPU 0
+                // workspace, scaling down when --prefill-chunk is smaller than max_context.
+                for (const std::uint32_t chunk_opt : {0U, 512U}) {
+                    const std::uint64_t eff_chunk = chunk_opt ? chunk_opt : 1792U;
+                    const std::uint64_t img_in    = eff_chunk * 3072ULL * 2ULL;
+
+                    EngineOptions mtp_base             = pp_vis_fixed;
+                    mtp_base.prefill_chunk             = chunk_opt;
+                    mtp_base.speculative.backend       = SpeculativeBackend::Mtp;
+                    mtp_base.speculative.draft_tokens  = 2;
+                    mtp_base.speculative.lookup_ngram  = 0;
+                    mtp_base.speculative.lookup_draft_tokens = 0;
+
+                    EngineOptions mtp_off      = mtp_base;
+                    mtp_off.enable_vision      = false;
+                    EngineOptions mtp_res      = mtp_base;
+                    mtp_res.enable_vision      = true;
+                    mtp_res.vision_residency   = VisionResidency::Resident;
+                    EngineOptions mtp_str      = mtp_base;
+                    mtp_str.enable_vision      = true;
+                    mtp_str.vision_residency   = VisionResidency::Overlay;
+
+                    const LoadMemoryEstimate e_off = estimate_artifact_load(
+                        mtp_off, with_vis, std::nullopt, true, {2 * kMiB, 2 * kMiB});
+                    const LoadMemoryEstimate e_res = estimate_artifact_load(
+                        mtp_res, with_vis, std::nullopt, true, {2 * kMiB, 2 * kMiB});
+                    const LoadMemoryEstimate e_str = estimate_artifact_load(
+                        mtp_str, with_vis, std::nullopt, true, {2 * kMiB, 2 * kMiB});
+
+                    expect(e_res.devices[0].workspace_bytes ==
+                               e_off.devices[0].workspace_bytes + expected_res_buf + img_in &&
+                               e_res.devices[0].peak_bytes ==
+                                   e_off.devices[0].peak_bytes + 128 * kMiB + expected_res_buf +
+                                       img_in,
+                           "Mistral 5 resident vision + MTP includes prompt-chunk image_input on "
+                           "GPU 0");
+                    expect(e_str.devices[0].workspace_bytes ==
+                               e_off.devices[0].workspace_bytes + expected_str_buf + img_in &&
+                               e_str.devices[0].peak_bytes ==
+                                   e_off.devices[0].peak_bytes + expected_str_buf + img_in,
+                           "Mistral 5 streamed vision + MTP includes prompt-chunk image_input on "
+                           "GPU 0");
+                }
+            }
+
+            // Multi-model sizing with host experts and no KV page pool: unset expert_cache_bytes
+            // resolves to explicit 0 so both produce identical per-device estimates.
+            {
+                EngineOptions pp_auto_cache               = base;
+                pp_auto_cache.devices                     = {0, 1};
+                pp_auto_cache.tensor_parallel             = false;
+                pp_auto_cache.max_context                 = 131072;
+                pp_auto_cache.max_concurrency             = 4;
+                pp_auto_cache.expert_residency            = ExpertResidency::Host;
+                pp_auto_cache.speculative.backend         = SpeculativeBackend::None;
+                pp_auto_cache.speculative.lookup_ngram    = 8;
+                pp_auto_cache.speculative.lookup_draft_tokens = 1;
+                pp_auto_cache.kv_page_budget_mib          = 0;
+
+                EngineOptions pp_zero_cache      = pp_auto_cache;
+                pp_zero_cache.expert_cache_bytes = 0ULL;
+
+                EngineMemoryBudget mm_budget;
+                mm_budget.multi_model_sizing = true;
+                mm_budget.devices = {
+                    {.device = 0, .budget_bytes = 5 * kGiB},
+                    {.device = 1, .budget_bytes = 10 * kGiB},
+                };
+                const LoadMemoryEstimate est_auto_cache = estimate_artifact_load(
+                    pp_auto_cache, weighted_nano, mm_budget, true, {2 * kMiB, 2 * kMiB});
+                const LoadMemoryEstimate est_zero_cache = estimate_artifact_load(
+                    pp_zero_cache, weighted_nano, mm_budget, true, {2 * kMiB, 2 * kMiB});
+                expect(est_auto_cache.devices.size() == 2 && est_zero_cache.devices.size() == 2 &&
+                           est_auto_cache.devices[0].weights_bytes ==
+                               est_zero_cache.devices[0].weights_bytes &&
+                           est_auto_cache.devices[1].weights_bytes ==
+                               est_zero_cache.devices[1].weights_bytes &&
+                           est_auto_cache.devices[0].kv_cache_bytes ==
+                               est_zero_cache.devices[0].kv_cache_bytes &&
+                           est_auto_cache.devices[1].kv_cache_bytes ==
+                               est_zero_cache.devices[1].kv_cache_bytes &&
+                           est_auto_cache.devices[0].recurrent_state_bytes ==
+                               est_zero_cache.devices[0].recurrent_state_bytes &&
+                           est_auto_cache.devices[1].recurrent_state_bytes ==
+                               est_zero_cache.devices[1].recurrent_state_bytes &&
+                           est_auto_cache.devices[0].peak_bytes ==
+                               est_zero_cache.devices[0].peak_bytes &&
+                           est_auto_cache.devices[1].peak_bytes ==
+                               est_zero_cache.devices[1].peak_bytes,
+                       "Mistral 5 unset expert_cache_bytes matches explicit 0 under multi-model "
+                       "sizing");
+            }
+        }
+
+        // Mixed VMM across GPUs ({2 MiB, 0}): GPU 1 lacking VMM must NOT block tensor-parallel
+        // --kv-page-budget (where only GPU 0 owns a pool), but MUST block pipeline mode.
+        {
+            const LoadMemoryEstimate tp_mixed = estimate_artifact_load(
+                tp2, nano_dir, std::nullopt, false, {2 * kMiB, 0});
+            expect(tp_mixed.devices.size() == 2 &&
+                       tp_mixed.devices[0].kv_cache_bytes == 12 * kMiB &&
+                       tp_mixed.devices[1].kv_cache_bytes == 0,
+                   "Mistral 5 tensor parallelism allows --kv-page-budget when only GPU 0 has VMM");
+
+            bool threw_pp_mixed = false;
+            try {
+                (void)estimate_artifact_load(pp2, nano_dir, std::nullopt, false, {2 * kMiB, 0});
+            } catch (const std::invalid_argument&) { threw_pp_mixed = true; }
+            expect(threw_pp_mixed,
+                   "Mistral 5 pipeline rejects --kv-page-budget when GPU 1 lacks VMM");
+
+            bool threw_tp_gpu0_no_vmm = false;
+            try {
+                (void)estimate_artifact_load(tp2, nano_dir, std::nullopt, false, {0, 2 * kMiB});
+            } catch (const std::invalid_argument&) { threw_tp_gpu0_no_vmm = true; }
+            expect(threw_tp_gpu0_no_vmm,
+                   "Mistral 5 tensor parallelism rejects --kv-page-budget when GPU 0 lacks VMM");
+        }
+    }
+
+    // Qwen4 STQ experts qualify for wide_columns_exact like GGUF experts.
+    {
+        auto make_qwen4_with_format = [&](const std::string& format) {
+            artifact::Directory dir;
+            artifact::Component text;
+            text.config = artifact::Json{
+                {"architectures", artifact::Json::array({"Qwen4ExpForCausalLM"})},
+                {"num_hidden_layers", 4},
+                {"full_attention_interval", 4},
+                {"num_key_value_heads", 2},
+                {"num_attention_heads", 16},
+                {"head_dim", 128},
+                {"hidden_size", 2048},
+            };
+            dir.components["text"] = text;
+            add_tensor(dir, "text/layers/0/moe/experts/0/gate_up", format, 512 * kMiB);
+            return dir;
+        };
+        EngineOptions opts;
+        opts.device                = 0;
+        opts.max_context           = 16384;
+        opts.max_concurrency       = 1;
+        opts.expert_residency      = ExpertResidency::Device;
+        opts.kv_resident_positions = 8192;
+        const LoadMemoryEstimate bf16_est =
+            estimate_artifact_load(opts, make_qwen4_with_format("bf16"));
+        const LoadMemoryEstimate stq_est =
+            estimate_artifact_load(opts, make_qwen4_with_format("stq3_row_bf16"));
+        expect(bf16_est.host.pinned_buffer_bytes > 0 && stq_est.host.pinned_buffer_bytes == 0,
+               "STQ Qwen4 experts stay eligible for streamed KV wide_columns_exact");
+    }
+
+    // Partial lazy pinning: build_unload_transition counts host_kv_pinned_bytes when present.
+    {
+        MemorySummary mem;
+        mem.device                 = 0;
+        mem.host_kv_capacity_bytes = 8 * kGiB;
+        mem.host_kv_pinned_bytes   = 2 * kGiB;
+        ResidencyStatus res;
+        const auto unload = build_unload_transition(mem, res, 0, 0, std::nullopt);
+        expect(unload.source_ram_bytes == 2 * kGiB && unload.source_pinned_bytes == 2 * kGiB,
+               "build_unload_transition uses actually pinned host_kv_pinned_bytes");
+    }
+}
+
 int main() {
     test_windows_vram_and_headroom_rules();
     test_multi_gpu_and_host_admission();
@@ -1578,6 +2375,7 @@ int main() {
     test_exact_limit_and_one_byte_below();
     test_v3_bindings_routed_expert_and_component_classification();
     test_clamp_rank_free_bytes();
+    test_upstream_merge_load_estimates();
     if (failures == 0) { std::cout << "memory budget and load estimate tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }

@@ -187,25 +187,31 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         const std::uint64_t layer = copies * row * options.max_context;
         const std::uint64_t fixed = pool + effective_expert_cache.value_or(0);
         // Every sequence's recurrent state, its checkpoint and the one a banned word returns to,
-        // the branches' and a verification's.
-        const std::uint64_t states = options.max_concurrency * (options.structured_output ? 3 : 2) +
-                                     1 + (mtp || spec.lookup_ngram ? 15 : 0);
-        // Images: the tower's activations, every sequence's embeddings and, streamed, two blocks'
-        // matrices at a time.
+        // the branches' and a verification's — matching the executor and load_estimate.cpp.
+        const std::uint32_t mtp_tokens = mtp ? spec.draft_tokens : 0U;
+        const std::uint32_t lookup_tokens =
+            lookup_widths(spec, 14, SpeculativeOptions::kAutomaticLookupDraftTokens, "Mistral 5")
+                .rows;
+        const std::uint32_t widest = std::max(lookup_tokens, mtp_tokens);
+        const std::uint32_t shared_rows =
+            (options.max_concurrency > 1 && widest != 0)
+                ? (options.expert_residency == ExpertResidency::Device ? Executor::kMaxSharedRows
+                                                                       : 8U)
+                : 0U;
+        const std::uint64_t trail_rows =
+            mistral5_verification_trail_rows(options.max_concurrency, widest, shared_rows);
+        const std::uint64_t states =
+            std::uint64_t(options.max_concurrency) * (options.structured_output ? 3ULL : 2ULL) +
+            1ULL + trail_rows;
+        // Images: the tower's activations, every sequence's embeddings, MTP's prompt-chunk
+        // image_input when MTP is active, and, streamed, two blocks' matrices at a time.
         const std::string tower = "vision/vision_encoder/transformer/layers/";
-        std::uint64_t vision    = 0;
-        if (options.enable_vision) {
-            vision =
-                vision_activation_bytes(cells) +
-                std::uint64_t(options.max_concurrency) * cells *
-                    reader.directory().component("text").config.at("dim").get<std::uint64_t>() *
-                    sizeof(std::uint16_t);
-            if (stream_vision) {
-                vision += 2 * models::stored_bytes(reader, [&](std::string_view name) {
-                              return name.starts_with(tower + "0/");
-                          });
-            }
-        }
+        const std::uint32_t prompt_chunk =
+            mistral5_prompt_chunk_ceiling(options.prefill_chunk, options.max_context);
+        const std::uint64_t vision = mistral5_vision_buffer_bytes(
+            reader.directory(), options.enable_vision, stream_vision, mtp, prompt_chunk,
+            options.max_context, options.vision_max_merged_tokens, options.max_concurrency,
+            reader.directory().component("text").config.at("dim").get<std::uint64_t>());
         const auto held = [&](std::string_view name) {
             if (name == "proposal/head") { return mtp && draft_head; }
             if (name.starts_with("vision/")) {
@@ -216,11 +222,25 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         const std::uint64_t recurrent = states * recurrent_state_bytes(reader, mtp);
         if (pipeline) {
             const auto recurrent_layers = std::uint64_t(std::ranges::count(layout, 'M'));
+            StagePoolConstraint pool_constraint;
+            if (pool > 0) {
+                pool_constraint.kv_page_budget_bytes = pool;
+                pool_constraint.attention_row_bytes  = static_cast<std::uint64_t>(row);
+                pool_constraint.mtp_row_bytes =
+                    mtp ? static_cast<std::uint64_t>(row_layout(KvForm::Bf16).bytes) : 0ULL;
+                pool_constraint.max_context = options.max_context;
+                pool_constraint.granules.reserve(device.size());
+                for (std::size_t r = 0; r < device.size(); ++r) {
+                    pool_constraint.granules.push_back(
+                        static_cast<std::uint64_t>(vmm::granularity(device.rank(r).device)));
+                }
+            }
             stage_layers = default_stage_layers(reader, held, options.expert_residency,
                                                 {.attention_bytes = layer,
                                                  .recurrent_bytes = recurrent / recurrent_layers,
                                                  .first_bytes     = drafter + vision,
-                                                 .every_bytes     = fixed},
+                                                 .every_bytes     = fixed,
+                                                 .pool            = std::move(pool_constraint)},
                                                 clamped_free);
         } else {
             const std::vector<double>& shares = options.tensor_split;
@@ -317,16 +337,14 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     // Several requests verify their drafts in one pass while its rows are few; the Engine plans how
     // many each request's drafts are worth.
     const std::uint32_t widest = std::max(run.lookup_tokens, run.mtp_tokens);
-    run.trail_rows             = verification_rows(run.sequences, widest);
     if (run.sequences > 1 && widest != 0) {
         // With device experts on four RTX 3090 rounds of sixteen rows decoded file edits at 485,
         // 513 and 547 tok/s for three, four and eight clients against 447, 456 and 458 with eight
         // rows, code of eight at 494 against 468 and the rest within 1.3%. Host and disk experts
         // keep eight: every row brings experts that the GPU's cache may lack.
         run.shared_rows = model->banks.empty() ? Executor::kMaxSharedRows : 8;
-        run.trail_rows =
-            std::max(run.trail_rows, std::min(run.shared_rows - 2, run.sequences * widest));
     }
+    run.trail_rows = mistral5_verification_trail_rows(run.sequences, widest, run.shared_rows);
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.image_blocks = options.context_cache.host_cache_sharing.value();
     run.cuda_graphs  = resolve_cuda_graphs(options);

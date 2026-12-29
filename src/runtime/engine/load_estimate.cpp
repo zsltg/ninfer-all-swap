@@ -2,6 +2,9 @@
 
 #include "core/paged_kv_storage.h"
 #include "core/sealed_kv.h"
+#include "models/mistral5/stage_plan.h"
+#include "runtime/contract/draft_round.h"
+#include "runtime/contract/lookup_draft.h"
 #include "runtime/engine/memory_budget.h"
 
 #include <algorithm>
@@ -92,8 +95,10 @@ enum class TensorRole : std::uint8_t {
     DrafterMtp,
     DrafterProposal,
     DrafterDFlash,
+    DrafterDFly2,
     DrafterDSpark,
     DrafterDSpine,
+    DrafterEagle3,
     NgramTable,
     LoopAdapter,
 };
@@ -113,11 +118,17 @@ TensorRole classify_tensor(std::string_view id) noexcept {
         starts_with(id, "dflash2.")) {
         return TensorRole::DrafterDFlash;
     }
+    if (starts_with(id, "dfly2/") || starts_with(id, "dfly2.")) {
+        return TensorRole::DrafterDFly2;
+    }
     if (starts_with(id, "dspark/") || starts_with(id, "dspark.")) {
         return TensorRole::DrafterDSpark;
     }
     if (starts_with(id, "dspine/") || starts_with(id, "dspine.")) {
         return TensorRole::DrafterDSpine;
+    }
+    if (starts_with(id, "eagle3/") || starts_with(id, "eagle3.")) {
+        return TensorRole::DrafterEagle3;
     }
     if (starts_with(id, "loop/") || starts_with(id, "loop.")) { return TensorRole::LoopAdapter; }
     if (starts_with(id, "ngram/") || starts_with(id, "engram/") || starts_with(id, "ngram.") ||
@@ -130,7 +141,9 @@ TensorRole classify_tensor(std::string_view id) noexcept {
     // - Mistral 5 Nano and Flash: text/layers/*/experts/w1, /experts/w2 (shared_experts/* stays core)
     // - Legacy/synthetic fixtures: .experts., .routed_experts., .latent_experts., experts_
     if (contains(id, "/moe/experts/") || ends_with(id, "/moe/gate_up") ||
+        ends_with(id, "/moe/gate") || ends_with(id, "/moe/up") ||
         ends_with(id, "/moe/down") || contains(id, "/moe/gate_up/") ||
+        contains(id, "/moe/gate/") || contains(id, "/moe/up/") ||
         contains(id, "/moe/down/") || ends_with(id, "/experts/w1") ||
         ends_with(id, "/experts/w2") || contains(id, "/experts/w1/") ||
         contains(id, "/experts/w2/") || contains(id, ".experts.") ||
@@ -138,7 +151,8 @@ TensorRole classify_tensor(std::string_view id) noexcept {
         contains(id, "experts_")) {
         return TensorRole::RoutedExpert;
     }
-    if (contains(id, "embed_tokens") || contains(id, "token_embedding")) {
+    if (contains(id, "embed_tokens") || contains(id, "token_embedding") ||
+        contains(id, "tok_embeddings")) {
         return TensorRole::TokenEmbedding;
     }
     return TensorRole::TextCore;
@@ -155,10 +169,14 @@ bool drafter_role_active(TensorRole role, const SpeculativeOptions& speculative)
     case TensorRole::DrafterDFlash:
         return speculative.backend == SpeculativeBackend::DFlash ||
                speculative.backend == SpeculativeBackend::DFlash2;
+    case TensorRole::DrafterDFly2:
+        return speculative.backend == SpeculativeBackend::DFly2;
     case TensorRole::DrafterDSpark:
         return speculative.backend == SpeculativeBackend::DSpark;
     case TensorRole::DrafterDSpine:
         return speculative.backend == SpeculativeBackend::DSpine;
+    case TensorRole::DrafterEagle3:
+        return speculative.backend == SpeculativeBackend::Eagle3;
     default:
         return false;
     }
@@ -319,7 +337,9 @@ std::pair<std::uint64_t, std::uint64_t>
 live_host_resident_bytes(const MemorySummary& memory, const ResidencyStatus& residency,
                          std::uint64_t host_expert_bytes, std::uint64_t host_ngram_bytes,
                          std::optional<ModelSuspendOptions> suspend = std::nullopt) {
-    const std::uint64_t kv_host = sat_add(memory.kv_host_tier_bytes, memory.host_kv_capacity_bytes);
+    const std::uint64_t kv_host = sat_add(
+        memory.kv_host_tier_bytes,
+        memory.host_kv_pinned_bytes.value_or(memory.host_kv_capacity_bytes));
     const std::uint64_t state_host =
         sat_mul(memory.host_state_capacity_slots, memory.host_state_image_bytes);
     const std::uint64_t cache_host =
@@ -356,9 +376,13 @@ struct FamilyKvAndState {
     std::uint64_t snapshot_bytes_total       = 0;
     std::uint64_t streamed_device_pool_bytes = 0;
     std::uint64_t streamed_host_kv_bytes     = 0;
-    bool streaming_upfront                   = false;
-    std::uint64_t workspace_per_device       = kDefaultWorkspaceBytes;
+    bool streaming_upfront                           = false;
+    std::uint64_t workspace_per_device               = kDefaultWorkspaceBytes;
+    std::uint64_t first_device_extra_workspace_bytes = 0;
     std::vector<double> kv_shares_by_device;
+    std::vector<std::uint64_t> explicit_kv_bytes_by_device;
+    std::vector<std::uint64_t> explicit_weights_bytes_by_device;
+    std::vector<double> state_shares_by_device;
 };
 
 std::uint64_t round_up_u64(std::uint64_t value, std::uint64_t align) noexcept {
@@ -488,9 +512,23 @@ std::pair<std::uint64_t, std::uint64_t> count_layer_kinds(const artifact::Json& 
 }
 
 FamilyKvAndState estimate_family_kv_and_state(std::string_view architecture,
+                                              const artifact::Directory& directory,
                                               const artifact::Json& text_cfg,
                                               const EngineOptions& options,
-                                              bool qwen4_wide_exact = false) noexcept {
+                                              bool qwen4_wide_exact,
+                                              const std::vector<std::uint64_t>& device_vmm_granules,
+                                              bool devices_support_vmm,
+                                              const std::vector<double>& shares,
+                                              const std::optional<EngineMemoryBudget>& budget) {
+    const auto granule_for = [&](std::size_t rank) noexcept -> std::uint64_t {
+        return (rank < device_vmm_granules.size() && device_vmm_granules[rank] > 0)
+                   ? device_vmm_granules[rank]
+                   : 2ULL * kMiB;
+    };
+    const auto rank_supports_vmm = [&](std::size_t rank) noexcept -> bool {
+        if (rank < device_vmm_granules.size()) { return device_vmm_granules[rank] > 0; }
+        return devices_support_vmm;
+    };
     FamilyKvAndState out;
     const std::uint64_t layers    = json_u64(text_cfg, "num_hidden_layers", 1);
     const std::uint64_t kv_heads  = json_u64(text_cfg, "num_key_value_heads",
@@ -520,6 +558,18 @@ FamilyKvAndState estimate_family_kv_and_state(std::string_view architecture,
         const std::uint64_t gdn_per_seq =
             sat_mul(linear_layers, sat_mul(sat_mul(v_heads, k_dim), sat_mul(v_dim, state_elem)));
         out.total_state_bytes = sat_mul(sequences, gdn_per_seq);
+        if (options.kv_recall.enabled() && options.devices.size() <= 1) {
+            const std::uint64_t physical_pages =
+                (tokens + static_cast<std::uint64_t>(kPagedKVPageSize) - 1ULL) /
+                static_cast<std::uint64_t>(kPagedKVPageSize);
+            const std::uint64_t rows = sat_mul(kv_heads, 5ULL);
+            const std::uint64_t page_bytes =
+                sat_add(sat_mul(rows, 256ULL),
+                        ((sat_mul(rows, 4ULL) + 255ULL) / 256ULL) * 256ULL);
+            const std::uint64_t index_bytes =
+                sat_add(sat_mul(full_layers, sat_mul(physical_pages, page_bytes)), 16384ULL);
+            out.total_state_bytes = sat_add(out.total_state_bytes, index_bytes);
+        }
         return out;
     }
 
@@ -657,7 +707,6 @@ FamilyKvAndState estimate_family_kv_and_state(std::string_view architecture,
         // F16 rings in the remaining sliding-window layers, doubled only for generation with the
         // context cache enabled (matching muse_glimmer_core.cpp).
         constexpr std::uint64_t kRewindSlack     = 64ULL;
-        constexpr std::uint64_t kVmmGranule      = 2ULL * kMiB;
         const auto [full_layers, sliding_layers] = count_layer_kinds(text_cfg, layers, 4);
         const std::uint64_t window               = json_u64(text_cfg, "sliding_window", 2048);
         const std::uint64_t verify_drafts        = std::max<std::uint64_t>(
@@ -692,9 +741,12 @@ FamilyKvAndState estimate_family_kv_and_state(std::string_view architecture,
         }
         out.kv_shares_by_device.assign(total_ranks, 0.0);
         std::uint64_t min_total_pool_bytes = 0;
+        std::uint64_t sum_rank_granules    = 0;
         for (std::uint64_t r = 0; r < active_ranks; ++r) {
-            const std::uint64_t rank_heads = rank_heads_vec[r];
+            const std::uint64_t rank_heads    = rank_heads_vec[r];
+            const std::uint64_t rank_granule  = granule_for(static_cast<std::size_t>(r));
             if (rank_heads == 0) { continue; }
+            sum_rank_granules = sat_add(sum_rank_granules, rank_granule);
             out.kv_shares_by_device[r] =
                 kv_heads > 0 ? static_cast<double>(rank_heads) / static_cast<double>(kv_heads) : 0.0;
             std::uint64_t max_seq_pages_per_layer = 0;
@@ -707,13 +759,13 @@ FamilyKvAndState estimate_family_kv_and_state(std::string_view architecture,
                     const std::uint64_t lo = sat_mul(o, area_bytes);
                     const std::uint64_t hi = sat_add(lo, area_bytes);
                     const std::uint64_t pages =
-                        ((hi + kVmmGranule - 1) / kVmmGranule) - (lo / kVmmGranule);
+                        ((hi + rank_granule - 1) / rank_granule) - (lo / rank_granule);
                     seq_pages = sat_add(seq_pages, pages);
                 }
                 max_seq_pages_per_layer = std::max(max_seq_pages_per_layer, seq_pages);
             }
             const std::uint64_t rank_min_bytes =
-                sat_mul(sat_mul(full_layers, max_seq_pages_per_layer), kVmmGranule);
+                sat_mul(sat_mul(full_layers, max_seq_pages_per_layer), rank_granule);
             // Total pool is split across active ranks by rank_heads / kv_heads; scale up so this
             // rank receives at least rank_min_bytes.
             const std::uint64_t needed_total =
@@ -721,7 +773,7 @@ FamilyKvAndState estimate_family_kv_and_state(std::string_view architecture,
             min_total_pool_bytes = std::max(min_total_pool_bytes, needed_total);
         }
         out.one_seq_pooled_kv_bytes = min_total_pool_bytes;
-        out.pool_unit_bytes         = sat_mul(active_ranks, kVmmGranule);
+        out.pool_unit_bytes         = sum_rank_granules;
         out.fixed_kv_bytes  = sat_mul(sat_mul(copies, sequences), sat_mul(ring, ring_per_tok));
         out.total_kv_bytes  = sat_add(out.pooled_kv_bytes, out.fixed_kv_bytes);
         out.per_seq_kv_bytes = sequences > 0 ? out.total_kv_bytes / sequences : out.total_kv_bytes;
@@ -847,6 +899,355 @@ FamilyKvAndState estimate_family_kv_and_state(std::string_view architecture,
         // experts (4096-token prompt spans).
         out.workspace_per_device =
             options.expert_residency == ExpertResidency::Device ? 1280ULL * kMiB : 2048ULL * kMiB;
+        return out;
+    }
+
+    if (architecture == "Mistral5ForCausalLM") {
+        const auto sub_u64 = [&](const char* section, const char* key,
+                                 std::uint64_t fallback) noexcept -> std::uint64_t {
+            if (!text_cfg.is_object() || !text_cfg.contains(section)) { return fallback; }
+            const auto& sec = text_cfg.at(section);
+            return sec.is_object() ? json_u64(sec, key, fallback) : fallback;
+        };
+        std::string pattern_str;
+        std::uint64_t attn_layers = layers;
+        std::uint64_t gdp_layers  = 0;
+        if (text_cfg.is_object() && text_cfg.contains("hybrid_layer_pattern") &&
+            text_cfg.at("hybrid_layer_pattern").is_string()) {
+            pattern_str = text_cfg.at("hybrid_layer_pattern").get_ref<const std::string&>();
+            attn_layers = static_cast<std::uint64_t>(std::count(pattern_str.begin(), pattern_str.end(), '*'));
+            gdp_layers  = static_cast<std::uint64_t>(std::count(pattern_str.begin(), pattern_str.end(), 'M'));
+        }
+        const std::size_t device_count = options.devices.empty() ? 1U : options.devices.size();
+        const bool mistral_tp          = options.tensor_parallel && device_count > 1;
+        const bool mistral_pp          = !options.tensor_parallel && device_count == 2;
+        if (mistral_tp) {
+            out.kv_shares_by_device.assign(device_count, 0.0);
+            out.kv_shares_by_device[0] = 1.0;
+            out.state_shares_by_device.assign(device_count, 0.0);
+            out.state_shares_by_device[0] = 1.0;
+        }
+        const std::uint64_t m_hidden     = json_u64(text_cfg, "dim", 3072ULL);
+        const std::uint64_t latent       = sub_u64("moe", "expert_latent_dim", 768ULL);
+        const std::uint64_t expert_width = sub_u64("moe", "expert_hidden_dim", 4096ULL);
+        const std::uint64_t selected     = sub_u64("moe", "num_experts_per_tok", 10ULL);
+        const std::uint64_t v_heads      = sub_u64("gdp", "n_v_heads", 24ULL);
+        const std::uint64_t qk_dim       = sub_u64("gdp", "qk_head_dim", 128ULL);
+        const std::uint64_t v_dim        = sub_u64("gdp", "v_head_dim", 64ULL);
+        const std::uint64_t conv_kernel  = sub_u64("gdp", "conv_kernel_size", 4ULL);
+        const std::uint64_t householder  = sub_u64("gdp", "num_householder", 3ULL);
+        const bool mtp_active =
+            options.speculative.backend == SpeculativeBackend::Mtp &&
+            options.speculative.draft_tokens > 0;
+        std::uint64_t row_bytes = 656ULL;
+        switch (options.kv_cache) {
+        case KvCacheStorage::BFloat16:
+        case KvCacheStorage::Float16:
+            row_bytes = 1280ULL;
+            break;
+        case KvCacheStorage::Fp8KeyNvfp4Value:
+        case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
+            row_bytes = 544ULL;
+            break;
+        case KvCacheStorage::Nvfp4Group16:
+            row_bytes = 432ULL;
+            break;
+        case KvCacheStorage::RotatedLloyd4KeyInt4Value:
+        case KvCacheStorage::RotatedInt4KeyInt4ValueE8:
+            row_bytes = 416ULL;
+            break;
+        case KvCacheStorage::RotatedE8RootKeyInt4Value:
+            row_bytes = 352ULL;
+            break;
+        default:
+            row_bytes = 656ULL;
+            break;
+        }
+        const std::uint64_t kv_per_tok =
+            sat_add(sat_mul(attn_layers, row_bytes), mtp_active ? 1280ULL : 0ULL);
+        out.per_seq_kv_bytes = sat_mul(kv_per_tok, options.max_context);
+        out.total_kv_bytes   = sat_mul(sequences, out.per_seq_kv_bytes);
+        out.pooled_kv_bytes  = out.total_kv_bytes;
+        const std::uint64_t g0 = granule_for(0);
+        out.pool_unit_bytes    = g0;
+        out.one_seq_pooled_kv_bytes = round_up_u64(out.per_seq_kv_bytes, g0);
+
+        const std::uint64_t conv_hist = conv_kernel > 1ULL ? conv_kernel - 1ULL : 0ULL;
+        const std::uint64_t state_stride = sat_add(
+            sat_mul(sat_mul(v_heads, qk_dim), sat_mul(v_dim, 4ULL)),
+            sat_mul(conv_hist,
+                    sat_mul(sat_add(sat_mul(sat_add(1ULL, householder), sat_mul(v_heads, qk_dim)),
+                                    sat_mul(householder, sat_mul(v_heads, v_dim))),
+                            2ULL)));
+        const std::uint64_t one_copy =
+            sat_add(sat_mul(gdp_layers, state_stride), mtp_active ? sat_mul(m_hidden, 2ULL) : 0ULL);
+        const std::uint32_t mtp_tokens = mtp_active ? options.speculative.draft_tokens : 0U;
+        const std::uint32_t lookup_tokens =
+            lookup_widths(options.speculative, 14, SpeculativeOptions::kAutomaticLookupDraftTokens,
+                          "Mistral 5")
+                .rows;
+        const std::uint32_t widest = std::max(lookup_tokens, mtp_tokens);
+        const std::uint32_t shared_rows =
+            (options.max_concurrency > 1 && widest != 0)
+                ? (options.expert_residency == ExpertResidency::Device ? 16U : 8U)
+                : 0U;
+        const std::uint64_t trail_rows =
+            mistral5_verification_trail_rows(options.max_concurrency, widest, shared_rows);
+        const std::uint64_t copies =
+            sat_add(sat_mul(sequences, options.structured_output ? 3ULL : 2ULL),
+                    sat_add(1ULL, trail_rows));
+        out.total_state_bytes = sat_mul(copies, one_copy);
+        const std::uint64_t least_workspace = sat_add(
+            1024ULL * kMiB,
+            sat_mul(2048ULL,
+                    sat_mul(sat_add(sat_add(sat_mul(3ULL, m_hidden), latent),
+                                    sat_mul(selected, sat_add(expert_width, latent))),
+                            2ULL)));
+        const std::uint64_t stage_workspace = sat_add(
+            sat_add(1024ULL * kMiB,
+                    sat_mul(4ULL, least_workspace > 1024ULL * kMiB
+                                      ? least_workspace - 1024ULL * kMiB
+                                      : 0ULL)),
+            sat_mul(2ULL * 8192ULL, sat_mul(sat_mul(3ULL, m_hidden), 4ULL)));
+        out.workspace_per_device = least_workspace;
+        const bool stream_vision =
+            options.enable_vision && options.vision_residency == VisionResidency::Overlay;
+        const std::uint32_t prompt_chunk = models::mistral5::mistral5_prompt_chunk_ceiling(
+            options.prefill_chunk, options.max_context);
+        const std::uint64_t vision_buffer_bytes = models::mistral5::mistral5_vision_buffer_bytes(
+            directory, options.enable_vision, stream_vision, mtp_active, prompt_chunk,
+            options.max_context, options.vision_max_merged_tokens, options.max_concurrency,
+            m_hidden);
+        out.first_device_extra_workspace_bytes = vision_buffer_bytes;
+
+        if (options.kv_page_budget_mib != 0) {
+            if (is_sealed_kv(options.kv_cache)) {
+                throw std::invalid_argument(
+                    "--kv-page-budget: a sealed KV cache keeps pages of its own (--kv-dtype)");
+            }
+            const bool pool_vmm_ok =
+                mistral_pp ? (rank_supports_vmm(0) && rank_supports_vmm(1)) : rank_supports_vmm(0);
+            if (!pool_vmm_ok) {
+                throw std::invalid_argument(
+                    "--kv-page-budget requires CUDA virtual memory management");
+            }
+        }
+
+        const std::uint64_t raw_budget =
+            options.kv_page_budget_mib != 0 ? (std::uint64_t(options.kv_page_budget_mib) << 20)
+                                            : 0ULL;
+        if (mistral_pp) {
+            std::uint64_t s0_attn = 0;
+            std::uint64_t s1_attn = 0;
+            std::uint64_t s0_gdp  = 0;
+            std::uint64_t s1_gdp  = 0;
+            bool have_split       = false;
+            std::uint32_t stage0_blocks = 0;
+            std::optional<models::mistral5::Mistral5StageCosts> stage_costs;
+            if (!pattern_str.empty()) {
+                const bool delivered      = options.expert_residency != ExpertResidency::Device;
+                const bool host_embedding = options.embedding_residency == EmbeddingResidency::Host;
+                const auto text_it        = directory.components.find("text");
+                const bool draft_head     = text_it != directory.components.end() &&
+                                        text_it->second.proposal.has_value() &&
+                                        !text_it->second.proposal->indexed &&
+                                        options.speculative.proposal_head != ProposalHead::Full;
+                const auto held = [&](std::string_view name) {
+                    if (name == "proposal/head") { return mtp_active && draft_head; }
+                    if (starts_with(name, "vision/")) {
+                        return options.enable_vision &&
+                               !(stream_vision &&
+                                 starts_with(name, "vision/vision_encoder/transformer/layers/"));
+                    }
+                    if (starts_with(name, "mtp/")) {
+                        return mtp_active && !ends_with(name, "/experts/w1") &&
+                               !ends_with(name, "/experts/w2");
+                    }
+                    if (starts_with(name, "text/")) {
+                        if (host_embedding && name == "text/tok_embeddings/weight") {
+                            return false;
+                        }
+                        return !ends_with(name, "/experts/w1") && !ends_with(name, "/experts/w2");
+                    }
+                    return false;
+                };
+                const std::optional<std::uint64_t> effective_expert_cache =
+                    options.expert_cache_bytes
+                        ? options.expert_cache_bytes
+                        : (budget && budget->multi_model_sizing
+                               ? std::optional<std::uint64_t>{0ULL}
+                               : std::nullopt);
+                const std::uint64_t kv_copies =
+                    raw_budget > 0 ? 0ULL
+                    : (options.expert_residency == ExpertResidency::Device ||
+                       effective_expert_cache.has_value())
+                        ? sequences
+                        : 1ULL;
+                const std::uint64_t attn_state_bytes =
+                    sat_mul(kv_copies, sat_mul(row_bytes, options.max_context));
+                const std::uint64_t gdp_state_bytes = sat_mul(copies, state_stride);
+                const std::uint64_t drafter_kv_bytes =
+                    mtp_active ? sat_mul(kv_copies, sat_mul(1280ULL, options.max_context)) : 0ULL;
+                stage_costs = models::mistral5::build_mistral5_stage_costs(
+                    directory, pattern_str, held, delivered, attn_state_bytes, gdp_state_bytes);
+
+                if (options.stage_layers.size() == 2) {
+                    stage0_blocks = options.stage_layers[0];
+                    have_split    = true;
+                } else {
+                    const std::uint64_t first = sat_add(
+                        stage_costs->first_weight_bytes,
+                        sat_add(drafter_kv_bytes, vision_buffer_bytes));
+                    const std::uint64_t every = sat_add(
+                        sat_add(raw_budget, effective_expert_cache.value_or(0ULL)),
+                        delivered ? stage_costs->bank_bytes : 0ULL);
+                    std::array<std::uint64_t, 2> free_bytes{};
+                    for (std::size_t r = 0; r < 2; ++r) {
+                        std::uint64_t avail = 0;
+                        if (budget) {
+                            const int dev_id = r < options.devices.size()
+                                                   ? options.devices[r]
+                                                   : static_cast<int>(r);
+                            for (const auto& d : budget->devices) {
+                                if (d.device == dev_id) {
+                                    avail = d.budget_bytes;
+                                    break;
+                                }
+                            }
+                        }
+                        if (avail == 0) {
+                            const double sh =
+                                r < shares.size() && shares[r] > 0.0 ? shares[r] : 0.5;
+                            avail = std::max<std::uint64_t>(
+                                1ULL,
+                                static_cast<std::uint64_t>(sh * double(std::uint64_t{1} << 40)));
+                        }
+                        free_bytes[r] = avail;
+                    }
+                    models::mistral5::StagePoolConstraint pool_constraint;
+                    if (raw_budget > 0) {
+                        pool_constraint.kv_page_budget_bytes = raw_budget;
+                        pool_constraint.attention_row_bytes  = row_bytes;
+                        pool_constraint.mtp_row_bytes        = mtp_active ? 1280ULL : 0ULL;
+                        pool_constraint.max_context          = options.max_context;
+                        pool_constraint.granules             = {granule_for(0), granule_for(1)};
+                    }
+                    const std::array<std::uint64_t, 2> workspaces = {stage_workspace,
+                                                                     least_workspace};
+                    const auto planned = models::mistral5::plan_mistral5_stages(
+                        pattern_str, stage_costs->layers, first, every, workspaces, free_bytes,
+                        pool_constraint);
+                    if (planned) {
+                        stage0_blocks = planned->stage_layers(0);
+                        have_split    = true;
+                    } else if (raw_budget > 0) {
+                        throw std::invalid_argument(
+                            "--kv-page-budget: one sequence of --max-context positions does not "
+                            "fit in any pipeline stage split");
+                    }
+                }
+            }
+
+            if (have_split) {
+                std::uint32_t blocks = 0;
+                for (const char ch : pattern_str) {
+                    if (ch == 'E') { continue; }
+                    if (ch == '*') {
+                        if (blocks < stage0_blocks) {
+                            ++s0_attn;
+                        } else {
+                            ++s1_attn;
+                        }
+                    } else if (ch == 'M') {
+                        if (blocks < stage0_blocks) {
+                            ++s0_gdp;
+                        } else {
+                            ++s1_gdp;
+                        }
+                    }
+                    ++blocks;
+                }
+                if (stage_costs) {
+                    std::uint64_t w0 = stage_costs->first_weight_bytes;
+                    std::uint64_t w1 = 0;
+                    for (std::size_t b = 0; b < stage_costs->layers.size(); ++b) {
+                        if (b < stage0_blocks) {
+                            w0 = sat_add(w0, stage_costs->layers[b].weight_bytes);
+                        } else {
+                            w1 = sat_add(w1, stage_costs->layers[b].weight_bytes);
+                        }
+                    }
+                    out.explicit_weights_bytes_by_device = {w0, w1};
+                }
+            } else {
+                const double share0 = shares.empty() ? 0.5 : shares[0];
+                s0_attn = attn_layers > 0
+                              ? std::clamp<std::uint64_t>(
+                                    static_cast<std::uint64_t>(
+                                        std::llround(double(attn_layers) * share0)),
+                                    1ULL, attn_layers)
+                              : 0ULL;
+                s1_attn = attn_layers - s0_attn;
+                s0_gdp  = gdp_layers > 0
+                              ? std::clamp<std::uint64_t>(
+                                    static_cast<std::uint64_t>(
+                                        std::llround(double(gdp_layers) * share0)),
+                                    1ULL, gdp_layers)
+                              : 0ULL;
+                s1_gdp  = gdp_layers - s0_gdp;
+            }
+
+            if (raw_budget > 0) {
+                out.explicit_kv_bytes_by_device.reserve(2);
+                out.total_kv_bytes = 0;
+                for (std::size_t r = 0; r < 2; ++r) {
+                    const std::uint64_t g = granule_for(r);
+                    const std::uint64_t stage_kv_per_tok =
+                        sat_add(sat_mul(r == 0 ? s0_attn : s1_attn, row_bytes),
+                                (r == 0 && mtp_active) ? 1280ULL : 0ULL);
+                    const std::uint64_t stage_min =
+                        round_up_u64(sat_mul(stage_kv_per_tok, options.max_context), g);
+                    const std::uint64_t pool_r = (raw_budget / g) * g;
+                    if (stage_min > 0 && pool_r < stage_min) {
+                        throw std::invalid_argument(
+                            "--kv-page-budget: one sequence of --max-context positions needs " +
+                            format_mib(stage_min) + " of KV pool");
+                    }
+                    out.explicit_kv_bytes_by_device.push_back(pool_r);
+                    out.total_kv_bytes = sat_add(out.total_kv_bytes, pool_r);
+                }
+            } else if (kv_per_tok > 0) {
+                const std::uint64_t s0_kv =
+                    sat_add(sat_mul(s0_attn, row_bytes), mtp_active ? 1280ULL : 0ULL);
+                const std::uint64_t s1_kv = sat_mul(s1_attn, row_bytes);
+                const std::uint64_t denom = sat_add(s0_kv, s1_kv);
+                if (denom > 0) {
+                    out.kv_shares_by_device = {static_cast<double>(s0_kv) / double(denom),
+                                               static_cast<double>(s1_kv) / double(denom)};
+                }
+            }
+            if (one_copy > 0) {
+                const std::uint64_t s0_st = sat_add(sat_mul(s0_gdp, state_stride),
+                                                    mtp_active ? sat_mul(m_hidden, 2ULL) : 0ULL);
+                const std::uint64_t s1_st = sat_mul(s1_gdp, state_stride);
+                const std::uint64_t denom = sat_add(s0_st, s1_st);
+                if (denom > 0) {
+                    out.state_shares_by_device = {static_cast<double>(s0_st) / double(denom),
+                                                  static_cast<double>(s1_st) / double(denom)};
+                }
+            }
+        } else if (raw_budget > 0) {
+            const std::uint64_t pool0 = (raw_budget / g0) * g0;
+            const std::uint64_t min0  = round_up_u64(out.per_seq_kv_bytes, g0);
+            if (min0 > 0 && pool0 < min0) {
+                throw std::invalid_argument(
+                    "--kv-page-budget: one sequence of --max-context positions needs " +
+                    format_mib(min0) + " of KV pool");
+            }
+            out.explicit_kv_bytes_by_device.assign(device_count, 0ULL);
+            out.explicit_kv_bytes_by_device[0] = pool0;
+            out.total_kv_bytes                 = pool0;
+        }
         return out;
     }
 
@@ -1032,7 +1433,8 @@ build_unload_transition(const MemorySummary& memory, const ResidencyStatus& resi
 LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
                                           const artifact::Directory& directory,
                                           std::optional<EngineMemoryBudget> budget,
-                                          bool devices_support_vmm) {
+                                          bool devices_support_vmm,
+                                          std::vector<std::uint64_t> device_vmm_granules) {
     LoadMemoryEstimate out;
     out.architecture = read_architecture(directory);
     const bool suspend_capable =
@@ -1098,7 +1500,7 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
     std::uint64_t ngram_bytes           = 0;
     std::uint64_t loop_bytes            = 0;
     bool has_routed_experts             = false;
-    bool all_routed_experts_gguf        = true;
+    bool all_routed_experts_wide_exact  = true;
     std::unordered_map<std::uint64_t, std::uint64_t> routed_bytes_by_layer;
     for (std::size_t idx = 0; idx < directory.objects.size(); ++idx) {
         const auto* tensor = std::get_if<artifact::TensorObject>(&directory.objects[idx]);
@@ -1113,7 +1515,9 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
             break;
         case TensorRole::RoutedExpert: {
             has_routed_experts = true;
-            if (!starts_with(tensor->format, "gguf_")) { all_routed_experts_gguf = false; }
+            if (!starts_with(tensor->format, "gguf_") && !starts_with(tensor->format, "stq")) {
+                all_routed_experts_wide_exact = false;
+            }
             routed_expert_bytes = sat_add(routed_expert_bytes, tensor->bytes);
             const auto layer = object_layers[idx] ? object_layers[idx]
                                                   : extract_layer_index(tensor->id);
@@ -1129,8 +1533,10 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
         case TensorRole::DrafterMtp:
         case TensorRole::DrafterProposal:
         case TensorRole::DrafterDFlash:
+        case TensorRole::DrafterDFly2:
         case TensorRole::DrafterDSpark:
         case TensorRole::DrafterDSpine:
+        case TensorRole::DrafterEagle3:
             if (drafter_role_active(role, options.speculative)) {
                 drafter_bytes = sat_add(drafter_bytes, tensor->bytes);
             }
@@ -1214,13 +1620,15 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
         is_qwen4_family(out.architecture) && !options.tensor_parallel && device_count == 1 &&
         options.stage_layers.empty() && !has_loop_adapter &&
         options.expert_residency == ExpertResidency::Device &&
-        (qwen4_dense || (!qwen4_latent_moe && has_routed_experts && all_routed_experts_gguf));
+        (qwen4_dense || (!qwen4_latent_moe && has_routed_experts && all_routed_experts_wide_exact));
     FamilyKvAndState family_mem =
-        estimate_family_kv_and_state(out.architecture, text_cfg, options, qwen4_wide_exact);
+        estimate_family_kv_and_state(out.architecture, directory, text_cfg, options,
+                                     qwen4_wide_exact, device_vmm_granules, devices_support_vmm,
+                                     shares, budget);
     std::uint64_t total_kv_bytes = family_mem.total_kv_bytes;
     std::uint64_t upfront_pinned_kv_bytes =
         family_mem.streaming_upfront ? family_mem.streamed_host_kv_bytes : 0ULL;
-    if (options.kv_page_budget_mib != 0) {
+    if (options.kv_page_budget_mib != 0 && family_mem.explicit_kv_bytes_by_device.empty()) {
         if (is_qwen35_core(out.architecture)) {
             throw std::invalid_argument(
                 "--kv-page-budget pools the KV of the families with a core of their own; "
@@ -1420,8 +1828,15 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
         const auto& kv_shares =
             family_mem.kv_shares_by_device.size() == device_count ? family_mem.kv_shares_by_device
                                                                   : shares;
-        const auto split_kv           = split_bytes(kv_bytes, kv_shares);
-        const auto split_state        = split_bytes(state_bytes, shares);
+        const auto& state_shares =
+            family_mem.state_shares_by_device.size() == device_count
+                ? family_mem.state_shares_by_device
+                : shares;
+        const auto split_kv =
+            family_mem.explicit_kv_bytes_by_device.size() == device_count
+                ? family_mem.explicit_kv_bytes_by_device
+                : split_bytes(kv_bytes, kv_shares);
+        const auto split_state        = split_bytes(state_bytes, state_shares);
         const auto split_expert_cache = split_bytes(total_expert_cache_bytes, shares);
         out.devices.clear();
         out.devices.reserve(device_count);
@@ -1429,12 +1844,19 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
         for (std::size_t i = 0; i < device_count; ++i) {
             DeviceMemoryEstimate dev;
             dev.device = target_devices[i];
-            dev.weights_bytes =
-                i == 0 ? sat_add(split_weights[i], sat_add(drafter_bytes, vision_device_bytes))
-                       : split_weights[i];
+            if (family_mem.explicit_weights_bytes_by_device.size() == device_count) {
+                dev.weights_bytes = family_mem.explicit_weights_bytes_by_device[i];
+            } else {
+                dev.weights_bytes =
+                    i == 0 ? sat_add(split_weights[i], sat_add(drafter_bytes, vision_device_bytes))
+                           : split_weights[i];
+            }
             dev.kv_cache_bytes        = split_kv[i];
             dev.recurrent_state_bytes = split_state[i];
-            dev.workspace_bytes       = family_mem.workspace_per_device;
+            dev.workspace_bytes =
+                i == 0 ? sat_add(family_mem.workspace_per_device,
+                                 family_mem.first_device_extra_workspace_bytes)
+                       : family_mem.workspace_per_device;
             dev.cuda_graph_bytes      = graph_bytes;
             dev.expert_cache_bytes    = split_expert_cache[i];
             dev.steady_bytes          = sat_add(

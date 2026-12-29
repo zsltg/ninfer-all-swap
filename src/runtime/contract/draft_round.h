@@ -47,4 +47,15 @@ constexpr std::uint32_t verification_rows(std::uint32_t slots, std::uint32_t wid
     return peak;
 }
 
+// Intermediate recurrent state rows Mistral 5 allocates for verification rounds.
+constexpr std::uint32_t mistral5_verification_trail_rows(std::uint32_t sequences,
+                                                         std::uint32_t widest,
+                                                         std::uint32_t shared_rows) noexcept {
+    std::uint32_t trail = verification_rows(sequences, widest);
+    if (sequences > 1 && widest != 0 && shared_rows > 2) {
+        trail = std::max(trail, std::min(shared_rows - 2U, sequences * widest));
+    }
+    return trail;
+}
+
 } // namespace ninfer::runtime

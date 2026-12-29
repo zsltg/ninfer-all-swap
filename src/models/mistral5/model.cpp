@@ -697,63 +697,17 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
     const bool flash = reader.directory().component("text").config.at("dim") == Flash::hidden;
     const std::string_view pattern = flash ? Flash::pattern : Nano::pattern;
     const bool delivered           = placement != ExpertResidency::Device;
-    // Host and disk experts: a unit of the solver is this part of a stage's experts in its cache.
-    constexpr std::uint64_t kParts = 1024;
-    std::vector<LayerCost> layers;
-    std::uint64_t placed = 0, bank = 0;
-    for (std::size_t i = 0; i < pattern.size(); ++i) {
-        if (pattern[i] == 'E') { continue; }
-        const std::string block = "text/layers/" + std::to_string(i) + "/";
-        const auto experts      = stored_bytes(
-            reader, [&](std::string_view name) { return name.starts_with(block + "experts/w"); });
-        LayerCost cost;
-        cost.weight_bytes = stored_bytes(
-            reader, [&](std::string_view name) { return name.starts_with(block) && loaded(name); });
-        placed += cost.weight_bytes;
-        bank = std::max(bank, experts);
-        if (delivered) {
-            cost.kv_bytes_per_page_group = (experts + kParts - 1) / kParts;
-        } else {
-            cost.weight_bytes += experts;
-        }
-        cost.state_bytes = pattern[i] == '*'   ? sizing.attention_bytes
-                           : pattern[i] == 'M' ? sizing.recurrent_bytes
-                                               : 0;
-        layers.push_back(cost);
-    }
-    std::uint64_t first = stored_bytes(reader, loaded) - placed + sizing.first_bytes;
-    if (loaded("mtp/layers/0/gate/weight")) {
-        const auto experts = stored_bytes(reader, [](std::string_view name) {
-            return name.starts_with("mtp/layers/0/experts/w");
-        });
-        // The first device holds the MTP block's experts, or caches them with its layers'.
-        if (delivered) {
-            layers.front().kv_bytes_per_page_group += (experts + kParts - 1) / kParts;
-        } else {
-            first += experts;
-        }
-    }
+    const Mistral5StageCosts costs = build_mistral5_stage_costs(
+        reader.directory(), pattern, loaded, delivered, sizing.attention_bytes,
+        sizing.recurrent_bytes);
+    const std::uint64_t first = costs.first_weight_bytes + sizing.first_bytes;
     const auto workspaces = flash ? std::array{kStageWorkspace<Flash>, kLeastWorkspace<Flash>}
                                   : std::array{kStageWorkspace<Nano>, kLeastWorkspace<Nano>};
-    const auto kinds      = pattern_layers(pattern);
-    const StagePlan plan  = [&] {
-        // Whole prompt calls first, then the narrowest that the executor falls back to.
-        for (const std::uint64_t workspace : workspaces) {
-            std::vector<StageBudget> budgets;
-            for (std::size_t rank = 0; rank < free_bytes.size(); ++rank) {
-                // Delivered experts come through a bank of each device.
-                budgets.push_back({.available_bytes = free_bytes[rank],
-                                   .fixed_bytes     = workspace + sizing.every_bytes +
-                                                      (delivered ? bank : 0) + (rank ? 0 : first)});
-            }
-            try {
-                auto solved = solve_stage_plan(layers, budgets).plan;
-                if (every_stage_complete(kinds, solved)) { return solved; }
-            } catch (const std::runtime_error&) {}
-        }
-        // The estimate says that nothing fits: the load reports which device runs out.
-        return StagePlan::even(std::uint32_t(layers.size()), free_bytes.size());
-    }();
+    const std::uint64_t every = sizing.every_bytes + (delivered ? costs.bank_bytes : 0);
+    const StagePlan plan =
+        plan_mistral5_stages(pattern, costs.layers, first, every, workspaces, free_bytes,
+                             sizing.pool)
+            .value_or(StagePlan::even(std::uint32_t(costs.layers.size()), free_bytes.size()));
     std::vector<std::uint32_t> counts;
     for (std::size_t rank = 0; rank < plan.stages(); ++rank) {
         counts.push_back(plan.stage_layers(rank));

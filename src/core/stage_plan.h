@@ -212,8 +212,10 @@ inline bool stage_fits(const StageCosts& costs, const StageBudget& budget, std::
 // every stage must own a layer: it can leave a small middle stage no choice but to take a layer it
 // cannot hold, when a slightly different cut would have fit. The instance is tiny (layers x stages
 // squared), so the search costs nothing.
+template <class StageAllowed>
 inline bool feasible(const StageCosts& costs, std::span<const StageBudget> budgets,
-                     std::uint32_t layer_count, std::uint64_t page_groups) {
+                     std::uint32_t layer_count, std::uint64_t page_groups,
+                     StageAllowed&& stage_allowed) {
     // reachable[end]: the first `stage` stages can own exactly layers [0, end).
     std::vector<char> reachable(layer_count + 1, 0);
     reachable[0] = 1;
@@ -224,6 +226,7 @@ inline bool feasible(const StageCosts& costs, std::span<const StageBudget> budge
             // Fits is monotone in the range, so stop at the first end that does not.
             for (std::uint32_t end = begin + 1; end <= layer_count; ++end) {
                 if (!stage_fits(costs, budgets[stage], begin, end, page_groups)) { break; }
+                if (!stage_allowed(stage, begin, end)) { continue; }
                 next[end] = 1;
             }
         }
@@ -240,15 +243,17 @@ inline bool feasible(const StageCosts& costs, std::span<const StageBudget> budge
 //
 // Layers are placed in order and each stage owns at least one. Throws when even zero page groups do
 // not fit -- the weights alone are too large for the devices given.
+template <class StageAllowed>
 inline StageSolution solve_stage_plan(std::span<const LayerCost> layers,
-                                      std::span<const StageBudget> budgets) {
+                                      std::span<const StageBudget> budgets,
+                                      StageAllowed&& stage_allowed) {
     if (layers.empty()) { throw std::invalid_argument("stage solver needs at least one layer"); }
     if (budgets.empty()) { throw std::invalid_argument("stage solver needs at least one stage"); }
     if (budgets.size() > layers.size()) { throw std::invalid_argument("more stages than layers"); }
     const auto layer_count = static_cast<std::uint32_t>(layers.size());
     const detail::StageCosts costs = detail::prefix_costs(layers);
 
-    if (!detail::feasible(costs, budgets, layer_count, 0)) {
+    if (!detail::feasible(costs, budgets, layer_count, 0, stage_allowed)) {
         throw std::runtime_error(
             "the model's weights do not fit on the given devices even with no KV cache");
     }
@@ -264,13 +269,13 @@ inline StageSolution solve_stage_plan(std::span<const LayerCost> layers,
         std::uint64_t low  = 0;
         std::uint64_t high = 1;
         while (high < (std::uint64_t{1} << 62) &&
-               detail::feasible(costs, budgets, layer_count, high)) {
+               detail::feasible(costs, budgets, layer_count, high, stage_allowed)) {
             low = high;
             high *= 2;
         }
         while (low + 1 < high) {
             const std::uint64_t middle = low + (high - low) / 2;
-            if (detail::feasible(costs, budgets, layer_count, middle)) {
+            if (detail::feasible(costs, budgets, layer_count, middle, stage_allowed)) {
                 low = middle;
             } else {
                 high = middle;
@@ -286,6 +291,7 @@ inline StageSolution solve_stage_plan(std::span<const LayerCost> layers,
     constexpr double kInfinity = std::numeric_limits<double>::infinity();
     auto utilisation = [&](std::size_t stage, std::uint32_t begin, std::uint32_t end) -> double {
         if (!detail::stage_fits(costs, budgets[stage], begin, end, at)) { return kInfinity; }
+        if (!stage_allowed(stage, begin, end)) { return kInfinity; }
         const long double used =
             static_cast<long double>(budgets[stage].fixed_bytes) +
             static_cast<long double>(costs.weight_prefix[end] - costs.weight_prefix[begin]) +
@@ -324,6 +330,14 @@ inline StageSolution solve_stage_plan(std::span<const LayerCost> layers,
         end                   = from[stage][end];
     }
     return StageSolution{StagePlan(layer_count, std::move(boundaries)), best};
+}
+
+inline StageSolution solve_stage_plan(std::span<const LayerCost> layers,
+                                      std::span<const StageBudget> budgets) {
+    return solve_stage_plan(layers, budgets,
+                            [](std::size_t, std::uint32_t, std::uint32_t) noexcept {
+                                return true;
+                            });
 }
 
 } // namespace ninfer

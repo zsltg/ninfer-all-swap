@@ -35,6 +35,7 @@ struct PeakObservationKey {
     KvCacheStorage kv_cache         = KvCacheStorage::BFloat16;
     KvCapacityMode kv_mode          = KvCapacityMode::Automatic;
     std::uint32_t kv_explicit_tokens = 0;
+    std::uint32_t kv_recall_tokens  = 0;
     std::optional<std::uint64_t> expert_cache_bytes;
     std::optional<std::size_t> host_cache_budget_bytes;
     bool multi_model_sizing         = false;
@@ -76,6 +77,7 @@ make_peak_observation_key(const LoadMemoryEstimate& estimate) {
     key.kv_cache                = o.kv_cache;
     key.kv_mode                 = o.kv_capacity.mode;
     key.kv_explicit_tokens      = o.kv_capacity.explicit_tokens;
+    key.kv_recall_tokens        = o.kv_recall.tokens;
     key.expert_cache_bytes      = o.expert_cache_bytes;
     key.host_cache_budget_bytes = o.context_cache.host_cache_budget_bytes;
     key.multi_model_sizing      = o.memory_budget && o.memory_budget->multi_model_sizing;

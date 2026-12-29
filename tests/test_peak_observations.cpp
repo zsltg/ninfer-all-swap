@@ -156,6 +156,13 @@ void test_peak_observation_cache() {
     cache.apply(shared);
     expect(shared.devices[0].peak_bytes == initial_peak,
            "resolved Qwen4 sharing mode is part of the peak observation key");
+
+    // Different --kv-recall token count produces a distinct observation key.
+    LoadMemoryEstimate recall_est          = base;
+    recall_est.resolved_options.kv_recall.tokens = 4096;
+    cache.apply(recall_est);
+    expect(recall_est.devices[0].peak_bytes == initial_peak,
+           "kv_recall.tokens is part of the peak observation key");
 }
 
 } // namespace
