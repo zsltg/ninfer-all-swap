@@ -1165,8 +1165,10 @@ struct TransitionMemoryEstimate {
 // live free VRAM and RAM so unbacked commitments never open an under-counted gap.
 struct CurrentBackingSnapshot {
     std::vector<DeviceMemoryCeiling> devices;
-    std::uint64_t ram_bytes    = 0;
-    std::uint64_t pinned_bytes = 0;
+    std::uint64_t ram_bytes             = 0;
+    std::uint64_t pinned_bytes          = 0;
+    std::uint64_t pending_host_kv_bytes = 0;
+    std::optional<std::uint64_t> host_kv_capacity_bytes;
 };
 
 // Monotonic epoch and active-mutation count for consistent backing sampling.

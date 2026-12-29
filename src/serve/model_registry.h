@@ -579,6 +579,7 @@ private:
         std::vector<ninfer::DeviceMemoryCeiling> guaranteed_device_peaks;
         std::uint64_t guaranteed_ram_peak    = 0;
         std::uint64_t guaranteed_pinned_peak = 0;
+        std::optional<std::uint64_t> guaranteed_host_kv_bytes;
         ModelMemoryReport memory_report;
         std::string last_blocked_resource;
         std::uint64_t last_blocked_missing_bytes = 0;

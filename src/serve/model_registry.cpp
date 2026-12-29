@@ -20,6 +20,18 @@ using Clock = std::chrono::steady_clock;
 constexpr std::size_t kKeptEvents = 256;
 constexpr std::uint64_t kMiB      = std::uint64_t{1} << 20;
 
+[[nodiscard]] std::uint64_t
+adjusted_guaranteed_host_peak(std::uint64_t guaranteed,
+                              std::optional<std::uint64_t> guaranteed_host_kv,
+                              const ninfer::CurrentBackingSnapshot& backing) noexcept {
+    if (guaranteed_host_kv && backing.host_kv_capacity_bytes &&
+        *backing.host_kv_capacity_bytes < *guaranteed_host_kv) {
+        const std::uint64_t dropped = *guaranteed_host_kv - *backing.host_kv_capacity_bytes;
+        return guaranteed > dropped ? guaranteed - dropped : 0ULL;
+    }
+    return guaranteed;
+}
+
 std::chrono::milliseconds effective_client_poll(std::chrono::milliseconds configured) noexcept {
     return configured.count() > 0 ? configured : std::chrono::milliseconds(50);
 }
@@ -390,18 +402,27 @@ ModelMemoryReport ModelRegistry::build_memory_report_locked(const Slot& slot) co
         rep.suspended_predicted.ram_bytes    = est.host.suspend_retained_ram_bytes;
         rep.suspended_predicted.pinned_bytes = est.host.suspend_retained_pinned_bytes;
     }
+    std::optional<ninfer::CurrentBackingSnapshot> sampled_slot_backing;
+    if (slot.service) { sampled_slot_backing = slot.service->current_backing(); }
     if (!slot.guaranteed_device_peaks.empty() || slot.guaranteed_ram_peak > 0 ||
         slot.guaranteed_pinned_peak > 0) {
         rep.populated = true;
         for (const auto& g : slot.guaranteed_device_peaks) {
             rep.guaranteed.devices[g.device] = g.budget_bytes;
         }
-        rep.guaranteed.ram_bytes    = slot.guaranteed_ram_peak;
-        rep.guaranteed.pinned_bytes = slot.guaranteed_pinned_peak;
+        if (sampled_slot_backing) {
+            rep.guaranteed.ram_bytes = adjusted_guaranteed_host_peak(
+                slot.guaranteed_ram_peak, slot.guaranteed_host_kv_bytes, *sampled_slot_backing);
+            rep.guaranteed.pinned_bytes = adjusted_guaranteed_host_peak(
+                slot.guaranteed_pinned_peak, slot.guaranteed_host_kv_bytes, *sampled_slot_backing);
+        } else {
+            rep.guaranteed.ram_bytes    = slot.guaranteed_ram_peak;
+            rep.guaranteed.pinned_bytes = slot.guaranteed_pinned_peak;
+        }
     }
-    if (slot.service) {
+    if (sampled_slot_backing) {
         rep.populated = true;
-        const auto backing = slot.service->current_backing();
+        const auto& backing = *sampled_slot_backing;
         for (const auto& d : backing.devices) { rep.effective.devices[d.device] = d.budget_bytes; }
         rep.effective.ram_bytes    = backing.ram_bytes;
         rep.effective.pinned_bytes = backing.pinned_bytes;
@@ -629,6 +650,7 @@ bool ModelRegistry::unload_locked(std::unique_lock<std::mutex>& lock, std::size_
     slot.guaranteed_device_peaks.clear();
     slot.guaranteed_ram_peak    = 0;
     slot.guaranteed_pinned_peak = 0;
+    slot.guaranteed_host_kv_bytes.reset();
     refresh_slot_backing_locked(index);
     slot.last_evict_seconds     = std::chrono::duration<double>(Clock::now() - started).count();
     const std::string why       = reason.empty() ? "unspecified" : reason;
@@ -662,11 +684,16 @@ bool ModelRegistry::host_allows_sleep_locked(std::size_t index) const {
         }
         const auto backing = other.service->current_backing();
         pending_ram        = sat_add(
-            pending_ram,
-            ninfer::runtime::unbacked_commitment_bytes(other.guaranteed_ram_peak, backing.ram_bytes));
+            pending_ram, ninfer::runtime::unbacked_commitment_bytes(
+                             adjusted_guaranteed_host_peak(other.guaranteed_ram_peak,
+                                                           other.guaranteed_host_kv_bytes, backing),
+                             backing.ram_bytes));
         pending_pinned = sat_add(
-            pending_pinned, ninfer::runtime::unbacked_commitment_bytes(other.guaranteed_pinned_peak,
-                                                                       backing.pinned_bytes));
+            pending_pinned, ninfer::runtime::unbacked_commitment_bytes(
+                                adjusted_guaranteed_host_peak(other.guaranteed_pinned_peak,
+                                                              other.guaranteed_host_kv_bytes,
+                                                              backing),
+                                backing.pinned_bytes));
         max_ram_headroom =
             std::max<std::uint64_t>(max_ram_headroom, explicit_model_ram_headroom(other.definition.options));
     }
@@ -1107,13 +1134,17 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                     std::max(max_dev_headroom[peak.device], model_hr);
             }
             pending_ram = sat_add(
-                pending_ram,
-                ninfer::runtime::unbacked_commitment_bytes(slot.guaranteed_ram_peak,
-                                                           backing.ram_bytes));
+                pending_ram, ninfer::runtime::unbacked_commitment_bytes(
+                                 adjusted_guaranteed_host_peak(slot.guaranteed_ram_peak,
+                                                               slot.guaranteed_host_kv_bytes,
+                                                               backing),
+                                 backing.ram_bytes));
             pending_pinned = sat_add(
-                pending_pinned,
-                ninfer::runtime::unbacked_commitment_bytes(slot.guaranteed_pinned_peak,
-                                                           backing.pinned_bytes));
+                pending_pinned, ninfer::runtime::unbacked_commitment_bytes(
+                                    adjusted_guaranteed_host_peak(slot.guaranteed_pinned_peak,
+                                                                  slot.guaranteed_host_kv_bytes,
+                                                                  backing),
+                                    backing.pinned_bytes));
             max_ram_headroom = std::max<std::uint64_t>(
                 max_ram_headroom, explicit_model_ram_headroom(slot.definition.options));
         }
@@ -1207,12 +1238,14 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                 res.peak_device_bytes[d.device] =
                     sat_add(device_bytes_for(base.devices, d.device), d.additional_peak_bytes);
             }
-            res.peak_ram_bytes =
-                std::max(slot.guaranteed_ram_peak,
-                         sat_add(base.ram_bytes, entry.host_demand.ram_bytes));
-            res.peak_pinned_bytes =
-                std::max(slot.guaranteed_pinned_peak,
-                         sat_add(base.pinned_bytes, entry.host_demand.pinned_bytes));
+            res.peak_ram_bytes = std::max(
+                adjusted_guaranteed_host_peak(slot.guaranteed_ram_peak,
+                                              slot.guaranteed_host_kv_bytes, base),
+                sat_add(base.ram_bytes, entry.host_demand.ram_bytes));
+            res.peak_pinned_bytes = std::max(
+                adjusted_guaranteed_host_peak(slot.guaranteed_pinned_peak,
+                                              slot.guaranteed_host_kv_bytes, base),
+                sat_add(base.pinned_bytes, entry.host_demand.pinned_bytes));
         } else {
             for (const auto& d : entry.device_demands) {
                 res.peak_device_bytes[d.device] = d.additional_peak_bytes;
@@ -1577,9 +1610,13 @@ std::optional<ninfer::EngineMemoryBudget> ModelRegistry::make_room_locked(
                     }
                 }
                 const std::uint64_t unb_ram = ninfer::runtime::unbacked_commitment_bytes(
-                    slot.guaranteed_ram_peak, backing.ram_bytes);
+                    adjusted_guaranteed_host_peak(slot.guaranteed_ram_peak,
+                                                  slot.guaranteed_host_kv_bytes, backing),
+                    backing.ram_bytes);
                 const std::uint64_t unb_pin = ninfer::runtime::unbacked_commitment_bytes(
-                    slot.guaranteed_pinned_peak, backing.pinned_bytes);
+                    adjusted_guaranteed_host_peak(slot.guaranteed_pinned_peak,
+                                                  slot.guaranteed_host_kv_bytes, backing),
+                    backing.pinned_bytes);
                 max_host.pending_unbacked.ram_bytes =
                     max_host.pending_unbacked.ram_bytes > unb_ram
                         ? max_host.pending_unbacked.ram_bytes - unb_ram
@@ -2651,6 +2688,7 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
             unloaded.guaranteed_device_peaks.clear();
             unloaded.guaranteed_ram_peak    = 0;
             unloaded.guaranteed_pinned_peak = 0;
+            unloaded.guaranteed_host_kv_bytes.reset();
             refresh_slot_backing_locked(index);
             publish_locked(index);
             changed_.notify_all();
@@ -2695,18 +2733,24 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                     : 0ULL;
             done.guaranteed_ram_peak    = steady_ram;
             done.guaranteed_pinned_peak = steady_pin;
+            done.guaranteed_host_kv_bytes.reset();
             if (done.service) {
-                const auto backing = done.service->current_backing();
+                const auto backing            = done.service->current_backing();
+                done.guaranteed_host_kv_bytes = backing.host_kv_capacity_bytes;
+                const std::uint64_t committed_ram =
+                    sat_add(backing.ram_bytes, backing.pending_host_kv_bytes);
+                const std::uint64_t committed_pinned =
+                    sat_add(backing.pinned_bytes, backing.pending_host_kv_bytes);
                 if (cold_estimate->host.elastic_ram_bytes > 0) {
-                    done.guaranteed_ram_peak = std::max(backing.ram_bytes, min_ram);
+                    done.guaranteed_ram_peak = std::max(committed_ram, min_ram);
                 }
                 if (cold_estimate->host.elastic_pinned_bytes > 0) {
-                    done.guaranteed_pinned_peak = std::max(backing.pinned_bytes, min_pinned);
+                    done.guaranteed_pinned_peak = std::max(committed_pinned, min_pinned);
                 }
                 ninfer::runtime::PeakObservation obs;
                 for (const auto& d : backing.devices) { obs.device_peak_bytes[d.device] = d.budget_bytes; }
-                obs.host_ram_peak_bytes    = backing.ram_bytes;
-                obs.host_pinned_peak_bytes = backing.pinned_bytes;
+                obs.host_ram_peak_bytes    = committed_ram;
+                obs.host_pinned_peak_bytes = committed_pinned;
                 peak_observations_.record(ninfer::runtime::make_peak_observation_key(*cold_estimate),
                                           obs);
                 const std::string phase = waking ? "wake" : "load";
@@ -2714,11 +2758,10 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                                         phase, sum_device_peaks(cold_estimate->devices),
                                         sum_device_bytes(backing.devices));
                 record_estimation_error(estimation_over_hist_, estimation_under_hist_, "ram",
-                                        phase, cold_estimate->host.peak_ram_bytes,
-                                        backing.ram_bytes);
+                                        phase, cold_estimate->host.peak_ram_bytes, committed_ram);
                 record_estimation_error(estimation_over_hist_, estimation_under_hist_, "pinned",
                                         phase, cold_estimate->host.peak_pinned_bytes,
-                                        backing.pinned_bytes);
+                                        committed_pinned);
             }
         }
         if (first_evict_at) {
@@ -3128,9 +3171,11 @@ AdmissionPlanPreview ModelRegistry::plan(std::string_view model) const {
             v.sleep_trans             = slot.service->sleep_transition();
             v.unload_trans            = slot.service->unload_transition();
             v.guaranteed_device_peaks = slot.guaranteed_device_peaks;
-            v.guaranteed_ram_peak     = slot.guaranteed_ram_peak;
-            v.guaranteed_pinned_peak  = slot.guaranteed_pinned_peak;
             v.backing                 = slot.service->current_backing();
+            v.guaranteed_ram_peak     = adjusted_guaranteed_host_peak(
+                slot.guaranteed_ram_peak, slot.guaranteed_host_kv_bytes, v.backing);
+            v.guaranteed_pinned_peak = adjusted_guaranteed_host_peak(
+                slot.guaranteed_pinned_peak, slot.guaranteed_host_kv_bytes, v.backing);
             v.model_dev_hr =
                 slot.definition.options.kv_capacity.mode == ninfer::KvCapacityMode::Automatic
                     ? slot.definition.options.kv_capacity.automatic_headroom_bytes

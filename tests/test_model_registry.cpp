@@ -4398,6 +4398,276 @@ int main() {
                        m2_admitted_vram_cap.load() == 8 * kGiB,
                    "overlapping explicit concurrent loads cap each device budget to its own reservation");
         }
+
+        // Lazy host KV pinning: unpinned pending_host_kv_bytes stay in guaranteed peaks so a
+        // competing load cannot double-count the unpinned portion of an elastic host KV budget.
+        // Once the lazy cache pins the remaining pages and OS free RAM drops by the same amount,
+        // a peer model that fits in the remaining RAM must load without evicting the first model.
+        {
+            struct LazyState {
+                std::mutex mu;
+                ninfer::CurrentBackingSnapshot backing;
+                void set(ninfer::CurrentBackingSnapshot b) {
+                    std::lock_guard lock(mu);
+                    backing = std::move(b);
+                }
+                ninfer::CurrentBackingSnapshot get() {
+                    std::lock_guard lock(mu);
+                    return backing;
+                }
+            };
+            struct LazyPinService final : public ModelService {
+                std::shared_ptr<LazyState> state;
+                explicit LazyPinService(std::shared_ptr<LazyState> s) : state(std::move(s)) {}
+                GenerationService& service() override { throw std::logic_error("fake"); }
+                bool suspendable() const override { return false; }
+                void suspend() override {}
+                void resume() override {}
+                ninfer::CurrentBackingSnapshot current_backing() const override {
+                    return state->get();
+                }
+                ninfer::TransitionMemoryEstimate unload_transition() const override {
+                    const auto b = state->get();
+                    ninfer::TransitionMemoryEstimate u;
+                    u.source_devices        = b.devices;
+                    u.released_devices      = b.devices;
+                    u.source_ram_bytes      = b.ram_bytes;
+                    u.released_ram_bytes    = b.ram_bytes;
+                    u.source_pinned_bytes   = b.pinned_bytes;
+                    u.released_pinned_bytes = b.pinned_bytes;
+                    return u;
+                }
+            };
+            Journal journal;
+            SimMemory mem;
+            // 24 GiB VRAM, 16 GiB RAM total:
+            //   - "lazy" commits 8 GiB RAM (2 GiB pinned now, 6 GiB pending) and 4 GiB VRAM.
+            //   - After background pinning completes, OS free RAM drops from 14 GiB to 8 GiB.
+            //   - With default 4 GiB router host reserve, "peer" needs 4 GiB RAM (fits exactly
+            //     only when pending_host_kv_bytes drops from 6 GiB to 0).
+            mem.free_vram[0] = 24 * kGiB;
+            mem.free_ram     = 16 * kGiB;
+            auto lazy_state  = std::make_shared<LazyState>();
+            RegistryPolicy policy;
+            policy.models_max   = 0;
+            policy.memory_aware = true;
+            ModelRegistry reg(
+                {model("lazy"), model("peer")}, policy,
+                [&](const ModelDefinition& def) {
+                    if (def.id == "lazy") {
+                        mem.free_vram[0] -= 4 * kGiB;
+                        mem.free_ram -= 2 * kGiB;
+                        ninfer::CurrentBackingSnapshot b;
+                        b.devices                = {{.device = 0, .budget_bytes = 4 * kGiB}};
+                        b.ram_bytes              = 2 * kGiB;
+                        b.pinned_bytes           = 2 * kGiB;
+                        b.pending_host_kv_bytes  = 6 * kGiB;
+                        b.host_kv_capacity_bytes = 8 * kGiB;
+                        lazy_state->set(std::move(b));
+                        return std::make_unique<LazyPinService>(lazy_state);
+                    }
+                    mem.free_vram[0] -= 4 * kGiB;
+                    mem.free_ram -= 4 * kGiB;
+                    auto peer_state = std::make_shared<LazyState>();
+                    ninfer::CurrentBackingSnapshot b;
+                    b.devices      = {{.device = 0, .budget_bytes = 4 * kGiB}};
+                    b.ram_bytes    = 4 * kGiB;
+                    b.pinned_bytes = 4 * kGiB;
+                    peer_state->set(std::move(b));
+                    return std::make_unique<LazyPinService>(std::move(peer_state));
+                },
+                true,
+                {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+                 .estimator = [&](const ModelDefinition& def,
+                                  const std::optional<ninfer::EngineMemoryBudget>&) {
+                     ninfer::LoadMemoryEstimate est;
+                     est.fits = true;
+                     est.devices.push_back({.device               = 0,
+                                            .steady_bytes         = 4 * kGiB,
+                                            .peak_bytes           = 4 * kGiB,
+                                            .unload_release_bytes = 4 * kGiB});
+                     if (def.id == "lazy") {
+                         est.host.steady_ram_bytes     = 8 * kGiB;
+                         est.host.peak_ram_bytes       = 8 * kGiB;
+                         est.host.elastic_ram_bytes    = 6 * kGiB;
+                         est.host.steady_pinned_bytes  = 8 * kGiB;
+                         est.host.peak_pinned_bytes    = 8 * kGiB;
+                         est.host.elastic_pinned_bytes = 6 * kGiB;
+                     } else {
+                         est.host.steady_ram_bytes    = 4 * kGiB;
+                         est.host.peak_ram_bytes      = 4 * kGiB;
+                         est.host.steady_pinned_bytes = 4 * kGiB;
+                         est.host.peak_pinned_bytes   = 4 * kGiB;
+                     }
+                     est.load_transition =
+                         ninfer::runtime::build_load_transition(est.devices, est.host);
+                     return est;
+                 }});
+            {
+                auto lazy_lease = reg.acquire("lazy");
+                const auto st   = reg.status("lazy");
+                expect(st && st->memory.guaranteed.ram_bytes == 8 * kGiB &&
+                           st->memory.guaranteed.pinned_bytes == 8 * kGiB &&
+                           st->memory.effective.ram_bytes == 2 * kGiB &&
+                           st->memory.effective.pinned_bytes == 2 * kGiB,
+                       "pending_host_kv_bytes stays reserved in guaranteed host RAM and pinned "
+                       "peaks");
+
+                // Background pinning finishes: 6 GiB more pinned, OS free RAM drops by 6 GiB.
+                mem.free_ram -= 6 * kGiB;
+                ninfer::CurrentBackingSnapshot grown;
+                grown.devices                = {{.device = 0, .budget_bytes = 4 * kGiB}};
+                grown.ram_bytes              = 8 * kGiB;
+                grown.pinned_bytes           = 8 * kGiB;
+                grown.pending_host_kv_bytes  = 0;
+                grown.host_kv_capacity_bytes = 8 * kGiB;
+                lazy_state->set(std::move(grown));
+            }
+            auto peer_lease = reg.acquire("peer");
+            const auto st_lazy_after = reg.status("lazy");
+            const auto st_peer_after = reg.status("peer");
+            expect(st_lazy_after && st_lazy_after->state == ModelState::Loaded &&
+                       st_peer_after && st_peer_after->state == ModelState::Loaded,
+                   "peer model fits without evicting lazy model after 2 GiB to 8 GiB pin growth");
+        }
+
+        // Permanent cache shrinkage: when host KV cache permanently lowers its budget after a
+        // refusal, the router releases the dropped portion from the guaranteed RAM and pinned
+        // peaks so a competing load that fits in the freed space is admitted in both preview and
+        // actual load without evicting the first model.
+        {
+            struct ShrinkState {
+                std::mutex mu;
+                ninfer::CurrentBackingSnapshot backing;
+                void set(ninfer::CurrentBackingSnapshot b) {
+                    std::lock_guard lock(mu);
+                    backing = std::move(b);
+                }
+                ninfer::CurrentBackingSnapshot get() {
+                    std::lock_guard lock(mu);
+                    return backing;
+                }
+            };
+            struct ShrinkService final : public ModelService {
+                std::shared_ptr<ShrinkState> state;
+                explicit ShrinkService(std::shared_ptr<ShrinkState> s) : state(std::move(s)) {}
+                GenerationService& service() override { throw std::logic_error("fake"); }
+                bool suspendable() const override { return false; }
+                void suspend() override {}
+                void resume() override {}
+                ninfer::CurrentBackingSnapshot current_backing() const override {
+                    return state->get();
+                }
+                ninfer::TransitionMemoryEstimate unload_transition() const override {
+                    const auto b = state->get();
+                    ninfer::TransitionMemoryEstimate u;
+                    u.source_devices        = b.devices;
+                    u.released_devices      = b.devices;
+                    u.source_ram_bytes      = b.ram_bytes;
+                    u.released_ram_bytes    = b.ram_bytes;
+                    u.source_pinned_bytes   = b.pinned_bytes;
+                    u.released_pinned_bytes = b.pinned_bytes;
+                    return u;
+                }
+            };
+            Journal journal;
+            SimMemory mem;
+            // 24 GiB VRAM, 16 GiB RAM total:
+            //   - "shrink" guarantees 9 GiB (1 GiB non-cache + 8 GiB host KV budget), initially
+            //     backing 3 GiB (1 GiB non-cache + 2 GiB cache) and leaving 6 GiB pending.
+            //     OS free RAM drops from 16 GiB to 13 GiB.
+            //   - Host refuses further pins: host_kv_capacity_bytes permanently shrinks to 2 GiB
+            //     and pending_host_kv_bytes becomes 0. OS free RAM stays 13 GiB.
+            //   - With default 4 GiB router host reserve, "fit" needs 9 GiB RAM/pinned (exact fit
+            //     in 13 - 4 = 9 GiB only when the dropped 6 GiB guarantee is released).
+            mem.free_vram[0] = 24 * kGiB;
+            mem.free_ram     = 16 * kGiB;
+            auto shrink_state = std::make_shared<ShrinkState>();
+            RegistryPolicy policy;
+            policy.models_max   = 0;
+            policy.memory_aware = true;
+            ModelRegistry reg(
+                {model("shrink"), model("fit")}, policy,
+                [&](const ModelDefinition& def) {
+                    if (def.id == "shrink") {
+                        mem.free_vram[0] -= 4 * kGiB;
+                        mem.free_ram -= 3 * kGiB;
+                        ninfer::CurrentBackingSnapshot b;
+                        b.devices                = {{.device = 0, .budget_bytes = 4 * kGiB}};
+                        b.ram_bytes              = 3 * kGiB;
+                        b.pinned_bytes           = 3 * kGiB;
+                        b.pending_host_kv_bytes  = 6 * kGiB;
+                        b.host_kv_capacity_bytes = 8 * kGiB;
+                        shrink_state->set(std::move(b));
+                        return std::make_unique<ShrinkService>(shrink_state);
+                    }
+                    mem.free_vram[0] -= 4 * kGiB;
+                    mem.free_ram -= 9 * kGiB;
+                    auto fit_state = std::make_shared<ShrinkState>();
+                    ninfer::CurrentBackingSnapshot b;
+                    b.devices      = {{.device = 0, .budget_bytes = 4 * kGiB}};
+                    b.ram_bytes    = 9 * kGiB;
+                    b.pinned_bytes = 9 * kGiB;
+                    fit_state->set(std::move(b));
+                    return std::make_unique<ShrinkService>(std::move(fit_state));
+                },
+                true,
+                {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+                 .estimator = [&](const ModelDefinition& def,
+                                  const std::optional<ninfer::EngineMemoryBudget>&) {
+                     ninfer::LoadMemoryEstimate est;
+                     est.fits = true;
+                     est.devices.push_back({.device               = 0,
+                                            .steady_bytes         = 4 * kGiB,
+                                            .peak_bytes           = 4 * kGiB,
+                                            .unload_release_bytes = 4 * kGiB});
+                     if (def.id == "shrink") {
+                         est.host.steady_ram_bytes     = 9 * kGiB;
+                         est.host.peak_ram_bytes       = 9 * kGiB;
+                         est.host.elastic_ram_bytes    = 6 * kGiB;
+                         est.host.steady_pinned_bytes  = 9 * kGiB;
+                         est.host.peak_pinned_bytes    = 9 * kGiB;
+                         est.host.elastic_pinned_bytes = 6 * kGiB;
+                     } else {
+                         est.host.steady_ram_bytes    = 9 * kGiB;
+                         est.host.peak_ram_bytes      = 9 * kGiB;
+                         est.host.steady_pinned_bytes = 9 * kGiB;
+                         est.host.peak_pinned_bytes   = 9 * kGiB;
+                     }
+                     est.load_transition =
+                         ninfer::runtime::build_load_transition(est.devices, est.host);
+                     return est;
+                 }});
+            {
+                auto shrink_lease = reg.acquire("shrink");
+                const auto st_before = reg.status("shrink");
+                expect(st_before && st_before->memory.guaranteed.ram_bytes == 9 * kGiB &&
+                           st_before->memory.guaranteed.pinned_bytes == 9 * kGiB,
+                       "shrink model starts with 9 GiB guaranteed host RAM and pinned peaks");
+
+                // Host refuses more pages: cache budget permanently drops from 8 GiB to 2 GiB.
+                ninfer::CurrentBackingSnapshot shrunk;
+                shrunk.devices                = {{.device = 0, .budget_bytes = 4 * kGiB}};
+                shrunk.ram_bytes              = 3 * kGiB;
+                shrunk.pinned_bytes           = 3 * kGiB;
+                shrunk.pending_host_kv_bytes  = 0;
+                shrunk.host_kv_capacity_bytes = 2 * kGiB;
+                shrink_state->set(std::move(shrunk));
+            }
+            const auto preview = reg.plan("fit");
+            expect(preview.fits && !preview.requires_eviction,
+                   "plan preview admits exact-fit peer after permanent cache shrinkage");
+            const auto st_shrunk = reg.status("shrink");
+            expect(st_shrunk && st_shrunk->memory.guaranteed.ram_bytes == 3 * kGiB &&
+                       st_shrunk->memory.guaranteed.pinned_bytes == 3 * kGiB,
+                   "status reports shrunk guaranteed host RAM and pinned peaks (3 GiB)");
+            auto fit_lease = reg.acquire("fit");
+            const auto st_s_after = reg.status("shrink");
+            const auto st_f_after = reg.status("fit");
+            expect(st_s_after && st_s_after->state == ModelState::Loaded &&
+                       st_f_after && st_f_after->state == ModelState::Loaded,
+                   "exact-fit peer loads without evicting shrink model after cache shrinkage");
+        }
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

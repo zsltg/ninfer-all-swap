@@ -2423,9 +2423,18 @@ LoadMemoryEstimate Engine::estimate_load(EngineOptions options,
     std::vector<std::filesystem::path> overlays;
     if (!resolved.loop_depth.adapter.empty()) { overlays.push_back(resolved.loop_depth.adapter); }
     const artifact::Reader reader(resolved.artifact_path, overlays);
-    const bool vmm_ok = !resolved.suspend.enabled || devices_support_vmm(resolved);
+    const std::vector<int> target_devices =
+        resolved.devices.empty() ? std::vector<int>{resolved.device} : resolved.devices;
+    bool vmm_ok = true;
+    std::vector<std::uint64_t> vmm_granules;
+    vmm_granules.reserve(target_devices.size());
+    for (const int ordinal : target_devices) {
+        const std::size_t g = vmm::granularity(ordinal);
+        if (g == 0) { vmm_ok = false; }
+        vmm_granules.push_back(static_cast<std::uint64_t>(g));
+    }
     return runtime::estimate_artifact_load(std::move(resolved), reader.directory(),
-                                           std::move(budget), vmm_ok);
+                                           std::move(budget), vmm_ok, std::move(vmm_granules));
 }
 
 Engine::Engine(EngineOptions options) {
@@ -3135,10 +3144,19 @@ CurrentBackingSnapshot Engine::current_backing() const {
     const std::uint64_t host_pinned  = load_summary().pinned_weight_bytes;
     const TransitionMemoryEstimate u = runtime::build_unload_transition(
         memory, status, host_pinned, memory.host_ngram_bytes, options().suspend);
+    const std::uint64_t pending_host_kv =
+        (memory.host_kv_pinned_bytes &&
+         memory.host_kv_capacity_bytes > *memory.host_kv_pinned_bytes)
+            ? (memory.host_kv_capacity_bytes - *memory.host_kv_pinned_bytes)
+            : 0ULL;
     return CurrentBackingSnapshot{
-        .devices      = u.source_devices,
-        .ram_bytes    = u.source_ram_bytes,
-        .pinned_bytes = u.source_pinned_bytes,
+        .devices                = u.source_devices,
+        .ram_bytes              = u.source_ram_bytes,
+        .pinned_bytes           = u.source_pinned_bytes,
+        .pending_host_kv_bytes  = pending_host_kv,
+        .host_kv_capacity_bytes = memory.host_kv_pinned_bytes
+                                      ? std::optional<std::uint64_t>(memory.host_kv_capacity_bytes)
+                                      : std::nullopt,
     };
 }
 
