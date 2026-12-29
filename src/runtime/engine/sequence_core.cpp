@@ -401,7 +401,7 @@ struct SequenceCore<Instance>::Impl {
         std::vector<TokenId> anchor;
         std::vector<MediaMark> media;
         std::vector<MediaMark> anchor_media;
-        PrefixReusePath anchor_path = PrefixReusePath::None;
+        PrefixReusePath anchor_path = PrefixReusePath::PrivateTurnClosure;
         std::uint64_t last_used     = 0;
         bool disposable             = false;
         typename Instance::Image image{};
@@ -681,7 +681,9 @@ struct SequenceCore<Instance>::Impl {
         }
         sample_workspace = std::make_unique<WorkspaceArena>(workspace);
         load_sampling_kernels();
-        if constexpr (kReadsMedia) { vision_ready = instance.executor->vision() != nullptr; }
+        if constexpr (kReadsMedia) {
+            vision_ready = static_cast<bool>(instance.executor->vision());
+        }
         if constexpr (kSupportsSuspend) {
             if (suspend_enabled() && suspend_options.weights == SuspendWeightSource::Host) {
                 const auto mem = suspend_options.snapshot_memory == SuspendSnapshotMemory::Pinned
@@ -1074,12 +1076,12 @@ struct SequenceCore<Instance>::Impl {
         if constexpr (requires { instance.executor->engram_stats(); }) {
             if (instance.executor) { table = instance.executor->engram_stats(); }
         }
-        std::optional<ExpertCacheStats> expert_snapshot;
+        std::optional<ExpertResidencyStats> expert_snapshot;
         if constexpr (kSupportsSuspend) {
             if (instance.executor) {
                 const auto experts = instance.executor->expert_stats();
                 const auto memory  = instance.executor->memory().experts;
-                ExpertCacheStats es;
+                ExpertResidencyStats es;
                 es.routes            = experts.pairs;
                 es.hits              = experts.pair_hits;
                 es.cpu_routes        = experts.cpu_pairs;
@@ -1128,7 +1130,9 @@ struct SequenceCore<Instance>::Impl {
         if constexpr (requires { Instance::kFloat16Cache; }) {
             if (out.kv_cache == KvCacheStorage::BFloat16) { out.kv_cache = KvCacheStorage::Float16; }
         }
-        out.host_kv_capacity_bytes   = store.host_budget();
+        const auto host_kv           = store.host_memory_snapshot();
+        out.host_kv_capacity_bytes   = host_kv.budget_bytes;
+        out.host_kv_pinned_bytes     = host_kv.pinned_bytes;
         out.host_cache_refused_bytes = host_refused;
         {
             std::lock_guard lock(stats_mutex);
@@ -4724,7 +4728,7 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
         if constexpr (Impl::kReadsMedia) {
             const bool has_vision =
                 Impl::kSupportsSuspend ? impl_->vision_ready
-                                       : (impl_->instance.executor->vision() != nullptr);
+                                       : static_cast<bool>(impl_->instance.executor->vision());
             if (data.has_media() && !has_vision) {
                 throw std::invalid_argument("Vision is disabled for this Engine");
             }
@@ -4943,8 +4947,13 @@ template<class Instance>
 MemorySummary SequenceCore<Instance>::memory_summary() const {
     if constexpr (Impl::kSupportsSuspend) {
         if (impl_->suspend_enabled()) {
+            const auto host_kv = impl_->store.host_memory_snapshot();
             std::lock_guard lock(impl_->stats_mutex);
-            return impl_->published_memory_summary;
+            MemorySummary out          = impl_->published_memory_summary;
+            out.host_kv_capacity_bytes = host_kv.budget_bytes;
+            out.host_kv_pinned_bytes   = host_kv.pinned_bytes;
+            out.host_kv_occupied_bytes = impl_->stats.host_kv_occupied_bytes;
+            return out;
         }
     }
     return impl_->compute_memory_summary();

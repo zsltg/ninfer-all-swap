@@ -378,7 +378,7 @@ struct HistoryImageHeader {
     }
 };
 
-template <class Header, class Codec = PositionOnlyImageHeader>
+template <class Header, class Codec = PositionOnlyImageHeader, class Pages = HostPages>
 class ContextImageStore {
 public:
     static constexpr std::size_t kPageBytes = std::size_t(8) << 20;
@@ -479,6 +479,7 @@ public:
                    std::function<void()> sync) {
         host_budget_  = options.host_budget / kPageBytes * kPageBytes;
         host_reserve_ = std::min(options.host_reserve / kPageBytes * kPageBytes, host_budget_);
+        publish_host_budget();
         pinnable_     = options.pinnable;
         profile_      = std::move(profile);
         image_bytes_  = std::move(image_bytes);
@@ -513,9 +514,21 @@ public:
 
     // The copies of images the driver refused so far.
     [[nodiscard]] std::uint64_t copies_refused() const noexcept { return copies_refused_; }
+    struct HostMemorySnapshot {
+        std::uint64_t budget_bytes = 0;
+        std::uint64_t pinned_bytes = 0;
+    };
+
     // The pinned pages: those the images hold and the free ones.
     [[nodiscard]] std::uint64_t host_pinned() const noexcept {
         return std::uint64_t(free_pages_.size()) * kPageBytes + host_used_;
+    }
+    [[nodiscard]] HostMemorySnapshot host_memory_snapshot() const noexcept {
+        std::lock_guard lock(host_memory_mutex_);
+        return HostMemorySnapshot{
+            .budget_bytes = published_host_budget_,
+            .pinned_bytes = published_store_pinned_ + published_behind_ready_,
+        };
     }
     [[nodiscard]] std::uint64_t disk_used() const noexcept { return disk_used_; }
     [[nodiscard]] const std::string& profile() const noexcept { return profile_; }
@@ -540,6 +553,7 @@ public:
         const auto rest = static_cast<std::size_t>((host_budget_ - host_pinned()) / kPageBytes);
         if (const std::size_t room = pinnable_pages(rest); room < rest) {
             host_budget_ = host_pinned() + room * kPageBytes;
+            publish_host_budget();
         }
         return asked - host_budget_;
     }
@@ -584,6 +598,8 @@ public:
         if (behind_ || pinning_stopped_ || host_reserve_ == 0) { return; }
         behind_        = std::make_unique<Behind>();
         Behind& behind = *behind_;
+        behind.host_memory_mutex      = &host_memory_mutex_;
+        behind.published_behind_ready = &published_behind_ready_;
         behind.thread  = std::thread([&behind, bind = std::move(bind)] { run_behind(behind, bind); });
         refill_behind();
     }
@@ -1069,6 +1085,10 @@ private:
                 const auto at = reinterpret_cast<std::uintptr_t>(page);
                 return at >= begin && at < end;
             });
+            {
+                std::lock_guard lock(host_memory_mutex_);
+                published_store_pinned_ = host_pinned();
+            }
             chunks_.erase(chunks_.begin() + std::ptrdiff_t(c));
             returned += pages;
         }
@@ -1077,19 +1097,32 @@ private:
     // Pins `count` more free pages in one allocation.
     void pin_pages(std::size_t count) {
         if (count == 0) { return; }
-        auto chunk = std::make_unique<HostPages>(count * kPageBytes);
+        auto chunk = std::make_unique<Pages>(count * kPageBytes);
         chunk->pin();
         add_chunk(std::move(chunk));
     }
 
     // Makes a pinned chunk's pages free pages.
-    void add_chunk(std::unique_ptr<HostPages> chunk) {
-        const std::size_t count = chunk->size() / kPageBytes;
+    void add_chunk(std::unique_ptr<Pages> chunk, bool from_behind = false) {
+        const std::size_t count       = chunk->size() / kPageBytes;
+        const std::uint64_t chunk_len = chunk->size();
         // Room for every page, so that one an image gives back never allocates.
         free_pages_.reserve(static_cast<std::size_t>(host_pinned() / kPageBytes) + count);
         auto* base = static_cast<std::byte*>(chunk->data());
         for (std::size_t i = count; i-- > 0;) { free_pages_.push_back(base + i * kPageBytes); }
         chunks_.push_back(std::move(chunk));
+        std::lock_guard lock(host_memory_mutex_);
+        published_store_pinned_ = host_pinned();
+        if (from_behind) {
+            published_behind_ready_ = published_behind_ready_ > chunk_len
+                                          ? published_behind_ready_ - chunk_len
+                                          : 0ULL;
+        }
+    }
+
+    void publish_host_budget() noexcept {
+        std::lock_guard lock(host_memory_mutex_);
+        published_host_budget_ = host_budget_;
     }
 
     // pin_behind()'s thread and what it shares with the worker. Its pages count against the
@@ -1098,11 +1131,13 @@ private:
     struct Behind {
         std::mutex mutex;
         std::condition_variable changed;
+        std::mutex* host_memory_mutex          = nullptr;
+        std::uint64_t* published_behind_ready  = nullptr;
         std::size_t wanted = 0; // pages asked for and not begun
         bool busy          = false;
         bool refused       = false;
         bool stop          = false;
-        std::vector<std::unique_ptr<HostPages>> ready; // pinned, not yet the store's
+        std::vector<std::unique_ptr<Pages>> ready; // pinned, not yet the store's
         std::thread thread;
     };
 
@@ -1115,19 +1150,23 @@ private:
         for (;;) {
             behind.changed.wait(lock, [&] { return behind.stop || behind.wanted != 0; });
             if (behind.stop) { return; }
-            std::unique_ptr<HostPages> page;
+            std::unique_ptr<Pages> page;
             if (bound) {
                 --behind.wanted;
                 behind.busy = true;
                 lock.unlock();
                 try {
-                    page = std::make_unique<HostPages>(kPageBytes);
+                    page = std::make_unique<Pages>(kPageBytes);
                     page->pin();
                 } catch (const std::exception&) { page.reset(); }
                 lock.lock();
                 behind.busy = false;
             }
             if (page) {
+                {
+                    std::lock_guard host_lock(*behind.host_memory_mutex);
+                    *behind.published_behind_ready += kPageBytes;
+                }
                 behind.ready.push_back(std::move(page));
             } else {
                 behind.refused = true;
@@ -1141,14 +1180,14 @@ private:
     // pin_within_room does.
     void adopt_behind() {
         if (!behind_) { return; }
-        std::vector<std::unique_ptr<HostPages>> ready;
+        std::vector<std::unique_ptr<Pages>> ready;
         bool refused = false;
         {
             std::lock_guard lock(behind_->mutex);
             ready.swap(behind_->ready);
             refused = std::exchange(behind_->refused, false);
         }
-        for (auto& page : ready) { add_chunk(std::move(page)); }
+        for (auto& page : ready) { add_chunk(std::move(page), true); }
         if (refused) {
             give_back_free_chunks();
             stop_pinning();
@@ -1186,6 +1225,7 @@ private:
             host_budget_     = std::uint64_t(pinned + allowed) * kPageBytes;
             host_reserve_    = std::min(host_reserve_, host_budget_);
             pinning_stopped_ = true;
+            publish_host_budget();
         }
         if (allowed == 0) { return; }
         behind_->wanted += allowed;
@@ -1206,6 +1246,7 @@ private:
         host_budget_     = std::min(host_budget_, host_pinned());
         host_reserve_    = std::min(host_reserve_, host_budget_);
         pinning_stopped_ = true;
+        publish_host_budget();
     }
 
     // Pages for an image of `bytes` after the shared ones in `pages`, pinning more when the free
@@ -1865,7 +1906,11 @@ private:
     std::uint64_t copies_refused_ = 0;
     std::function<std::optional<std::uint64_t>()> pinnable_;
     std::unique_ptr<Behind> behind_; // joined in the destructor, before any page goes
-    std::vector<std::unique_ptr<HostPages>> chunks_;
+    std::vector<std::unique_ptr<Pages>> chunks_;
+    mutable std::mutex host_memory_mutex_;
+    std::uint64_t published_host_budget_  = 0;
+    std::uint64_t published_store_pinned_ = 0;
+    std::uint64_t published_behind_ready_ = 0;
     std::vector<std::byte*> free_pages_;
     // Last, since their pages go back to the free ones: the pages of records not yet written
     // (record()), and the images.

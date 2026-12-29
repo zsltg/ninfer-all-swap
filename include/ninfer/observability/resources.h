@@ -103,6 +103,8 @@ struct MemorySummary {
     std::uint32_t host_state_occupied_slots       = 0;
     std::size_t host_kv_capacity_bytes            = 0;
     std::size_t host_kv_occupied_bytes            = 0;
+    // Actually pinned bytes backing host_kv_capacity_bytes when pages pin lazily.
+    std::optional<std::uint64_t> host_kv_pinned_bytes;
     // Of the budget asked for an Engine's own host images, the bytes the host refused to pin at
     // startup, which host_kv_capacity_bytes no longer counts; 0 when it pinned them all.
     std::size_t host_cache_refused_bytes = 0;

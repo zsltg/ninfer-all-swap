@@ -522,6 +522,194 @@ void check_pinnable_room() {
     }
 }
 
+struct FakeHostPages {
+    explicit FakeHostPages(std::size_t bytes) : bytes_(bytes) {}
+    void pin(bool = false) {
+        pin_attempts().fetch_add(1, std::memory_order_relaxed);
+        if (refuse_pins().load(std::memory_order_acquire)) {
+            refused_attempts().fetch_add(1, std::memory_order_relaxed);
+            throw std::bad_alloc();
+        }
+        buf_.resize(bytes_);
+    }
+    [[nodiscard]] std::byte* data() noexcept { return buf_.data(); }
+    [[nodiscard]] std::size_t size() const noexcept { return bytes_; }
+
+    static std::atomic<bool>& refuse_pins() noexcept {
+        static std::atomic<bool> flag{false};
+        return flag;
+    }
+    static std::atomic<int>& pin_attempts() noexcept {
+        static std::atomic<int> count{0};
+        return count;
+    }
+    static std::atomic<int>& refused_attempts() noexcept {
+        static std::atomic<int> count{0};
+        return count;
+    }
+    static void reset_counters() noexcept {
+        refuse_pins().store(false, std::memory_order_release);
+        pin_attempts().store(0, std::memory_order_release);
+        refused_attempts().store(0, std::memory_order_release);
+    }
+
+private:
+    std::size_t bytes_ = 0;
+    std::vector<std::byte> buf_;
+};
+
+void check_host_memory_snapshot_concurrency_without_cuda() {
+    using FakeStore =
+        ContextImageStore<Header, ninfer::runtime::PositionOnlyImageHeader, FakeHostPages>;
+    // Part A: pages pinned by pin_behind() appear in host_memory_snapshot() before adopt_behind()
+    // runs, and adoption transfers them with zero dip and zero double-counting.
+    {
+        FakeHostPages::refuse_pins().store(false, std::memory_order_release);
+        FakeStore store;
+        ContextImageStoreOptions opts;
+        opts.host_budget  = 8 * FakeStore::kPageBytes;
+        opts.host_reserve = 2 * FakeStore::kPageBytes;
+        store.configure(opts, "fake-behind",
+                        [](std::uint32_t pos) { return std::uint64_t(pos); }, {});
+        check(store.pin_reserve() == 0, "fake pin_reserve pins initial 2 pages");
+        auto snap = store.host_memory_snapshot();
+        check(snap.budget_bytes == 8 * FakeStore::kPageBytes &&
+                  snap.pinned_bytes == 2 * FakeStore::kPageBytes,
+              "snapshot matches initial 2-of-8 pinned pages");
+
+        store.pin_behind({});
+        store.grow_reserve(6 * FakeStore::kPageBytes);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (store.host_memory_snapshot().pinned_bytes < 6 * FakeStore::kPageBytes &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        snap = store.host_memory_snapshot();
+        check(snap.pinned_bytes == 6 * FakeStore::kPageBytes &&
+                  snap.budget_bytes == 8 * FakeStore::kPageBytes,
+              "snapshot counts ready pages from background thread before adopt_behind");
+
+        // Trigger adoption via pin_ahead() and confirm no double-count or drop.
+        store.pin_ahead();
+        snap = store.host_memory_snapshot();
+        check(snap.pinned_bytes >= 6 * FakeStore::kPageBytes &&
+                  snap.pinned_bytes <= snap.budget_bytes &&
+                  snap.budget_bytes == 8 * FakeStore::kPageBytes,
+              "snapshot stays consistent after adopting background-pinned pages");
+    }
+
+    // Part B1: limited pinnable_ room shrinks budget concurrently while unpinned pages remain.
+    {
+        FakeHostPages::reset_counters();
+        std::atomic<std::uint64_t> room{(128 + 24) * FakeStore::kPageBytes};
+        FakeStore store;
+        ContextImageStoreOptions opts;
+        opts.host_budget  = 24 * FakeStore::kPageBytes;
+        opts.host_reserve = 2 * FakeStore::kPageBytes;
+        opts.pinnable     = [&] { return std::optional<std::uint64_t>(room.load()); };
+        store.configure(opts, "fake-room-limit",
+                        [](std::uint32_t pos) { return std::uint64_t(pos); }, {});
+        check(store.pin_reserve() == 0, "room-limit case pins initial 2 pages");
+
+        std::atomic<bool> saw_initial{false};
+        std::atomic<bool> saw_reduced{false};
+        std::atomic<bool> violated{false};
+        std::atomic<bool> done{false};
+        std::thread reader([&] {
+            while (!done.load(std::memory_order_acquire)) {
+                const auto snap = store.host_memory_snapshot();
+                if (snap.pinned_bytes > snap.budget_bytes) {
+                    violated.store(true, std::memory_order_release);
+                }
+                if (snap.budget_bytes == 24 * FakeStore::kPageBytes &&
+                    snap.pinned_bytes == 2 * FakeStore::kPageBytes) {
+                    saw_initial.store(true, std::memory_order_release);
+                }
+                if (snap.budget_bytes == 5 * FakeStore::kPageBytes &&
+                    snap.pinned_bytes == 5 * FakeStore::kPageBytes) {
+                    saw_reduced.store(true, std::memory_order_release);
+                }
+            }
+        });
+
+        while (!saw_initial.load(std::memory_order_acquire)) { std::this_thread::yield(); }
+        room.store((128 + 3) * FakeStore::kPageBytes, std::memory_order_release);
+        store.pin_ahead();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!saw_reduced.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        done.store(true, std::memory_order_release);
+        reader.join();
+
+        const auto final_snap = store.host_memory_snapshot();
+        check(!violated.load(), "room-limit reader never observes pinned_bytes > budget_bytes");
+        check(saw_initial.load() && saw_reduced.load(),
+              "room-limit reader observes both initial (24,2) and exact reduced (5,5) snapshots");
+        check(FakeHostPages::pin_attempts().load() == 2 &&
+                  FakeHostPages::refused_attempts().load() == 0,
+              "room-limit case performs 2 pin attempts with 0 thrown refusals");
+        check(final_snap.budget_bytes == 5 * FakeStore::kPageBytes &&
+                  final_snap.pinned_bytes == 5 * FakeStore::kPageBytes,
+              "room-limit final snapshot is exact (5,5)");
+    }
+
+    // Part B2: failed FakeHostPages::pin() refusal releases free chunks and reduces budget to 0
+    // while unpinned pages remain.
+    {
+        FakeHostPages::reset_counters();
+        FakeStore store;
+        ContextImageStoreOptions opts;
+        opts.host_budget  = 24 * FakeStore::kPageBytes;
+        opts.host_reserve = 2 * FakeStore::kPageBytes;
+        store.configure(opts, "fake-pin-refusal",
+                        [](std::uint32_t pos) { return std::uint64_t(pos); }, {});
+        check(store.pin_reserve() == 0, "pin-refusal case pins initial 2 pages");
+
+        std::atomic<bool> saw_initial{false};
+        std::atomic<bool> saw_reduced{false};
+        std::atomic<bool> violated{false};
+        std::atomic<bool> done{false};
+        std::thread reader([&] {
+            while (!done.load(std::memory_order_acquire)) {
+                const auto snap = store.host_memory_snapshot();
+                if (snap.pinned_bytes > snap.budget_bytes) {
+                    violated.store(true, std::memory_order_release);
+                }
+                if (snap.budget_bytes == 24 * FakeStore::kPageBytes &&
+                    snap.pinned_bytes == 2 * FakeStore::kPageBytes) {
+                    saw_initial.store(true, std::memory_order_release);
+                }
+                if (snap.budget_bytes == 0 && snap.pinned_bytes == 0) {
+                    saw_reduced.store(true, std::memory_order_release);
+                }
+            }
+        });
+
+        while (!saw_initial.load(std::memory_order_acquire)) { std::this_thread::yield(); }
+        FakeHostPages::refuse_pins().store(true, std::memory_order_release);
+        store.pin_ahead();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!saw_reduced.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        FakeHostPages::refuse_pins().store(false, std::memory_order_release);
+        done.store(true, std::memory_order_release);
+        reader.join();
+
+        const auto final_snap = store.host_memory_snapshot();
+        check(!violated.load(), "pin-refusal reader never observes pinned_bytes > budget_bytes");
+        check(saw_initial.load() && saw_reduced.load(),
+              "pin-refusal reader observes both initial (24,2) and exact reduced (0,0) snapshots");
+        check(FakeHostPages::refused_attempts().load() == 1,
+              "pin-refusal case triggers exactly 1 refused pin attempt");
+        check(final_snap.budget_bytes == 0 && final_snap.pinned_bytes == 0,
+              "pin-refusal final snapshot is exact (0,0)");
+    }
+}
+
 void check_empty_identity_without_cuda(const std::filesystem::path& root) {
     const auto file = root / "empty-identity.cache";
     std::filesystem::create_directories(root);
@@ -1606,6 +1794,7 @@ int main() {
     const auto pre_root = scratch();
     try {
         check_empty_identity_without_cuda(pre_root);
+        check_host_memory_snapshot_concurrency_without_cuda();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         ++failures;

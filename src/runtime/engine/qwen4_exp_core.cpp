@@ -2106,7 +2106,9 @@ struct Qwen4ExpCore::Impl {
                 ? instance.executor->context_pages() * std::uint32_t(kPagedKVPageSize)
                 : device_kv_capacity(*this);
         out.kv_cache                      = instance.executor->options().kv_cache;
-        out.host_kv_capacity_bytes        = store.host_budget();
+        const auto host_kv                = store.host_memory_snapshot();
+        out.host_kv_capacity_bytes        = host_kv.budget_bytes;
+        out.host_kv_pinned_bytes          = host_kv.pinned_bytes;
         out.host_cache_refused_bytes      = host_refused;
         out.weights                       = devices.front().weights;
         out.sequence                      = devices.front().sequence;
@@ -6030,8 +6032,11 @@ std::vector<float> Qwen4ExpCore::score(models::qwen3_5::PreparedPrompt prompt,
 }
 
 MemorySummary Qwen4ExpCore::memory_summary() const {
+    const auto host_kv = impl_->store.host_memory_snapshot();
     std::lock_guard lock(impl_->stats_mutex);
     MemorySummary out          = impl_->published_memory_summary;
+    out.host_kv_capacity_bytes = host_kv.budget_bytes;
+    out.host_kv_pinned_bytes   = host_kv.pinned_bytes;
     out.host_kv_occupied_bytes = impl_->stats.host_kv_occupied_bytes;
     return out;
 }
