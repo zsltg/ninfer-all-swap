@@ -184,17 +184,30 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.code_bytes         = mul(n, out.code_bytes_per_row);
         out.scale_offset       = out.code_bytes;
     } else if (layout == QuantLayout::TrellisTiles) {
-        // A row's share of its tiles is whole bytes: at 1.75 bits, of two tiles.
+        // A row's share of its tiles is whole bytes: at 1.75 bits of two tiles, at 1.125 of four.
         if (!is_stq(format) || n % kTrellisTileRows || k % kTrellisTileRows ||
             mul(k, stq_rate(format)) % 128) {
             throw std::invalid_argument(
-                "TrellisTiles requires STQ weights over whole 16 x 16 tiles, pairs of them at "
-                "1.75 bits");
+                "TrellisTiles requires STQ weights over whole 16 x 16 tiles, as many as give a row "
+                "whole bytes");
         }
         out.group_size = k;
         // A row's share of the tiles of its 16 rows: whole tiles start on a multiple of 16 rows.
         out.code_bytes_per_row  = mul(k, stq_rate(format)) / 128;
         out.scale_bytes_per_row = 2;
+        out.code_bytes          = mul(n, out.code_bytes_per_row);
+        out.scale_offset        = aligned(out.code_bytes, 256);
+    } else if (layout == QuantLayout::CodeRows) {
+        const std::uint64_t run = is_tcq(format) ? 576 : is_nf(format) ? nf_group(format) : 0;
+        if (run == 0 || k % run || k > std::uint64_t(std::numeric_limits<std::int32_t>::max()) ||
+            code_row_bytes(format, std::int64_t(k)) % 4) {
+            throw std::invalid_argument(
+                "CodeRows requires TCQ or NF weights over whole trellises or "
+                "scale groups, a row in whole 32-bit words");
+        }
+        out.group_size          = is_tcq(format) ? k : run;
+        out.code_bytes_per_row  = std::uint64_t(code_row_bytes(format, std::int64_t(k)));
+        out.scale_bytes_per_row = 2 * (k / out.group_size);
         out.code_bytes          = mul(n, out.code_bytes_per_row);
         out.scale_offset        = aligned(out.code_bytes, 256);
     } else if (layout == QuantLayout::RowScale) {
@@ -419,6 +432,13 @@ Weight native_weight(const WeightView& view, float input_divisor, bool expert_ba
         out.scale_ne[0] = out.n;
         out.scale_nb[0] = static_cast<std::int64_t>(g.row_stride_bytes);
         out.scale_nb[1] = out.scale_nb[2] = out.scale_nb[3] = out.scale_nb[0] * out.n;
+    } else if (g.layout == QuantLayout::CodeRows) {
+        out.scale_dtype = DType::FP16;
+        out.scale_ne[0] = dimension(g.scale_bytes_per_row / 2);
+        out.scale_ne[1] = out.n;
+        out.scale_nb[0] = 2;
+        out.scale_nb[1] = static_cast<std::int64_t>(g.scale_bytes_per_row);
+        out.scale_nb[2] = out.scale_nb[3] = out.scale_nb[1] * out.n;
     } else if (g.layout == QuantLayout::BlockScaleK16M128x4) {
         out.scale_dtype         = DType::FP8_E4M3FN;
         out.weight_divisors     = region.parent->data + g.divisor_offset;

@@ -1,6 +1,8 @@
 #include "calibration/device_calibration.h"
 
 #include "calibration/route_catalog.h"
+#include "ops/common/device_route_scope.h"
+#include "ops/softmax_attention/dense/causal_cache/pv_route.h"
 
 #include "core/arena.h"
 #include "core/device_buffer.h"
@@ -20,6 +22,7 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/moe_route.h"
 #include "ninfer/ops/linear_add.h"
+#include "ninfer/ops/linear_pair.h"
 #include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/softmax_attention.h"
@@ -44,7 +47,19 @@
 #include "ops/linear_swiglu/q4cublas/w4_cublas_prefill.h"
 #include "ops/moe_experts/dense_rows.h"
 #include "ops/moe_experts/stq_rows.h"
+#include "ops/moe_experts/tcq_rows.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
+
+#include "ops/linear/bf16/bf16_dispatch.h"
+#include "ops/linear/bf16/bf16_shapes.h"
+#include "ops/common/bf16_lt.h"
+#include "ops/linear/common/wave_tiles.h"
+#include "ops/linear/fp8/fp8_dispatch.h"
+#include "ops/linear/fp8/fp8_a8_plan.h"
+#include "ops/linear/nvfp4/nvfp4_a4_plan.h"
+#include "ops/linear/fp8/fp8_shapes.h"
+#include "ops/linear_add/fp8/fp8_linear_add_plan.h"
+#include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
 
 #include <cuda_runtime.h>
 
@@ -66,6 +81,40 @@
 #include <vector>
 
 namespace ninfer::calibration {
+
+namespace {
+using ops::detail::WaveFormat;
+using ops::detail::WaveKey;
+
+// A measured width cannot cover its neighbours. Even one token can add a wave.
+// Probe the actual chunk first. Allocation limits depend on the free memory at startup.
+std::vector<int> share_widths(WaveFormat format, int chunk) {
+    std::vector<int> widths;
+    const int first = format == WaveFormat::Fp8 ? ops::detail::kFp8GeneralA8MinTokens
+                                                : ops::detail::kNvfp4GeneralA4MinTokens;
+    for (int t : {chunk, 512, 128, 64, 256, 1024, 32, first}) {
+        if (t >= first && t <= chunk &&
+            std::find(widths.begin(), widths.end(), t) == widths.end()) {
+            widths.push_back(t);
+        }
+    }
+    return widths;
+}
+} // namespace
+
+bool StartupWork::needs_bf16_projection(std::string_view key, int width) const {
+    return !ops::turing_shapes_here() && (width >= 256 || bf16_plans.contains(key)) &&
+           needs(key, width);
+}
+
+bool StartupWork::needs_bf16_product(std::string_view key, int n, int k, bool fp32) const {
+    const int width = std::min(chunk, 64);
+    // The GEMV crossover only affects the runtime-shape launch.
+    return width > 16 && needs(key, width) &&
+           (fp32 || ops::detail::select_bf16_a16_launch(n, k, width) ==
+                        ops::detail::select_bf16_general_launch(width));
+}
+
 namespace {
 
 __global__ void fill_u16_kernel(std::uint16_t* values, std::uint64_t count, std::uint16_t bits) {
@@ -289,9 +338,9 @@ public:
     Timer(const Timer&)            = delete;
     Timer& operator=(const Timer&) = delete;
 
-    // Median microseconds of `launch` with L2 flushed before each sample, or infinity when the
-    // launch throws (a candidate outside its domain or an unsupported shape).
-    double median_us(const std::function<void(cudaStream_t)>& launch) {
+    // Flush L2 before a sample, or repeat the same product immediately for a reuse trial.
+    // An unsupported launch returns infinity.
+    double median_us(const std::function<void(cudaStream_t)>& launch, bool resident = false) {
         try {
             for (int index = 0; index < options_.warmup; ++index) {
                 flush();
@@ -301,7 +350,11 @@ public:
             std::vector<float> samples;
             samples.reserve(static_cast<std::size_t>(options_.repeat));
             for (int index = 0; index < options_.repeat; ++index) {
-                flush();
+                if (resident) {
+                    launch(nullptr);
+                } else {
+                    flush();
+                }
                 CUDA_CHECK(cudaEventRecord(start_, nullptr));
                 launch(nullptr);
                 CUDA_CHECK(cudaEventRecord(stop_, nullptr));
@@ -349,7 +402,43 @@ struct Family {
     bool exact_bf16 = false;
     bool near_f32   = false; // FP32 values, within the tolerance of BF16 ones
     bool exact_i64  = false; // 64-bit integers (fixed-point sums)
+    std::vector<std::string> candidates{}; // Shape-specific alternatives to catalog candidates.
+    bool resident = false;
+    DeviceBuffer* device_reference = nullptr;
 };
+
+// Wide share trials can return tens of MiB. Keep each exact reference on the device,
+// including a single status word, so the trial budget does not depend on PCIe speed.
+template <class Bits, unsigned Exponent>
+__global__ void compare_finite(const Bits* reference, const Bits* values, std::size_t count,
+                               unsigned* mismatch) {
+    for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += gridDim.x * blockDim.x) {
+        const auto v = values[i];
+        if (reference[i] != v || (v & Exponent) == Exponent) {
+            atomicExch(mismatch, 1U);
+            return;
+        }
+    }
+}
+
+bool matches_device_reference(const Family& family, int width) {
+    auto* flag = static_cast<unsigned*>(family.device_reference->p);
+    const auto [output, count] = family.output(width);
+    CUDA_CHECK(cudaMemsetAsync(flag, 0, sizeof(*flag), nullptr));
+    if (family.exact_f32) {
+        compare_finite<unsigned, 0x7f800000U><<<fill_grid(count), 256>>>(
+            flag + 1, static_cast<const unsigned*>(output), count, flag);
+    } else {
+        compare_finite<std::uint16_t, 0x7f80U><<<fill_grid(count), 256>>>(
+            reinterpret_cast<const std::uint16_t*>(flag + 1),
+            static_cast<const std::uint16_t*>(output), count, flag);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    unsigned changed = 0;
+    CUDA_CHECK(ninfer::copy_and_wait(&changed, flag, sizeof(changed), cudaMemcpyDeviceToHost));
+    return changed == 0;
+}
 
 std::vector<float> checked_output(const Family& family, std::int32_t width) {
     const auto output = family.output(width);
@@ -405,6 +494,12 @@ bool computes_reference(const Family& family, std::int32_t width, const std::str
         cudaGetLastError();
         return false;
     }
+    if (family.device_reference) {
+        if (matches_device_reference(family, width)) return true;
+        report(options, family.key + " " + candidate + " rejected on " +
+                        (family.exact_f32 ? "FP32" : "BF16") + " mismatch or non-finite result");
+        return false;
+    }
     const auto result = checked_output(family, width);
     if ((family.exact_f32 || family.exact_bf16 || family.exact_i64) &&
         std::memcmp(reference.data(), result.data(), reference.size() * sizeof(float)) != 0) {
@@ -440,25 +535,38 @@ std::vector<ops::DeviceRouteBand> sweep_together(const std::vector<const Family*
     if (!options.only.empty() && key.rfind(options.only, 0) != 0) { return bands; }
     const auto time_all = [&](std::int32_t width, std::vector<double>& us) {
         for (std::size_t i = 0; i < families.size(); ++i) {
-            us[i] += timer.median_us([&](cudaStream_t stream) { families[i]->run(width, stream); });
+            us[i] += timer.median_us([&](cudaStream_t stream) { families[i]->run(width, stream); },
+                                     families[i]->resident);
         }
     };
     const auto total = [](const std::vector<double>& us) {
         return std::accumulate(us.begin(), us.end(), 0.0);
     };
     for (const std::int32_t width : families.front()->widths) {
+        if (options.expired()) { break; }
         std::vector<double> compiled(families.size());
         time_all(width, compiled);
+        if (options.startup && !std::isfinite(total(compiled))) { return bands; }
         std::vector<std::vector<float>> references(families.size());
         for (std::size_t i = 0; i < families.size(); ++i) {
             if (!families[i]->output) { continue; }
             run_once(*families[i], width);
-            references[i] = checked_output(*families[i], width);
+            if (const auto* ref = families[i]->device_reference) {
+                const auto [output, count] = families[i]->output(width);
+                const auto bytes = count * (families[i]->exact_f32 ? 4 : 2);
+                CUDA_CHECK(ninfer::copy_and_wait(static_cast<unsigned*>(ref->p) + 1,
+                                                 output, bytes, cudaMemcpyDeviceToDevice));
+            } else {
+                references[i] = checked_output(*families[i], width);
+            }
         }
         std::vector<double> best_us = compiled;
         std::string best;
         for (const std::string& candidate :
-             calibration_candidates(key, ops::current_device_tier())) {
+             (families.front()->candidates.empty()
+                  ? calibration_candidates(key, ops::current_device_tier())
+                  : families.front()->candidates)) {
+            if (options.expired()) { return bands; }
             const ops::DeviceRouteForce force(key, candidate);
             bool valid = true;
             for (std::size_t i = 0; valid && i < families.size(); ++i) {
@@ -469,8 +577,10 @@ std::vector<ops::DeviceRouteBand> sweep_together(const std::vector<const Family*
             time_all(width, us);
             for (std::size_t i = 0; options.detail && i < families.size(); ++i) {
                 char line[256];
-                std::snprintf(line, sizeof(line), "%s w=%d %s %.1f us (compiled %.1f us)",
-                              key.c_str(), width, candidate.c_str(), us[i], compiled[i]);
+                std::snprintf(line, sizeof(line), "%s w=%d %s %.1f us (compiled %.1f us) %s%s",
+                              key.c_str(), width, candidate.c_str(), us[i], compiled[i],
+                              families[i]->resident ? "reuse " : "cold ",
+                              families[i]->exact_f32 ? "fp32" : families[i]->exact_bf16 ? "bf16" : "");
                 report(options, line);
             }
             if (replaces_compiled(compiled, us, options.margin) && total(us) < total(best_us)) {
@@ -876,7 +986,9 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
                            const CalibrationOptions& options, bool pre_hopper) {
     using ops::gguf::GgmlType;
     for (const auto& format : {std::pair{QType::GGUF_Q4_0, std::string("q4_0")},
+                               std::pair{QType::GGUF_Q4_1, std::string("q4_1")},
                                std::pair{QType::GGUF_Q5_0, std::string("q5_0")},
+                               std::pair{QType::GGUF_Q5_1, std::string("q5_1")},
                                std::pair{QType::GGUF_Q4_K, std::string("q4_k")},
                                std::pair{QType::GGUF_Q5_K, std::string("q5_k")},
                                std::pair{QType::GGUF_Q6_K, std::string("q6_k")},
@@ -885,12 +997,15 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
         if (!key.starts_with(options.only)) { continue; }
         const bool ptq = format.first == QType::GGUF_PTQ1_0;
         const bool q5  = format.first == QType::GGUF_Q5_K;
-        const bool w1  = format.first == QType::GGUF_Q4_0 || format.first == QType::GGUF_Q5_0;
+        const bool w1  = format.first == QType::GGUF_Q4_0 || format.first == QType::GGUF_Q4_1 ||
+                         format.first == QType::GGUF_Q5_0 || format.first == QType::GGUF_Q5_1;
         if (w1 && !pre_hopper) { continue; }
         if (ptq && (ops::current_device_pre_turing() || ops::turing_shapes_here())) { continue; }
         const auto type = ptq                                ? GgmlType::PTQ1_0
                           : format.first == QType::GGUF_Q4_0 ? GgmlType::Q4_0
+                          : format.first == QType::GGUF_Q4_1 ? GgmlType::Q4_1
                           : format.first == QType::GGUF_Q5_0 ? GgmlType::Q5_0
+                          : format.first == QType::GGUF_Q5_1 ? GgmlType::Q5_1
                           : format.first == QType::GGUF_Q4_K ? GgmlType::Q4_K
                           : q5                               ? GgmlType::Q5_K
                                                              : GgmlType::Q6_K;
@@ -955,10 +1070,8 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
                     fused_output.p, static_cast<std::size_t>(17408) * tokens};
             },
             {}, false, ptq};
-        // A dense model runs both forms under one route, so their summed time decides. The fused
-        // Q5_K product does not read its key.
-        auto bands = q5 ? sweep(family, timer, options)
-                        : sweep_together({&family, &fused_family}, timer, options);
+        // A dense model runs both forms under one route, so their summed time decides.
+        auto bands = sweep_together({&family, &fused_family}, timer, options);
         if (!bands.empty()) {
             profile.routes[family.key] = std::move(bands);
             ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
@@ -1472,11 +1585,11 @@ void calibrate_stq_rows(ops::DeviceRouteProfile& profile, Timer& timer,
                                                  width, basis, space_x.p, stream);
             const auto m = ops::stq_expert_input(static_cast<const __nv_bfloat16*>(middle.p), pairs,
                                                  width, basis, space_m.p, stream);
-            ops::stq_expert_rows({tables, tables + 2 * experts, &formats}, 2 * width, width, basis, r,
-                                 active, pairs, x, per_token, static_cast<float*>(gate_up.p),
+            ops::stq_expert_rows({tables, tables + 2 * experts, &formats}, 2 * width, width, basis,
+                                 r, active, pairs, x, per_token, gate_up.p, ops::StqRowsOut::Fp32,
                                  stream);
             ops::stq_expert_rows({tables + experts, tables + 2 * experts, &formats}, width, width,
-                                 basis, r, active, pairs, m, 1, static_cast<float*>(rows.p),
+                                 basis, r, active, pairs, m, 1, rows.p, ops::StqRowsOut::Fp32,
                                  stream);
             const std::size_t count = static_cast<std::size_t>(width) * pairs;
             cast_f32_to_bf16_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0,
@@ -1486,6 +1599,135 @@ void calibrate_stq_rows(ops::DeviceRouteProfile& profile, Timer& timer,
         [&](std::int32_t pairs) {
             return std::pair<const void*, std::size_t>{output.p,
                                                        static_cast<std::size_t>(width) * pairs};
+        },
+        {}};
+    auto bands = sweep(family, timer, options);
+    if (!bands.empty()) {
+        profile.routes[family.key] = std::move(bands);
+        ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
+    }
+}
+
+// The routed-expert products over TCQ rows (ops/moe_experts/tcq_rows.h) of a Neutrino-2 layer: 128
+// experts of 1 to 2 bits a weight in turn, each token routing eight, the [gate; up] product (2304
+// rows over 2304 columns, a token's input) and the down product (2304 rows over 1152, a pair's
+// own), per call width in pairs. A call of up to eight tokens is one text's: four of a token's
+// experts are every token's, two repeat after four tokens and two are its own, as many experts a
+// call as measured in rounds of drafts (12, 19 and 27 for 2, 4 and 8 tokens). In a wider one token
+// t routes experts 17 j + 5 t (mod 128), j < 8. The bank stores 40 experts, more than any card's L2
+// holds.
+void calibrate_tcq_rows(ops::DeviceRouteProfile& profile, Timer& timer,
+                        const CalibrationOptions& options) {
+    constexpr int experts = 128, stored = 40, per_token = 8, hidden = 2304, width = 1152;
+    constexpr int rates                    = 5; // TCQ1_ROW_FP16 to TCQ2_ROW_FP16
+    const std::vector<std::int32_t> widths = {8,   16,  24,   32,   64,   128,
+                                              256, 512, 1024, 2048, 4096, 16384};
+    const std::string key                  = "moe_tcq_rows";
+    if (!options.only.empty() && key.rfind(options.only, 0) != 0) { return; }
+    std::vector<QType> formats;
+    for (int expert = 0; expert < experts; ++expert) {
+        formats.push_back(QType(int(QType::TCQ1_ROW_FP16) + expert % stored % rates));
+    }
+    // An expert: its [gate; up] and down rows, in the room of the widest format.
+    const std::size_t up_bytes =
+        2 * width * std::size_t(code_row_bytes(QType::TCQ2_ROW_FP16, hidden));
+    const std::size_t down_bytes =
+        hidden * std::size_t(code_row_bytes(QType::TCQ2_ROW_FP16, width));
+    DeviceBuffer bank(stored * (up_bytes + down_bytes));
+    fill_random(bank.p, bank.bytes, 0x5be0cd19U);
+    const std::vector<std::uint16_t> scale_words(2 * width, 0x1C00); // 2^-8
+    DeviceBuffer scales(scale_words.size() * 2);
+    scales.copy_from_host(scale_words.data(), scales.bytes);
+    std::vector<std::int8_t> values(4096);
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        values[i] = std::int8_t(int(i * 37 % 79) - 39);
+    }
+    DeviceBuffer codebook(values.size());
+    codebook.copy_from_host(values.data(), codebook.bytes);
+    std::vector<const void*> pointers(3 * static_cast<std::size_t>(experts), scales.p);
+    for (int expert = 0; expert < experts; ++expert) {
+        const auto* codes =
+            static_cast<const std::uint8_t*>(bank.p) + expert % stored * (up_bytes + down_bytes);
+        pointers[expert]           = codes;
+        pointers[experts + expert] = codes + up_bytes;
+    }
+    DeviceBuffer table(pointers.size() * sizeof(const void*));
+    table.copy_from_host(pointers.data(), table.bytes);
+    const auto* tables = reinterpret_cast<const void* const*>(table.p);
+    const ops::TcqExpertRates formats_here(formats);
+    const std::vector<float> plus(hidden, 1.0F);
+    DeviceBuffer signs(plus.size() * sizeof(float));
+    signs.copy_from_host(plus.data(), signs.bytes);
+    ops::HadamardMix basis;
+    basis.signs  = static_cast<const float*>(signs.p);
+    basis.k      = hidden;
+    basis.blocks = 9;
+    for (int i = 0; i < basis.blocks; ++i) { basis.mix[i * basis.blocks + i] = 1.0F; }
+    ops::HadamardMix down_basis  = basis;
+    down_basis.k                 = width;
+    const std::int32_t max_pairs = widths.back();
+    const int max_tokens         = max_pairs / per_token;
+    std::vector<std::int32_t> ids(max_pairs);
+    for (int p = 0; p < max_pairs; ++p) {
+        ids[p] = (17 * (p % per_token) + 5 * (p / per_token)) % experts;
+    }
+    std::vector<std::int32_t> text(per_token * per_token);
+    for (int p = 0; p < int(text.size()); ++p) {
+        const int j = p % per_token, t = p / per_token;
+        text[p] = (17 * j + 5 * (j < 4 ? 0 : j < 6 ? t % 4 : t)) % experts;
+    }
+    DeviceBuffer ids_device(ids.size() * sizeof(std::int32_t));
+    ids_device.copy_from_host(ids.data(), ids_device.bytes);
+    DeviceBuffer text_device(text.size() * sizeof(std::int32_t));
+    text_device.copy_from_host(text.data(), text_device.bytes);
+    DeviceBuffer input  = bf16_buffer(static_cast<std::size_t>(hidden) * max_tokens);
+    DeviceBuffer middle = bf16_buffer(static_cast<std::size_t>(width) * max_pairs);
+    DeviceBuffer space_x(ops::split_rows_bytes(max_tokens, hidden));
+    DeviceBuffer space_m(ops::split_rows_bytes(max_pairs, width));
+    DeviceBuffer gate_up(static_cast<std::size_t>(2 * width) * max_pairs * sizeof(float));
+    DeviceBuffer rows(static_cast<std::size_t>(hidden) * max_pairs * sizeof(float));
+    DeviceBuffer output = bf16_buffer(static_cast<std::size_t>(hidden) * max_pairs);
+
+    struct Prepared {
+        DeviceBuffer workspace;
+        ops::gguf::MoeRouting routing;
+    };
+
+    std::map<std::int32_t, Prepared> prepared;
+    for (const std::int32_t pairs : widths) {
+        Prepared entry{DeviceBuffer(ops::gguf::moe_routing_bytes(experts, pairs)), {}};
+        const auto& routes = pairs <= int(text.size()) ? text_device : ids_device;
+        entry.routing      = ops::gguf::moe_sort_routes(static_cast<const std::int32_t*>(routes.p),
+                                                        pairs, experts, entry.workspace.p, nullptr);
+        prepared.emplace(pairs, std::move(entry));
+    }
+    CUDA_CHECK(ninfer::wait_for_device());
+    const Family family{
+        key,
+        widths,
+        [&](std::int32_t pairs, cudaStream_t stream) {
+            const ops::gguf::MoeRouting& r = prepared.at(pairs).routing;
+            const int active = std::min(pairs, experts), tokens = pairs / per_token;
+            const ops::TcqRowsRoute route = ops::tcq_rows_route(pairs);
+            const ops::SplitRows x        = ops::tcq_input_at(space_x.p, tokens, hidden, route);
+            const ops::SplitRows m        = ops::tcq_input_at(space_m.p, pairs, width, route);
+            ops::hadamard_mix_split(static_cast<const __nv_bfloat16*>(input.p), tokens, basis, x,
+                                    stream);
+            ops::tcq_expert_rows({tables, tables + 2 * experts, &formats_here, codebook.p},
+                                 2 * width, hidden, r, active, pairs, x, per_token,
+                                 static_cast<float*>(gate_up.p), stream);
+            ops::hadamard_mix_split(static_cast<const __nv_bfloat16*>(middle.p), pairs, down_basis,
+                                    m, stream);
+            ops::tcq_expert_rows(
+                {tables + experts, tables + 2 * experts, &formats_here, codebook.p}, hidden, width,
+                r, active, pairs, m, 1, static_cast<float*>(rows.p), stream);
+            const std::size_t count = static_cast<std::size_t>(hidden) * pairs;
+            cast_f32_to_bf16_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+                static_cast<const float*>(rows.p), static_cast<__nv_bfloat16*>(output.p), count);
+        },
+        [&](std::int32_t pairs) {
+            return std::pair<const void*, std::size_t>{output.p,
+                                                       static_cast<std::size_t>(hidden) * pairs};
         },
         {}};
     auto bands = sweep(family, timer, options);
@@ -2330,14 +2572,31 @@ void calibrate_nvfp4_fused(ops::DeviceRouteProfile& profile, Timer& timer,
 void calibrate_nvfp4_general(ops::DeviceRouteProfile& profile, Timer& timer,
                              const CalibrationOptions& options) {
     const auto wanted = [&](std::string_view key) { return key.starts_with(options.only); };
-    for (const auto& shape : ops::detail::kNvfp4GeneralShapes) {
+    std::vector<ops::detail::Nvfp4GeneralShape> shapes;
+    std::vector<std::string> keys;
+    if (options.startup) {
+        keys.reserve(options.startup->nvfp4.size());
+        for (auto [n, k] : options.startup->nvfp4) {
+            keys.push_back("nvfp4_general_prefill/" + std::to_string(n) + "x" + std::to_string(k));
+            if (options.startup->needs(keys.back(), std::min(options.startup->chunk, 4096))) {
+                shapes.push_back({n, k, {}, keys.back(), {}, {}});
+            }
+        }
+    } else {
+        const auto& table = ops::detail::kNvfp4GeneralShapes;
+        shapes.assign(table.begin(), table.end());
+    }
+    for (const auto& shape : shapes) {
         const bool prefill = ops::detail::nvfp4_general_measures_prefill(shape);
+        if (options.expired()) { return; }
         const bool cublas  = !shape.cublas.empty();
         if (!wanted(shape.mid) && !(prefill && wanted(shape.prefill)) &&
             !(cublas && wanted(shape.cublas))) {
             continue;
         }
-        const int most           = prefill ? 4096 : 64;
+        const int most = options.startup ? std::min(options.startup->chunk, 4096)
+                                         : (prefill ? 4096 : 64);
+        if (options.startup && most < 256) { continue; }
         SyntheticWeight weight   = block_scale_nvfp4_weight(shape.rows, shape.k);
         const DeviceBuffer input = bf16_buffer(std::size_t(shape.k) * most);
         const DeviceBuffer output(std::size_t(shape.rows) * most * sizeof(float));
@@ -2354,18 +2613,24 @@ void calibrate_nvfp4_general(ops::DeviceRouteProfile& profile, Timer& timer,
         // The profile's own choice among the kernels, then BF16 rows through cuBLAS against it: a
         // sum in another order, so near the kernels' bits and not equal to them.
         WorkspaceArena workspace(
-            cublas ? ops::detail::nvfp4_cublas_exact_bytes(shape.rows, shape.k) : 256);
+            cublas && !options.startup ? ops::detail::nvfp4_cublas_exact_bytes(shape.rows, shape.k) : 256);
         const auto run_linear = [&](std::int32_t cols, cudaStream_t stream) {
             const Tensor x(input.p, DType::BF16, {shape.k, cols});
             Tensor out(output.p, DType::FP32, {shape.rows, cols});
             ops::detail::nvfp4_dispatch(x, weight.weight, out, ops::LinearPolicy::A16Only,
                                         &workspace, stream);
         };
-        if (prefill) {
+        if (options.startup) {
+            families.clear();
+            std::vector<int> widths{256};
+            if (most > 256) { widths.push_back(most); }
+            families.push_back({std::string(shape.prefill), widths, run, result, {}, true});
+            families.back().candidates = {"packed"};
+        } else if (prefill) {
             families.push_back({std::string(shape.prefill), {256, 512, 1024, 2048, 4096}, run,
                                 result, {}, true});
         }
-        if (cublas) {
+        if (cublas && !options.startup) {
             families.push_back({std::string(shape.cublas), {256, 512, 1024, 2048, 4096},
                                 run_linear, result, {}, false, false, true});
         }
@@ -2644,6 +2909,139 @@ void calibrate_q8_ksplit(ops::DeviceRouteProfile& profile, Timer& timer,
     }
 }
 
+// Upstream's move of the fused Q8 G32 projections onto the unified templates against this line's
+// launches: one switch per Op, over every registered shape the switch steers. A width takes the
+// unified table where no shape loses by it.
+void calibrate_q8_fused(ops::DeviceRouteProfile& profile, Timer& timer,
+                        const CalibrationOptions& options) {
+    if (!ops::detail::unified_linear_routes_here()) { return; }
+    constexpr std::int32_t max_tokens      = 128;
+    constexpr auto a16                     = ops::LinearPolicy::A16Only;
+    const std::vector<std::int32_t> widths = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 12, 14, 16,
+                                              20, 24, 28, 32, 36, 40, 44, 48, 56, 64, 80, 96, 128};
+
+    // A row-split parent, whose rows also bound its outputs, one plane after another, and the rows
+    // of the first plane, which the routes are compared on.
+    struct Shape {
+        std::int32_t rows, k, out_rows;
+    };
+
+    using Run =
+        std::function<void(const Tensor&, const Weight&, const DeviceBuffer&, cudaStream_t)>;
+    WorkspaceArena workspace(256ULL << 20);
+    const auto part = [](const DeviceBuffer& out, std::int32_t first, std::int32_t rows,
+                         std::int32_t cols) {
+        return Tensor(static_cast<std::uint16_t*>(out.p) +
+                          static_cast<std::size_t>(first) * max_tokens,
+                      DType::BF16, {rows, cols});
+    };
+    const auto calibrate = [&](std::string_view key, const std::vector<std::pair<Shape, Run>>& ops,
+                               bool accumulates) {
+        if (!options.only.empty() && key.rfind(options.only, 0) != 0) { return; }
+        std::vector<SyntheticWeight> weights;
+        std::vector<DeviceBuffer> inputs, outputs, pristine;
+        std::vector<Family> families;
+        for (const auto& [shape, run] : ops) {
+            const auto cells = static_cast<std::size_t>(shape.rows) * max_tokens;
+            weights.push_back(row_split_weight(QType::Q8_G32_FP16, shape.rows, shape.k));
+            inputs.push_back(bf16_buffer(static_cast<std::size_t>(shape.k) * max_tokens));
+            outputs.push_back(bf16_buffer(cells));
+            if (accumulates) { pristine.push_back(bf16_buffer(cells)); }
+        }
+        for (std::size_t i = 0; i < ops.size(); ++i) {
+            const Shape shape = ops[i].first;
+            Family family{std::string(key),
+                          widths,
+                          [&, i, shape](std::int32_t cols, cudaStream_t stream) {
+                              auto scope = workspace.scope();
+                              const Tensor x(inputs[i].p, DType::BF16, {shape.k, cols});
+                              ops[i].second(x, weights[i].weight, outputs[i], stream);
+                          },
+                          [&, i, shape](std::int32_t cols) {
+                              return std::pair<const void*, std::size_t>{
+                                  outputs[i].p, static_cast<std::size_t>(shape.out_rows) *
+                                                    static_cast<std::size_t>(cols)};
+                          },
+                          {}};
+            if (accumulates) {
+                family.reset = [&, i] {
+                    CUDA_CHECK(ninfer::copy_and_wait(outputs[i].p, pristine[i].p, outputs[i].bytes,
+                                                     cudaMemcpyDeviceToDevice));
+                };
+            }
+            families.push_back(std::move(family));
+        }
+        std::vector<const Family*> together;
+        for (const Family& family : families) { together.push_back(&family); }
+        auto bands = sweep_together(together, timer, options);
+        if (!bands.empty()) {
+            profile.routes[std::string(key)] = std::move(bands);
+            ops::install_device_route_profile(
+                std::make_shared<const ops::DeviceRouteProfile>(profile));
+        }
+    };
+    // The A3B's attention, whose key and value rows follow the query and the gate, and the
+    // attention of its MTP companion and of a DFlash2 drafter, which has no gate.
+    const Run companion = [&](const Tensor& x, const Weight& weight, const DeviceBuffer& out,
+                              cudaStream_t stream) {
+        Tensor q = part(out, 0, 4096, x.ne[1]), k = part(out, 4096, 1024, x.ne[1]),
+               v = part(out, 5120, 1024, x.ne[1]);
+        ops::attn_input_proj(x, weight, q, k, v, stream);
+    };
+    calibrate(
+        "unified/q8_attn_input",
+        {{{9216, 2048, 4096},
+          [&](const Tensor& x, const Weight& weight, const DeviceBuffer& out, cudaStream_t stream) {
+              Tensor q = part(out, 0, 4096, x.ne[1]), gate = part(out, 4096, 4096, x.ne[1]),
+                     k = part(out, 8192, 512, x.ne[1]), v = part(out, 8704, 512, x.ne[1]);
+              ops::attn_input_proj(x, weight, q, gate, k, v, a16, workspace, stream);
+          }},
+         {{6144, 2048, 4096}, companion},
+         {{6144, 5120, 4096}, companion}},
+        false);
+    calibrate(
+        "unified/q8_gdn_input",
+        {{{12288, 2048, 8192},
+          [&](const Tensor& x, const Weight& weight, const DeviceBuffer& out, cudaStream_t stream) {
+              Tensor qkv = part(out, 0, 8192, x.ne[1]), z = part(out, 8192, 4096, x.ne[1]);
+              ops::gdn_input_proj(x, weight, qkv, z, a16, workspace, stream);
+          }}},
+        false);
+    const auto rows_of = [](const Weight& parent, std::int32_t first, std::int32_t rows) {
+        const auto row = static_cast<std::size_t>(parent.padded_shape[1]);
+        Weight view    = parent;
+        view.qdata     = static_cast<const std::uint8_t*>(parent.qdata) + first * row;
+        view.scales    = static_cast<const std::uint8_t*>(parent.scales) +
+                         first * (row / parent.group_size * sizeof(std::uint16_t));
+        view.n = view.shape[0] = view.padded_shape[0] = rows;
+        return view;
+    };
+    // The adjacent key and value rows of the companion's and the drafter's attention parents.
+    const Run pair = [&](const Tensor& x, const Weight& weight, const DeviceBuffer& out,
+                         cudaStream_t stream) {
+        Tensor k = part(out, 0, 1024, x.ne[1]), v = part(out, 1024, 1024, x.ne[1]);
+        ops::linear_pair(x, rows_of(weight, 4096, 1024), rows_of(weight, 5120, 1024), k, v, stream);
+    };
+    calibrate("unified/q8_linear_pair", {{{6144, 2048, 1024}, pair}, {{6144, 5120, 1024}, pair}},
+              false);
+    const auto swiglu = [&](std::int32_t rows) -> Run {
+        return [&, rows](const Tensor& x, const Weight& weight, const DeviceBuffer& out,
+                         cudaStream_t stream) {
+            Tensor o = part(out, 0, rows, x.ne[1]);
+            ops::linear_swiglu(x, weight, o, a16, workspace, stream);
+        };
+    };
+    calibrate("unified/q8_linear_swiglu",
+              {{{12288, 2048, 6144}, swiglu(6144)}, {{34816, 5120, 17408}, swiglu(17408)}}, false);
+    const Run add = [&](const Tensor& x, const Weight& weight, const DeviceBuffer& out,
+                        cudaStream_t stream) {
+        Tensor residual = part(out, 0, 2048, x.ne[1]);
+        ops::linear_add(x, weight, residual, a16, workspace, stream);
+    };
+    calibrate("unified/q8_linear_add", {{{2048, 4096, 2048}, add}, {{2048, 6144, 2048}, add}},
+              true);
+}
+
 // The INT8-family small-T partial kernel's tiers. A serving process captures its graphs over an
 // envelope as wide as the KV capacity, so the tier is chosen per envelope and has to serve every
 // depth below it: each envelope is timed at its full depth and at a sixteenth of it.
@@ -2720,10 +3118,10 @@ void calibrate_attention(ops::DeviceRouteProfile& profile, Timer& timer,
                          const char* coding) {
     constexpr std::int32_t kLongestEnvelope = 4 * 262144;
     constexpr std::int32_t head_dim = 256;
-    constexpr std::int32_t q_heads  = 24;
-    constexpr std::int32_t kv_heads = 4;
+    const int q_heads = options.startup ? options.startup->query_heads : 24;
+    const int kv_heads = options.startup ? options.startup->kv_heads : 4;
     const std::vector<std::int32_t> envelopes = {8192, 65536, 262144};
-    const std::int32_t max_window            = envelopes.back();
+    const std::int32_t max_window = options.startup ? 32768 : envelopes.back();
     const PagedKVStorageLayout layout        = paged_kv_storage_layout(storage, head_dim);
     const std::int32_t pages                 = max_window / kPagedKVPageSize;
     const auto plane_bytes = [&](std::int32_t leading, DType dtype) {
@@ -2778,9 +3176,9 @@ void calibrate_attention(ops::DeviceRouteProfile& profile, Timer& timer,
         };
     };
 
-    // FP16-accumulated PV per key tile: one 1024-token prompt chunk at 32K and a decode step at 131K.
-    if (storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64) {
-        constexpr std::int32_t chunk = 1024;
+    // Full calibration measures the common geometry. Startup tests the actual rank and coding.
+    if (storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 || options.startup) {
+        const std::int32_t chunk = options.startup ? std::clamp(options.startup->chunk, 32, 256) : 1024;
         // The fast-kernel comparison runs the chunk the planner aligns to the fast kernel's waves:
         // whole waves of 128-row CTAs are whole waves of the standard kernel's 64-row ones too.
         const std::int32_t wave_chunk =
@@ -2817,22 +3215,30 @@ void calibrate_attention(ops::DeviceRouteProfile& profile, Timer& timer,
                                                  {1, static_cast<std::uint32_t>(max_window)},
                                                  workspace, ot, stream);
         };
-        const Family family{"attn_pv_f16",
-                            {1},
-                            [&](std::int32_t, cudaStream_t stream) {
-                                run(chunk, 32768, stream);
-                                run(1, 131072, stream);
-                            },
-                            [&](std::int32_t) {
-                                return std::pair<const void*, std::size_t>{
-                                    prompt_out.p, static_cast<std::size_t>(head_dim) * q_heads};
-                            },
-                            {}};
-        auto bands = sweep(family, timer, options);
-        if (!bands.empty()) {
-            profile.routes[family.key] = std::move(bands);
-            ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
+        for (const bool prompt : {true, false}) {
+            const std::string key = options.startup
+                ? ops::detail::pv_key(prompt, storage, q_heads, kv_heads)
+                : (prompt ? "attn_pv_f16/prompt" : "attn_pv_f16/decode");
+            if (options.expired()) { return; }
+            if (prompt && (!ops::detail::causal_prompt_i8_standard_here() ||
+                           !ops::detail::prompt_pv_supported(storage))) { continue; }
+            if (options.startup && !options.startup->needs(key)) { continue; }
+            const int tokens = prompt ? chunk : 1;
+            const int depth = std::min(max_window, prompt ? 32768 : 131072);
+            Family family{key, {1},
+                                [&](std::int32_t, cudaStream_t stream) { run(tokens, depth, stream); },
+                                [&](std::int32_t) {
+                                    return std::pair<const void*, std::size_t>{
+                                        prompt_out.p, std::size_t(head_dim) * q_heads * tokens};
+                                }, {}};
+            family.candidates = {"on"};
+            auto bands = sweep(family, timer, options);
+            if (!bands.empty()) {
+                profile.routes[key] = std::move(bands);
+                ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
+            }
         }
+        if (options.startup) { return; }
         // A card without the standard INT8 prompt kernel (causal_prompt_i8_standard) runs every
         // INT8-family prompt on the fast one and has neither switch.
         if (ops::detail::causal_prompt_i8_standard_here()) {
@@ -3023,6 +3429,249 @@ void calibrate_attention(ops::DeviceRouteProfile& profile, Timer& timer,
     }
 }
 
+__global__ void finite_e4m3(unsigned char* codes, std::size_t count) {
+    for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += blockDim.x * gridDim.x) {
+        codes[i] &= 0xbf;
+    }
+}
+
+SyntheticWeight fp8_row_weight(int n, int k) {
+    const std::size_t count = std::size_t(n) * k;
+    SyntheticWeight result{DeviceBuffer(count + 2 * n), {}};
+    auto* codes = static_cast<unsigned char*>(result.storage.p);
+    auto* scales = reinterpret_cast<std::uint16_t*>(codes + count);
+    fill_random(codes, count, 1701);
+    finite_e4m3<<<fill_grid(count), 256>>>(codes, count);
+    fill_bf16_ramp_kernel<<<fill_grid(n), 256>>>(scales, n);
+    CUDA_CHECK(cudaGetLastError());
+    auto& w = result.weight;
+    w.qdata = codes;
+    w.scales = scales;
+    w.qtype = QType::FP8_E4M3FN_ROW_BF16;
+    w.layout = QuantLayout::RowScale;
+    w.scale_dtype = DType::BF16;
+    w.n = n;
+    w.k = w.group = k;
+    return result;
+}
+
+// Each key steers both BF16 outputs and FP32 partial sums. Require bitwise equality in
+// both forms. When the working set fits in L2, include immediate reuse in the comparison.
+void calibrate_shares(ops::DeviceRouteProfile& profile, Timer& timer,
+                      const CalibrationOptions& options, const StartupWork& work, int l2) {
+    using namespace ops::detail;
+    if (!ops::current_device_blackwell()) return;
+    for (auto format : {WaveFormat::Fp8, WaveFormat::Nvfp4}) {
+        const bool fp8 = format == WaveFormat::Fp8;
+        if (!fp8 && !options.nvfp4) continue;
+        for (auto [n, k] : fp8 ? work.fp8_shares : work.nvfp4_shares) {
+            if (options.expired()) return;
+            auto widths = share_widths(format, work.chunk);
+            std::erase_if(widths, [&](int t) {
+                const WaveKey key(format, n, k, t);
+                return !key.view().starts_with(options.only);
+            });
+            if (widths.empty()) continue;
+            const auto scratch = [&](int t) {
+                return fp8 ? fp8_a8_workspace_capacity_bytes(t, k)
+                           : unified::nvfp4_a4_workspace_capacity_bytes(t, k);
+            };
+            // Include the BF16 input, FP32 output and both exact references. The FP8
+            // representation bounds the weight size for either format. Leave room for
+            // the allocator and later trials. The timer already owns its flush buffer.
+            std::size_t available = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&available, &total));
+            std::erase_if(widths, [&](int t) {
+                const auto bytes = std::size_t(n) * (k + 2) + scratch(t) +
+                                   std::size_t(t) * (2 * k + 10 * n);
+                return bytes + (128ULL << 20) > available;
+            });
+            if (widths.empty()) continue;
+            const int maximum = *std::max_element(widths.begin(), widths.end());
+            auto weight = fp8 ? fp8_row_weight(n, k) : block_scale_nvfp4_weight(n, k);
+            DeviceBuffer ref_bf(sizeof(unsigned) + std::size_t(maximum) * n * 2);
+            DeviceBuffer ref_f32(sizeof(unsigned) + std::size_t(maximum) * n * 4);
+            auto x = bf16_buffer(std::size_t(maximum) * k);
+            DeviceBuffer y(std::size_t(maximum) * n * 4);
+            WorkspaceArena workspace(scratch(maximum));
+            for (int width : widths) {
+                if (options.expired()) return;
+                const std::string key(WaveKey(format, n, k, width).view());
+                auto trial = [&](DType type) {
+                    auto run = [&, type](int t, cudaStream_t stream) {
+                        Tensor input(x.p, DType::BF16, {k, t});
+                        Tensor output(y.p, type, {n, t});
+                        auto scope = workspace.scope();
+                        if (fp8) fp8_general_a8(input, weight.weight, output, workspace, stream);
+                        else nvfp4_general_a4(input, weight.weight, output, workspace, stream);
+                    };
+                    auto output = [&](int t) { return std::pair{y.p, std::size_t(n) * t}; };
+                    return Family{key, {width}, run, output, {}, type == DType::FP32, type == DType::BF16};
+                };
+                auto bf = trial(DType::BF16);
+                auto f32 = trial(DType::FP32);
+                bf.device_reference = &ref_bf;
+                f32.device_reference = &ref_f32;
+                for (auto candidate : wave_candidates(format)) {
+                    if (n % candidate.rows == 0) bf.candidates.emplace_back(candidate.name);
+                }
+                std::vector<const Family*> cases{&bf, &f32};
+                Family warm_bf = bf, warm_f32 = f32;
+                const auto bytes = weight.storage.bytes + scratch(width) +
+                                   std::size_t(width) * (2 * k + 4 * n);
+                if (l2 > 0 && bytes <= static_cast<std::size_t>(l2)) {
+                    warm_bf.output = warm_f32.output = {};
+                    warm_bf.resident = warm_f32.resident = true;
+                    cases.push_back(&warm_bf);
+                    cases.push_back(&warm_f32);
+                }
+                auto bands = sweep_together(cases, timer, options);
+                if (!bands.empty()) profile.routes[key] = std::move(bands);
+            }
+        }
+    }
+}
+
+// Startup measurements never expand an output or workspace domain. A8 candidates only
+// exchange tiles, and the BF16 crossover uses the existing chunked GEMV and GEMM.
+void calibrate_fp8_tiles(ops::DeviceRouteProfile& profile, Timer& timer,
+                         const CalibrationOptions& options) {
+    using namespace ops::detail;
+    if (!ops::current_device_fp8_mma()) { return; }
+    for (const auto* shape : {&kFp8N14336K5120, &kFp8N16384K5120, &kFp8N34816K5120,
+                              &kFp8N5120K6144, &kFp8N5120K17408}) {
+        const int n = shape->n, k = shape->k;
+        if (options.startup && !options.startup->fp8.contains({n, k})) { continue; }
+        const int maximum = options.startup ? std::min(options.startup->chunk, 2048) : 2048;
+        if (maximum < 32) { continue; }
+        for (const std::string op : {"linear", "add", "swiglu"}) {
+            if (op == "add" && n != 5120) { continue; }
+            if (op == "swiglu" && n != 34816) { continue; }
+            const auto key = "fp8_a8/" + op + "/" + std::to_string(n) + "x" + std::to_string(k);
+            if (!key.starts_with(options.only) ||
+                (options.startup && !options.startup->needs(key, maximum))) { continue; }
+            if (options.expired()) { return; }
+            auto weight = fp8_row_weight(n, k);
+            auto& w = weight.weight;
+            const int rows = op == "swiglu" ? n / 2 : n;
+            DeviceBuffer x = bf16_buffer(std::size_t(k) * maximum);
+            DeviceBuffer y = bf16_buffer(std::size_t(rows) * maximum);
+            WorkspaceArena workspace(fp8_a8_workspace_capacity_bytes(maximum, k));
+            auto run = [&](int t, cudaStream_t stream) {
+                Tensor input(x.p, DType::BF16, {k, t});
+                Tensor output(y.p, DType::BF16, {rows, t});
+                auto scope = workspace.scope();
+                if (op == "add") {
+                    fp8_linear_add_a8_launch(input, w, output, workspace, stream);
+                } else if (op == "swiglu") {
+                    fp8_linear_swiglu_a8_launch(input, w, output, workspace, stream);
+                } else {
+                    shape->a8(input, w, output, allocate_fp8_a8_workspace(workspace, t, k), stream);
+                }
+            };
+            std::vector<int> widths;
+            for (const int t : {64, 128, 192, 256, 384, 512, 1024}) {
+                if (t < maximum) { widths.push_back(t); }
+            }
+            widths.push_back(maximum);
+            Family family{key, widths, run,
+                          [&](int t) { return std::pair{y.p, std::size_t(rows) * t}; },
+                          [&] { CUDA_CHECK(cudaMemset(y.p, 0, y.bytes)); }, false, true};
+            family.candidates = {ops::current_device_blackwell() ? "tiled" : "default"};
+            auto bands = sweep(family, timer, options);
+            if (!bands.empty()) { profile.routes[key] = std::move(bands); }
+        }
+    }
+}
+
+void calibrate_bf16_products(ops::DeviceRouteProfile& profile, Timer& timer,
+                              const CalibrationOptions& options, const StartupWork& work) {
+    if (ops::current_device_pre_turing()) { return; }
+    ops::DeviceRouteScope trial;
+    if (!work.bf16_defaults.routes.empty()) {
+        ops::install_device_route_profile(
+            std::make_shared<const ops::DeviceRouteProfile>(work.bf16_defaults));
+    }
+    for (const auto& [n, k] : work.bf16) {
+        if (k % 8 || n % 8 || n < 128 || k < 128 || std::size_t(n) * k > (96ULL << 20)) {
+            continue;
+        }
+        const int maximum = std::min(work.chunk, 2048);
+        if (maximum < 17 || n > 32768 || k > 32768) { continue; }
+        for (const bool fp32 : {false, true}) {
+            if (options.expired()) { return; }
+            const std::string shape = std::string(fp32 ? "fp32/" : "bf16/") +
+                                      std::to_string(n) + "x" + std::to_string(k);
+            const auto small = "bf16_product/" + shape;
+            const auto wide = "bf16_projection/" + shape + "/" + std::to_string(n) +
+                              "/m" + std::to_string(maximum);
+            const bool product = small.starts_with(options.only) &&
+                                 work.needs_bf16_product(small, n, k, fp32);
+            const bool lt = wide.starts_with(options.only) &&
+                            work.needs_bf16_projection(wide, maximum);
+            if (!product && !lt) { continue; }
+            // Give the reference the same split-K scratch as the production Linear call.
+            std::unique_ptr<DeviceArena> arena;
+            if (!fp32) {
+                auto bytes = product ? ops::detail::bf16_lt::split_workspace_bytes(
+                                           n, k, 17, std::min(maximum, 64)) : 0;
+                if (lt) {
+                    bytes = std::max(bytes, ops::detail::bf16_lt::split_workspace_bytes(
+                                               n, k, maximum, maximum));
+                }
+                if (bytes) { arena = std::make_unique<DeviceArena>(bytes); }
+            }
+            DeviceBuffer matrix = bf16_buffer(std::size_t(n) * k);
+            DeviceBuffer inputs = bf16_buffer(std::size_t(k) * maximum);
+            DeviceBuffer outputs(std::size_t(n) * maximum * (fp32 ? 4 : 2));
+            Weight w{};
+            w.qdata = matrix.p;
+            w.n = n;
+            w.k = k;
+            w.qtype = QType::BF16;
+            auto run = [&](int t, cudaStream_t stream) {
+                Tensor input(inputs.p, DType::BF16, {k, t});
+                Tensor output(outputs.p, fp32 ? DType::FP32 : DType::BF16, {n, t});
+                ops::detail::bf16_dispatch(input, w, output, ops::LinearPolicy::A16Only,
+                                           arena.get(), stream);
+            };
+            auto result = [&](int t) { return std::pair{outputs.p, std::size_t(n) * t}; };
+            if (product) {
+                std::vector<int> widths;
+                for (int t : {17, 24, 32, 48}) {
+                    if (t < maximum) { widths.push_back(t); }
+                }
+                widths.push_back(std::min(64, maximum));
+                Family f{small, widths, run, result, {}, fp32, !fp32};
+                // On Turing the compiled crossover is 64. On Ampere and later it is 17.
+                f.candidates = ops::turing_shapes_here() ? std::vector<std::string>{"gemm", "gemv"}
+                                                         : std::vector<std::string>{"gemv"};
+                auto bands = sweep(f, timer, options);
+                if (!bands.empty()) { profile.routes[small] = std::move(bands); }
+            }
+            if (lt && !options.expired()) {
+                Family f{wide, {maximum}, run, result, {}, fp32, !fp32};
+                f.candidates = ops::detail::bf16_lt::projection_candidates(
+                    maximum, n, k, fp32 ? CUDA_R_32F : CUDA_R_16BF);
+                const bool builtin = work.bf16_plans.contains(wide);
+                if (builtin) {
+                    // Forcing the exact key also bypasses the built-in split.
+                    f.candidates.insert(f.candidates.begin(), "gemm");
+                }
+                if (f.candidates.empty()) {
+                    profile.routes[wide] = {{maximum, ""}};
+                    continue;
+                }
+                auto bands = sweep(f, timer, options);
+                if (bands.empty()) { continue; }
+                if (builtin && bands.front().schedule.empty()) { bands.front().schedule = "builtin"; }
+                profile.routes[wide] = std::move(bands);
+            }
+        }
+    }
+}
+
 } // namespace
 
 ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& options) {
@@ -3030,7 +3679,7 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
     ops::DeviceRouteProfile profile;
     int device = 0;
     CUDA_CHECK(cudaGetDevice(&device));
-    ops::install_device_route_profile(device, nullptr);
+    ops::DeviceRouteScope trial;
     cudaDeviceProp properties{};
     CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
     profile.multiprocessors = properties.multiProcessorCount;
@@ -3042,6 +3691,48 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
     const bool projections = !ops::current_device_pre_turing();
     const bool gguf_only   = options.only.rfind("gguf_", 0) == 0;
     const bool attention   = projections && options.attention && !gguf_only;
+    if (options.startup) {
+        const auto& work = *options.startup;
+        if (work.rank_shares()) {
+            calibrate_shares(profile, timer, options, work, properties.l2CacheSize);
+            profile.origin = "rank calibration";
+            return profile;
+        }
+        if (attention && work.kv_heads > 0 && !options.expired()) {
+            calibrate_attention(profile, timer, options, work.storage, ops::detail::pv_coding_name(work.storage));
+        }
+
+        if (!ops::turing_shapes_here() && projections && !work.nvfp4.empty()) {
+            calibrate_nvfp4_general(profile, timer, options);
+        }
+        if (!work.fp8.empty()) { calibrate_fp8_tiles(profile, timer, options); }
+        if (!work.bf16.empty()) { calibrate_bf16_products(profile, timer, options, work); }
+        for (const auto& format : work.gguf) {
+            if (options.expired()) { break; }
+            CalibrationOptions one = options;
+            one.only = "gguf_vector/" + format;
+            if (work.needs(one.only)) {
+                calibrate_gguf_vector(profile, timer, one, ops::current_device_compute_capability() < 90);
+            }
+        }
+        profile.origin = "startup calibration";
+        return profile;
+    }
+    if (ops::current_device_blackwell()) {
+        StartupWork shares;
+        shares.fp8_shares = {{4352, 5120}, {5120, 8704}};
+        shares.nvfp4_shares = shares.fp8_shares;
+        calibrate_shares(profile, timer, options, shares, properties.l2CacheSize);
+    }
+    if (options.only.empty() || options.only.starts_with("fp8_a8")) {
+        calibrate_fp8_tiles(profile, timer, options);
+    }
+    if (options.only.empty() || options.only.starts_with("bf16_")) {
+        StartupWork work;
+        work.bf16 = {{256, 5120}, {1664, 6656}, {3072, 3072}, {12288, 3072}, {3072, 12288},
+                     {3456, 1152}, {8608, 1152}, {6656, 4096}};
+        calibrate_bf16_products(profile, timer, options, work);
+    }
     if (projections && options.ternary && !gguf_only) {
         calibrate_ternary(profile, timer, options);
     }
@@ -3051,6 +3742,7 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
             calibrate_q6_head_2048(profile, timer, options);
             calibrate_cublas_prefill(profile, timer, options);
             calibrate_q8_ksplit(profile, timer, options);
+            calibrate_q8_fused(profile, timer, options);
         }
         if (!gguf_only) {
             for (int hidden : {2048, 2560}) { calibrate_router(profile, timer, options, hidden); }
@@ -3096,6 +3788,8 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
         }
         calibrate_grouped_q5(profile, timer, options);
         if (!gguf_only) { calibrate_stq_rows(profile, timer, options); }
+        // Cards without INT8 tensor cores have the CUDA cores' product alone.
+        if (!gguf_only && projections) { calibrate_tcq_rows(profile, timer, options); }
         if (projections && !ops::turing_shapes_here()) {
             for (const AsyncMatrixFormat& format : kAsyncMatrixFormats) {
                 calibrate_gguf_matrix(profile, timer, options, format);

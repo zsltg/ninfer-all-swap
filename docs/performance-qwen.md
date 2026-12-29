@@ -1,6 +1,7 @@
 # Qwen results
 
 Compare Qwen3.8 dense weights, loop adapters and Qwen3.6 MoE.
+For the current release in its default settings, see [Qwen3.8-27B on each GPU](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-27b).
 
 [Compare measurement methods](https://iamwavecut.github.io/ninfer-all/docs/performance.html#measurement-methods) · [GPU list](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards)
 
@@ -418,12 +419,12 @@ CUDA 13.1; decode tok/s, prompt time in seconds, acceptance in brackets:
 
 The single-request ranking in October varied by KV format and draft acceptance. Both cards
 have 1.79 TB/s of memory bandwidth. The PRO 6000 led on the 261K prompt and at eight requests.
-The [December tests](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#compare-gpus-without-drafts) use the Server Edition, INT8 KV and one request.
+The [December tests](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#compare-gpus-without-drafts) use the Server Edition, INT8 KV and one request.
 
 ## Qwen3.8-27B GSQ-RCO IQ3_S
 
-[Compare IQ3_S with INT8 KV at each GPU’s default power limit](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-27b) at 512 and 32,768 prompt tokens.
-In the [GeForce sweep](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-iq3_s-draft-settings), the fastest setting for an individual
+[Compare IQ3_S with INT8 KV at each GPU’s default power limit](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen38-27b) at 512 and 32,768 prompt tokens.
+In the [GeForce sweep](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen38-iq3_s-draft-settings), the fastest setting for an individual
 Python answer was DFlash2 7 in all four cases. It led the three-task median only on the RTX 5090
 at 512 tokens.
 
@@ -684,6 +685,71 @@ CPU share changes no output: with and without it, all 45 answers were equal with
 probabilities. Every answer differs from `c04ea310`'s, whose GPU computed SiLU with CUDA's
 `expf` (an approximate hardware exponential); the current kernels compute it from correctly rounded
 operations, as the CPU does. Startup took 1.2-1.7 s longer and device memory was unchanged (22,860 MiB).
+
+### Prompt chunks with host and disk experts
+
+With experts in host memory or files a prompt step brings every expert that its tokens route to onto
+the GPU once, so the same transfer serves more tokens in a wider step. One request on one GPU takes
+steps of up to 16,384 tokens, which each layer runs in pieces of 4,096 (`--prefill-chunk`, [how it
+works](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen3_5-model.html#routed-expert-residency)).
+Qwen3.6-35B-A3B, `ninfer-serve --max-concurrency 1 --max-context 70000`, the default MTP drafts,
+greedy answers of 128 tokens after prompts of 4,519 and 69,931 tokens, December 26, 2026; the engine
+before with its steps of 4,096 → the default, first token in seconds and decode in tok/s after each
+prompt:
+
+| GPU, artifact, experts, expert cache | First token, 4,519 | First token, 69,931 | Decode, 4,519 | Decode, 69,931 |
+|---|---:|---:|---:|---:|
+| RTX 3060 12 GB, `groupwise-int`, host, automatic (2) | 1.68 → 1.55 s | 40.48 → 40.39 s | 102.2 → 101.3 | 81.2 → 81.5 |
+| RTX 3060 12 GB, `groupwise-int`, disk, automatic | 2.10 → 1.70 s | 40.89 → 41.01 s | 46.9 → 46.9 | 31.1 → 30.1 |
+| RTX 5080 16 GB, `groupwise-int`, host, automatic (2) | 0.39 → 0.34 s | 8.79 → 8.71 s | 336.8 → 333.1 | 239.7 → 238.1 |
+| RTX 5080 16 GB, `groupwise-int`, host, 3 GiB (2) | 0.53 → 0.35 s | 9.46 → 8.68 s | 194.8 → 190.9 | 145.2 → 164.7 |
+| RTX 5080 16 GB, `groupwise-int`, disk, 3 GiB (2) | 0.85 → 0.52 s | 11.89 → 8.91 s | 94.7 → 95.1 | 71.6 → 85.5 |
+| RTX 5080 16 GB, NVFP4, host, automatic (2) | 0.34 → 0.26 s | 7.90 → 7.37 s | 293.6 → 295.5 | 209.2 → 212.2 |
+| RTX 5080 16 GB, NVFP4, host, 3 GiB (2) | 0.53 → 0.33 s | 9.04 → 7.33 s | 147.2 → 149.1 | 111.5 → 136.1 |
+| RTX 5080 16 GB, NVFP4, disk, 3 GiB (2) | 0.85 → 0.53 s | 11.82 → 7.66 s | 81.6 → 82.9 | 57.3 → 72.3 |
+
+Rows marked (2) are the mean of two runs, the others one run. Without drafts and with the automatic
+cache, two runs each: 0.36 → 0.32 s and 8.24 → 8.18 s on the RTX 5080, 1.60 → 1.49 s and
+38.00 → 37.90 s on the RTX 3060, decode within 1%. An RTX 3070 with 8 GB, limited to 210 of its 220 W
+and therefore not in the table, two runs each: 1.88 → 1.49 s and 35.11 → 29.04 s with host experts,
+3.29 → 2.34 s and 50.26 → 36.28 s with a drive's, decode 0 to 1% slower. Every answer has the same
+token ids with both steps; so do, on the RTX 5080, the log probabilities of prompts of 9,000 to 40,000
+tokens, of a chat's second turn and of prompts with three images.
+
+The gain is that of the transfer: it is largest where the expert cache is small, the bus is slow or
+the experts come from a drive, and small where the GPU's own arithmetic takes most of the step (the
+RTX 3060) or most experts are on the card already. The longer rows of a wide step take 96 MiB; between
+prompts the automatic expert cache holds them, and decode with it stays within 1.5%. With 3 GiB of
+cache the 128 tokens after a prompt of 4,501 came at 178.2 tok/s against 184.9 (`groupwise-int`, host),
+27 ms more after a first token that came 180 ms earlier.
+
+An explicit cache size kept less than it said during long prompts: the memory that free KV pages had
+lent came back out of the expert cache, although it lay free. The cache now stays whole, which is the
+decode gain after 69,931 tokens in the rows with 3 GiB: with steps of 4,096 it alone gives 167.8 and
+135.7 tok/s with host experts.
+
+A prompt that ends fewer than 32 tokens behind a whole piece reads them in a step of its own, as
+before. An edited turn resumes from the same snapshots of the history. Where the longer rows would
+cost the expert cache a bank of a whole layer, or push the context asked for off the card, the engine
+keeps 4,096. A cancelled request waits for the end of a step. The engine aims at six seconds a step
+from the times of the steps before; on the RTX 3060, whose steps grow slower along a prompt, the
+longest of the 69,931 tokens took 9.9 s; its steps of 4,096 take 2.2 s on average.
+
+### Short prompts with host experts
+
+A prompt step of up to 64 tokens runs as a decode call of that many requests where the CPU computes a
+share of the misses. Before, it did so up to 46 tokens, and a longer one copied every miss.
+Qwen3.6-35B-A3B (`groupwise-int`) on an RTX 3090 (370 W, PCIe 4.0 x16) with a Threadripper PRO 3955WX,
+`--expert-residency host --expert-cache-mib 3072`, one request, medians of four texts, December 27,
+2026; first token in ms, release 2026-12-26.21 → now:
+
+| New tokens | 16 | 32 | 48 | 64 | 96 |
+|---|---:|---:|---:|---:|---:|
+| Alone | 82 → 77 | 119 → 114 | 263 → 155 | 288 → 186 | 361 → 369 |
+| After 3,000 cached | 71 → 68 | 128 → 127 | 280 → 160 | 340 → 348 | 335 → 338 |
+
+With disk experts a step of 47 to 64 tokens keeps copying every miss: shared, 48 tokens took 484 ms
+instead of 437 there and 64 took 561 instead of 476.
 
 ### Up to 64 requests with host experts
 

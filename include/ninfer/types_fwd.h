@@ -47,6 +47,7 @@ struct StartupObserver;
 // ninfer/engine_options.h
 struct KvCapacityPolicy;
 struct KvHostTier;
+struct KvRecallOptions;
 struct SpeculativeOptions;
 enum class DiagnosticLevel : std::uint8_t;
 struct Diagnostic;
@@ -177,6 +178,7 @@ struct SlotSaveResult;
 struct SlotRestoreResult;
 class SlotSessionMismatch;
 enum class RopeScalingType : std::uint8_t;
+enum class ModelIo : std::uint8_t;
 struct RopeScalingSummary;
 struct LoadSummary;
 

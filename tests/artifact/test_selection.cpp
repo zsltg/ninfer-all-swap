@@ -5,6 +5,7 @@
 
 #include "artifact/selection.h"
 
+#include "artifact/formats.h"
 #include "artifact/schema.h"
 #include "core/qtype.h"
 #include "core/weight.h"
@@ -214,6 +215,51 @@ void trellis_tiles() {
             "1.75 bits take pairs of tiles");
     require(refused([] { (void)stored(QType::STQ4_ROW_BF16, QuantLayout::RowScale, {48, 32}); }),
             "STQ weights are only in trellis tiles");
+}
+
+void code_rows() {
+    // Five rows of two trellises at 1.25 bits: 2 x 90 bytes, then an FP16 scale a row on the next
+    // 256-byte boundary.
+    const auto whole = stored(QType::TCQ1_25_ROW_FP16, QuantLayout::CodeRows, {5, 1152});
+    require(whole.code_bytes_per_row == 180 && whole.scale_offset == 1024 &&
+                whole.bytes == 1024 + 10,
+            "code rows, then their scales");
+    // An expert's rows start anywhere, unlike an STQ expert's.
+    const ObjectSelection rows{.rows = {{0, 1}, {3, 5}}, .columns = {{0, 1152}}};
+    const auto piece = selected_geometry(whole, rows);
+    require(piece.shape == std::vector<std::uint64_t>({3, 1152}) &&
+                piece.layout == QuantLayout::CodeRows && piece.scale_offset == 768,
+            "a piece of code rows is in code rows");
+    const auto runs = selected_runs(whole, rows);
+    const std::vector<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>> expected{
+        {0, 0, 180}, {540, 180, 360}, {1024, 768, 2}, {1030, 770, 4}};
+    require(runs.size() == expected.size(), "codes and scales gather in one run a range");
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+        require(std::tuple(runs[i].source, runs[i].destination, runs[i].bytes) == expected[i],
+                "a run of code rows or their scales");
+    }
+    // Centroid codes have a scale per group: 5 bits with one per 64, 4 and 3 bits with one per 128.
+    require(stored(QType::NF5_G64_FP16, QuantLayout::CodeRows, {2, 128}).scale_bytes_per_row == 4 &&
+                stored(QType::NF4_G128_FP16, QuantLayout::CodeRows, {2, 128}).code_bytes_per_row ==
+                    64 &&
+                stored(QType::NF3_G128_FP16, QuantLayout::CodeRows, {2, 128}).code_bytes_per_row ==
+                    48,
+            "a scale per group of centroid codes");
+    const auto refused = [](const auto& call) {
+        try {
+            call();
+        } catch (const std::exception&) { return true; }
+        return false;
+    };
+    require(
+        refused([&] { (void)selected_geometry(whole, {.rows = {{0, 5}}, .columns = {{0, 576}}}); }),
+        "the rotation of the input leaves no columns to divide");
+    require(refused([] { (void)stored(QType::TCQ2_ROW_FP16, QuantLayout::CodeRows, {1, 640}); }),
+            "part of a trellis is refused");
+    require(refused([] { (void)stored(QType::NF5_G64_FP16, QuantLayout::CodeRows, {1, 96}); }),
+            "part of a group is refused");
+    require(refused([] { (void)stored(QType::TCQ2_ROW_FP16, QuantLayout::RowScale, {1, 576}); }),
+            "code rows are only in their layout");
 }
 
 void coded_bf16_rows() {
@@ -472,15 +518,44 @@ void refusals() {
     require(refused, "a rebased FP32 piece is refused");
 }
 
+// An STQ width's name is its bits: a stored format of every width is read as that width.
+void stq_names() {
+    int widths = 0;
+    for (int rate = 16; rate <= 128; rate += 2, ++widths) {
+        const QType format = stq_format(rate);
+        require(stq_rate(format) == rate, "an STQ format has the width it was made of");
+        require(parse_format(format_name(format)) == format, "an STQ format has a name of its own");
+    }
+    require(widths == 57, "every eighth of a bit from 1 to 8 bits");
+    require(parse_format("stq1_row_bf16") == stq_format(16) &&
+                parse_format("stq1_125_row_bf16") == stq_format(18) &&
+                parse_format("stq2_375_row_bf16") == stq_format(38) &&
+                parse_format("stq5_row_bf16") == QType::STQ5_ROW_BF16 &&
+                parse_format("stq7_5_row_bf16") == stq_format(120),
+            "a name spells the bits");
+    for (const char* name : {"stq0_875_row_bf16", "stq2_3_row_bf16", "stq2_50_row_bf16",
+                             "stq8_125_row_bf16", "stq9_row_bf16", "stq_row_bf16"}) {
+        bool refused = false;
+        try {
+            (void)parse_format(name);
+        } catch (const ArtifactError&) { refused = true; }
+        require(refused, "a name of no width is refused");
+    }
+    require(stq_rate(QType(int(QType::STQ_ROW_BF16) + 17)) == 0 && !is_stq(QType::BF16),
+            "an odd rate is no format");
+}
+
 } // namespace
 
 int main() {
     try {
+        stq_names();
         contiguous_matrix();
         vector_object();
         ggml_blocks();
         column_tiles();
         trellis_tiles();
+        code_rows();
         coded_bf16_rows();
         row_split_layouts();
         fp8_layouts();

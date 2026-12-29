@@ -13,6 +13,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <iostream>
@@ -28,7 +29,7 @@ namespace {
 using namespace ninfer::models::qwen3_5::frontend;
 using namespace ninfer::models::hy4_flash;
 
-void require(bool cond, const char* msg) {
+void require(bool cond, const std::string& msg) {
     if (!cond) { throw std::runtime_error(msg); }
 }
 
@@ -356,13 +357,66 @@ void test_engram_hasher() {
     require(ids == inc && valid == inc_v, "incremental vs batch EngramHasher mismatch");
 }
 
+// A sequence that starts, or goes on from a stored state of `base` tokens, and reads `more` ids can
+// go back to any position since: its history there is that of a sequence that read no further.
+void test_engram_ledger() {
+    constexpr std::uint32_t kKeep = 3;
+    const auto history_at         = [](std::uint32_t position) {
+        EngramHasher::History h;
+        for (std::uint32_t i = 0; i < position; ++i) { h.push(std::int32_t(1000 + i), kKeep); }
+        return h;
+    };
+    for (const std::uint32_t base : {0U, 1U, 2U, 3U, 40U}) {
+        for (const std::uint32_t more : {0U, 1U, 2U, 3U, 4U, 9U}) {
+            for (std::uint32_t back = 0; back <= more; ++back) {
+                EngramHasher::Ledger ledger;
+                ledger.start(base, history_at(base));
+                for (std::uint32_t i = 0; i < more; ++i) {
+                    ledger.ids.push_back(std::int32_t(1000 + base + i));
+                }
+                const auto got      = ledger.rewind(base + more - back, kKeep);
+                const auto expected = history_at(base + more - back);
+                require(got.count == expected.count &&
+                            std::equal(got.ids, got.ids + got.count, expected.ids) &&
+                            ledger.ids.size() == more - back,
+                        "a rewound ledger gives another history");
+            }
+        }
+    }
+    EngramHasher::Ledger ledger;
+    ledger.start(5, history_at(5));
+    bool refused = false;
+    try {
+        (void)ledger.rewind(4, kKeep);
+    } catch (const std::logic_error&) { refused = true; }
+    require(refused, "a rewind past a stored state's position was not refused");
+}
+
+// The output of a prompt without a chat template: every token is content, the reasoning too. The
+// release's tokenizer does not mark the reasoning markers as special, so they keep their text.
+void test_plain_text() {
+    const auto frontend = hy4_frontend();
+    auto session        = frontend.make_output_session(frontend.prepare_tokens({'H', 'i'}), {},
+                                                       ninfer::OutputOptions{.plain_text = true});
+    std::string text;
+    for (const ninfer::TokenId token : tokens_of("plan" + std::string(kHy4ThinkClose) + "OK")) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+            text += delta.channel == ninfer::OutputChannel::Content ? delta.text : "!";
+        }
+    }
+    require(text == "plan" + std::string(kHy4ThinkClose) + "OK", "plain text: [" + text + "]");
+}
+
 } // namespace
 
 int main() {
     try {
         test_hy4_tool_decoder();
         test_hy4_grammars();
+        test_plain_text();
         test_engram_hasher();
+        test_engram_ledger();
         std::cout << "hy4_flash_frontend_test: PASS\n";
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";

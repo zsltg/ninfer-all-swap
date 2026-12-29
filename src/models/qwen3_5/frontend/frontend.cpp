@@ -1139,7 +1139,8 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
     }
     if (architecture == Architecture::Inkling2) {
         // Inkling 2's generation_config.json (temperature 1.0, no truncation), thinking or not,
-        // with top_k held at the 64 candidates the sampler keeps.
+        // with top_k held at the 64 candidates the sampler keeps. A model of its architecture may
+        // name its own (artifact_sampling).
         sampling.thinking      = {.temperature       = 1.0F,
                                   .top_k             = kSamplingTopKCap,
                                   .top_p             = 1.0F,
@@ -1210,6 +1211,32 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
     return with_post_thinking(sampling);
 }
 
+namespace {
+
+// `sampling` with the temperature and top-p of the artifact's generation_config.json where it names
+// them: Neutrino-2, an Inkling 2 by its architecture, recommends 0.6 and 0.95.
+ModelSamplingDefaults artifact_sampling(ModelSamplingDefaults sampling,
+                                        const FrontendResources& resources) {
+    const Json config =
+        parse_resource_json(resources.generation_config_json, "generation_config.json");
+    const auto value = [&](const char* name, float fallback, float least, float most) {
+        if (!config.contains(name) || config.at(name).is_null()) { return fallback; }
+        const Json& stated = config.at(name);
+        const float out    = stated.is_number() ? stated.get<float>() : -1.0F;
+        if (!(out >= least && out <= most)) {
+            throw std::invalid_argument(std::string("generation_config.json: ") + name +
+                                        " outside its range");
+        }
+        return out;
+    };
+    sampling.thinking.temperature = value("temperature", sampling.thinking.temperature, 0.0F, 2.0F);
+    sampling.thinking.top_p       = value("top_p", sampling.thinking.top_p, 1e-6F, 1.0F);
+    sampling.non_thinking         = sampling.thinking;
+    return with_post_thinking(sampling);
+}
+
+} // namespace
+
 class Frontend::Impl {
 public:
     Impl(const FrontendResources& resources, FrontendOptions options)
@@ -1272,10 +1299,21 @@ public:
         } else if (gemma_media) {
             fi::GemmaMediaOptions& g = processor.gemma.emplace(gemma_media_options(resources));
             g.max_tokens   = fi::gemma_budget_at_most(options.vision_max_merged_tokens);
+            // At auto detail an image fills its budget: --vision-min-merged takes the next one up.
+            for (const std::uint32_t budget : fi::kGemmaSoftTokenBudgets) {
+                if (g.image_tokens >= options.vision_min_merged_tokens) { break; }
+                g.image_tokens = std::max(g.image_tokens, budget);
+            }
             g.image_tokens = std::min(g.image_tokens, g.max_tokens);
             g.video_tokens = std::min(g.video_tokens, g.max_tokens);
         } else {
             fi::bound_merged_tokens(processor, options.vision_max_merged_tokens);
+        }
+        if (!gemma_media) {
+            processor.image_least_tokens =
+                options.vision_max_merged_tokens == 0
+                    ? options.vision_min_merged_tokens
+                    : std::min(options.vision_min_merged_tokens, options.vision_max_merged_tokens);
         }
         if (options.vision_adaptive_video && vision_enabled &&
             (options.architecture == Architecture::Qwen4Exp ||
@@ -1356,6 +1394,9 @@ public:
             }
         }
         sampling = default_sampling(options.architecture);
+        if (options.architecture == Architecture::Inkling2) {
+            sampling = artifact_sampling(sampling, resources);
+        }
         for (const int token : tokenizer->default_stop_token_ids()) {
             if (!tokenizer->is_valid_token(token)) {
                 throw std::invalid_argument(
@@ -2383,8 +2424,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     if (structured.kind != StructuredOutputKind::None || strict_tools) {
         if (structured.kind != StructuredOutputKind::None &&
             (!caller_stop.token_ids.empty() || !caller_stop.strings.empty() ||
-             !caller_stop.include_model_defaults || output.raw || output.preserve_special_tokens ||
-             caller_stop.publish_stop_token)) {
+             !caller_stop.include_model_defaults || output.raw || output.plain_text ||
+             output.preserve_special_tokens || caller_stop.publish_stop_token)) {
             throw std::invalid_argument(
                 "structured output requires default stops and decoded text output");
         }
@@ -2393,7 +2434,18 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
             envelope.reasoning_close  = impl_->hy4 ? fi::kHy4ThinkClose : kThinkClose;
             envelope.reasoning_format = fi::open_reasoning_format(envelope.reasoning_close, {});
         }
-        if (impl_->inkling) {
+        if (impl_->inkling && impl_->inkling->in_text(prompt.data_->token_ids)) {
+            // The prompt has opened the text block: the response starts at once, or a turn of
+            // calls beside tools.
+            if (tools) {
+                envelope.response_alternative_format = fi::inkling_calls_turn_format(*tools);
+            }
+        } else if (impl_->muse &&
+                   impl_->muse->in_answer(prompt.data_->token_ids, *impl_->tokenizer)) {
+            if (tools) {
+                envelope.response_alternative_format = fi::muse_calls_turn_format(*tools);
+            }
+        } else if (impl_->inkling) {
             // Inkling writes its blocks' headers and any thinking blocks before a text block's
             // opener, then the response; beside tools, call blocks before it or a turn of calls
             // instead of it.

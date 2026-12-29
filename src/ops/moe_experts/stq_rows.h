@@ -13,7 +13,12 @@
 //
 // in FP32, factor = int8_scale(width of e) / sqrt(K) * code_scale: the arithmetic and the bits of
 // ops::detail::orbit_linear on that expert. The sum is an integer, so a pair's row does not depend
-// on the call's other pairs or on the route. Other pairs' rows of out are left as they are.
+// on the call's other pairs or on the route. Other pairs' rows of out are left as they are. The
+// call says whether out holds that value or a function of it in BF16 (StqRowsOut).
+//
+// Every width of the format runs. 1.5, 1.75, 2, 2.5, 3, 4 and 5 bits have decoders of their own;
+// the others, and all experts of a layer that has one of them, share a slower decoder that takes
+// the width from the call.
 //
 // Three routes, whose kernels decode the weights as they multiply:
 //  - simt (every card): a block a (16 rows, expert), four pairs at a time, each decoding the rows.
@@ -35,12 +40,22 @@
 #include <cstdint>
 #include <span>
 
+namespace orbitquant::stq::cuda {
+struct AnyWidth;
+} // namespace orbitquant::stq::cuda
+
 namespace ninfer::ops {
 
 inline constexpr int kStqRowsMmaPairs  = 1024;
 inline constexpr int kStqRowsWidePairs = 2048;
+// One matrix fills every block of 64 columns but the last, so its calls leave simt early.
+inline constexpr int kStqMatrixSimtColumns = 8;
 
 enum class StqRowsRoute : std::uint8_t { Simt, Wide, Mma };
+
+// What a product's value becomes in its output: itself in FP32, rounded to BF16, or clamped_relu2
+// of it (ops/common/clamped_relu2.h) rounded to BF16.
+enum class StqRowsOut : std::uint8_t { Fp32, Bf16, ClampedRelu2 };
 
 // The route a call of `pairs` pairs takes on the current device.
 [[nodiscard]] StqRowsRoute stq_rows_route(int pairs);
@@ -57,16 +72,27 @@ public:
         return static_cast<const std::uint8_t*>(table_.p);
     }
 
+    // Whether every width has a decoder of its own (orbitquant::stq::has_own_code).
+    [[nodiscard]] bool own_code() const noexcept { return own_code_; }
+
+    // Every expert's decoder constants, where the widths differ and one has no decoder of its own.
+    [[nodiscard]] const orbitquant::stq::cuda::AnyWidth* any() const noexcept {
+        return static_cast<const orbitquant::stq::cuda::AnyWidth*>(any_.p);
+    }
+
 private:
-    int width_ = 0;
-    DeviceBuffer table_;
+    int width_     = 0;
+    bool own_code_ = true;
+    DeviceBuffer table_, any_;
 };
 
-// The experts' matrices by expert: the tiles (4-byte aligned) and the BF16 norms of the rows.
+// The experts' matrices by expert: the tiles (4-byte aligned) and the BF16 norms of the rows, as
+// addresses or, with `offsets`, as the bytes from the expert's tiles to its norms.
 struct StqExpertBank {
     const void* const* tiles      = nullptr;
     const void* const* norms      = nullptr;
     const StqExpertWidths* widths = nullptr;
+    bool offsets                  = false;
 };
 
 // The input columns of a call in the experts' basis.
@@ -86,9 +112,18 @@ struct StqExpertInput {
                                               const RpbhInput& basis, void* workspace,
                                               cudaStream_t stream);
 
-// `rows` rows an expert over k values, both whole tiles.
+// `rows` rows an expert over k values, both whole tiles. A routing of `active` alone gives the
+// expert of each of max_active == pairs pairs, -1 for none: no grouping, for pairs of which no two
+// share an expert.
 void stq_expert_rows(const StqExpertBank& bank, int rows, int k, const RpbhInput& basis,
                      const gguf::MoeRouting& routing, int max_active, int pairs,
-                     const StqExpertInput& x, int x_div, float* out, cudaStream_t stream);
+                     const StqExpertInput& x, int x_div, void* out, StqRowsOut form,
+                     cudaStream_t stream);
+
+// The rows of one matrix of any STQ width for `columns` columns of its basis, out [columns][w.n]
+// BF16 or FP32: the kernels above with the matrix as the only expert. ops::detail::orbit_linear
+// calls it for the widths that the library's own product does not take.
+void stq_matrix_rows(const Weight& w, const StqExpertInput& x, int columns, void* out, bool bf16,
+                     cudaStream_t stream);
 
 } // namespace ninfer::ops

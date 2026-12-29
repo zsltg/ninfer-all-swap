@@ -272,15 +272,16 @@ dense products of more than 64 columns.
   banks keep the vector kernels and `q8_1`, which `--nvfp4-w4a8-int` selects for device banks too.
   This form belongs to the Flash-Next expert kernels; Inkling 2's NVFP4 experts and Edge0's latent
   ones keep their vector kernels ([measurements](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#an-nvfp4-checkpoint)).
-- **Routed experts in decode and verification calls of 9 to 64 columns** (DeepSeek-V4.1, and Gemma
-  4, Flint and Inkling 2 host or disk experts the device cache does not hold entirely, serving more
-  than eight requests or verifying more than eight draft rows) take the vector kernel, two of an
+- **Routed experts in calls of 9 to 64 columns** (DeepSeek-V4.1, and Gemma 4, Flint, Inkling 2 and
+  Hy4-Flash host or disk experts the device cache does not hold entirely: rounds of more than eight requests,
+  verifications of more than eight draft rows, and short prompts where the CPU computes a share of
+  the layer's misses from RAM) take the vector kernel, two of an
   expert's columns a pass (`gguf::moe_columns`; the Flash-Next family's vector pairs too): few of
   such a call's pairs share an expert, and over eight pairs of formats and shapes on an RTX 3090,
   4090 and 5090 a product at two columns took a median of 0 to 2% longer than at its best number, at
-  eight 10 to 49%. Gemma 4, Flint and Inkling 2 take that kernel whenever the CPU computes a share
+  eight 10 to 49%. Gemma 4, Flint, Inkling 2 and Hy4-Flash take that kernel whenever the CPU computes a share
   of the layer's misses (the default; `--expert-dma-share 1` turns the share off). DeepSeek-V4.1,
-  and the others without that share, take it where it is no slower than the matrix kernel: a route
+  and Gemma 4, Flint and Inkling 2 without that share, take it where it is no slower than the matrix kernel: a route
   table fitted on an RTX 3090 at eight columns a pass (`gguf::moe_vector_call_pays`) gives the
   vector kernel's time over the matrix kernel's for the format, the expert shape, the call's pairs
   and the layer's experts, and the call takes the vector kernels when the gate-and-up and down
@@ -290,12 +291,12 @@ dense products of more than 64 columns.
   kernels leaves part of its misses to the CPU share, also one that routes to half the layer's
   experts or more (a round of many requests), and copies the rest into the layer's bank without
   bringing in the next layer's bank; a call on the matrix kernel copies every miss and, when it
-  routes half the experts or more, then brings in the next layer's whole bank. Gemma 4, Flint and
-  Inkling 2 device experts, and host or disk experts a cache holds entirely, take the matrix kernel
+  routes half the experts or more, then brings in the next layer's whole bank. Gemma 4, Flint,
+  Inkling 2 and Hy4-Flash device experts, and host or disk experts a cache holds entirely, take the matrix kernel
   past eight columns: on an A40 the vector kernels' rounds of 16 to 64 requests ran up to a quarter
   slower there end to end, against the table's operator times. Calls that take the vector kernels
   round differently from the device experts' matrix kernel; host and disk experts give the same
-  bits.
+  bits, prompt steps of 9 to 64 tokens excepted, which stay on the matrix kernel with disk experts.
   With a 4 GiB cache on an A40, 64 requests decode Gemma 4 26B at 528.9 tok/s, Flint at 238.6 and
   Inkling 2 at 211.5, against 167.8-181.5 and 79.4-81.5 on either kernel and 78.7 on the vector
   kernels before wide calls had the CPU share ([host experts at up to 64
@@ -362,8 +363,8 @@ official artifact was scored with (EvalScope, temperature 1.0, one sampled run e
 The GSQ-RCO card reports 100 on AIME 2025 and 89.39 on GPQA-Diamond with its own protocol (BF16:
 100 and 89.90). One run of GPQA-Diamond's 198 questions varies by about two points.
 
-For GSQ-RCO IQ3_S, compare [eight GPUs with INT8 KV](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-27b)
-or [draft settings on GeForce](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-iq3_s-draft-settings).
+For GSQ-RCO IQ3_S, compare [eight GPUs with INT8 KV](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen38-27b)
+or [draft settings on GeForce](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen38-iq3_s-draft-settings).
 The [paired IQ3_S and official weights test](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#qwen38-27b-gsq-rco-iq3_s)
 uses `rk8v4`, one request and the reference client.
 

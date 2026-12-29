@@ -240,6 +240,23 @@ int main() {
         failures += check(rejected, "server accepted an invalid --draft-confidence");
     }
     {
+        // Neutrino-2's EAGLE-3 head takes the floor of its drafts' probabilities.
+        const auto eagle3 =
+            parse({"ninfer-serve", "model.ninfer", "--spec", "eagle3", "--draft-min-p", "0.4"})
+                .speculative;
+        failures += check(eagle3.backend == ninfer::SpeculativeBackend::Eagle3 &&
+                              eagle3.draft_tokens == 0 && eagle3.draft_min_p == 0.4F,
+                          "server did not preserve --spec eagle3");
+    }
+    {
+        // Hy4-Flash's DFly2 draft model: its block and its confidence head's floor.
+        const auto dfly2 = parse({"ninfer-serve", "model.ninfer", "--spec", "dfly2",
+                                  "--draft-confidence", "0.65"}).speculative;
+        failures += check(dfly2.backend == ninfer::SpeculativeBackend::DFly2 &&
+                              dfly2.draft_tokens == 0 && dfly2.draft_confidence == 0.65F,
+                          "server did not preserve --spec dfly2");
+    }
+    {
         // Inkling 2's DSpark drafter takes the floor of its drafts' probabilities.
         const auto spark = parse({"ninfer-serve", "model.ninfer", "--spec", "dspark",
                                   "--draft-tokens", "2", "--draft-min-p", "0.3"}).speculative;
@@ -343,6 +360,21 @@ int main() {
         failures += check(rejected, "server accepted an invalid embedding residency");
     }
     {
+        const auto model_io = [](const char* reads) {
+            return parse({"ninfer-serve", "model.ninfer", "--model-io", reads}).model_io;
+        };
+        bool rejected = false;
+        try {
+            (void)model_io("mmap");
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected && model_io("direct") == ninfer::ModelIo::Direct &&
+                              model_io("buffered") == ninfer::ModelIo::Buffered &&
+                              model_io("auto") == ninfer::ModelIo::Automatic &&
+                              parse({"ninfer-serve", "model.ninfer"}).model_io ==
+                                  ninfer::ModelIo::Automatic,
+                          "server did not keep how the model's files are read");
+    }
+    {
         const ninfer::KvHostTier off = parse({"ninfer-serve", "model.ninfer"}).kv_host_tier;
         const ninfer::KvHostTier mib =
             parse({"ninfer-serve", "model.ninfer", "--kv-host-mib", "6144"}).kv_host_tier;
@@ -357,6 +389,14 @@ int main() {
             (void)parse({"ninfer-serve", "model.ninfer", "--kv-host-mib", "lots"});
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "server accepted an invalid --kv-host-mib");
+        rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--kv-recall", "-1"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected && !parse({"ninfer-serve", "model.ninfer"}).kv_recall.enabled() &&
+                              parse({"ninfer-serve", "model.ninfer", "--kv-recall", "2048"})
+                                      .kv_recall.tokens == 2048,
+                          "server did not default --kv-recall off, keep it or refuse a bad one");
     }
     failures += check(!parse({"ninfer-serve", "model.ninfer", "--expert-residency", "host"})
                                .hybrid_experts.dma_share.has_value(),
@@ -1258,6 +1298,11 @@ int main() {
                           disk.context_cache.disk_kv_capacity_bytes == (3ULL << 30U) &&
                           disk.context_cache.disk_kv_restore,
                       "disk tier options did not reach serving options");
+    failures += check(disk.context_cache.disk_kv_write &&
+                          !parse({"ninfer-serve", "model.ninfer", "--disk-kv-path", "/tmp/l3",
+                                  "--disk-kv-restore", "--no-disk-kv-write"})
+                               .context_cache.disk_kv_write,
+                      "--no-disk-kv-write did not reach serving options");
     failures += check(parse({"ninfer-serve", "model.ninfer", "--disk-kv-path", "/tmp/l3",
                              "--disk-kv-directstorage"})
                           .context_cache.disk_kv_directstorage,
@@ -1284,6 +1329,8 @@ int main() {
              {"--release-diverged-checkpoints", "--no-prefix-reuse"},
              {"--chat-template", ""},
              {"--disk-kv-restore"},
+             {"--no-disk-kv-write"},
+             {"--disk-kv-path", "/tmp/l3", "--no-disk-kv-write"},
              {"--disk-kv-directstorage"},
              {"--disk-kv-gib", "8"},
              {"--disk-kv-path", "/tmp/l3", "--disk-kv-gib", "0"},
@@ -1917,6 +1964,7 @@ int main() {
                                         "--kv-headroom-mib",
                                         "--kv-host-mib",
                                         "--kv-lease-growth",
+                                        "--kv-recall",
                                         "--lenient-assistant-history",
                                         "--lenient-image-detail",
                                         "--lm-head-draft",
@@ -1944,6 +1992,7 @@ int main() {
                                         "--min-p",
                                         "--memory-plan",
                                         "--mlp-a8-decode",
+                                        "--model-io",
                                         "--mtp-attention-window",
                                         "--model-id",
                                         "--mtp-experts-q4",
@@ -2010,6 +2059,7 @@ int main() {
                                         "--vision-cpu",
                                         "--vision-adaptive-video",
                                         "--vision-max-merged",
+                                        "--vision-min-merged",
                                         "--vision-offload",
                                         "--vision-residency",
                                         "--vram-headroom-mib",
@@ -2235,6 +2285,11 @@ int main() {
                           "adaptive video must be explicit opt-in");
         failures += check(overlay.vision_max_merged_tokens == 12288U,
                           "--vision-max-merged did not set the merged-token budget");
+        const ServeOptions enlarging =
+            parse({"ninfer-serve", "model.ninfer", "--vision", "--vision-min-merged", "1024"});
+        failures += check(make_engine_options(enlarging).vision_min_merged_tokens == 1024U &&
+                              make_engine_options(overlay).vision_min_merged_tokens == 0U,
+                          "--vision-min-merged did not set the least merged tokens");
         const ServeOptions resident = parse({"ninfer-serve", "model.ninfer", "--vision"});
         failures += check(resident.vision_residency == ninfer::VisionResidency::Auto,
                           "vision residency does not default to auto");

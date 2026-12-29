@@ -7,9 +7,9 @@ or its expert-pruned
 [Coder build](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF) (192
 of the 384 experts a block), with the Engram table GGUF (IQ4_NL) and the vision tower (the
 repository's BF16 mmproj). It is its own
-model family next to Qwen3.5, Flash-Next, Gemma 4 and Flint: its own executor
-(`src/models/deepseek_v41`) and Engine core
-(`src/runtime/engine/deepseek_v41_core`), sharing the Qwen3.5 frontend for tokenization, chat
+model family next to Qwen3.5, Flash-Next, Gemma 4 and Flint, with its own executor
+(`src/models/deepseek_v41`). It shares the Engine core of several families
+(`src/runtime/engine/sequence_core`), and the Qwen3.5 frontend for tokenization, chat
 templates, output parsing and the serving protocols in a DeepSeek dialect. `--loop-adapter`
 attaches a loop adapter, which runs blocks 24-35 two or three times a token
 ([Looped DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41)).
@@ -91,7 +91,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash
 - **Speculative decoding with the DSpark drafter.** An artifact converted with the release's drafter
   (the `dspark` component, from beamster's STQ pack as in the published artifact, or from Unsloth's
   GGUF, [below](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-dspark-drafter)) drafts with `--spec dspark`: up to 5 tokens a round
-  (`--draft-tokens`, 1 to 5; up to three for each of two requests that decode together), kept while
+  (`--draft-tokens`, 1 to 5; two requests that decode together divide six drafts), kept while
   the drafter's confidence is at least `--draft-confidence`, verified by the target in one pass of
   decode rows. Its tokens and log probabilities are plain decoding's. Without `--spec` such an
   artifact drafts with it for one request, and with host experts, or disk experts on a card of
@@ -99,7 +99,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash
   ([measurements](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#drafting-by-default)).
 - **Speculative decoding by context lookup.** Without `--spec`, `--lookup-ngram N` proposes what
   followed the last N tokens' earlier occurrence in the sequence (up to `--lookup-draft-tokens`, at
-  most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)): the occurrence the sequence was already copying while it still matches,
+  most 7; by default 3 of a copy, 7 while a single request's copies are accepted whole, and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)): the occurrence the sequence was already copying while it still matches,
   for 64 tokens past an edit the nearest occurrence of its last four tokens within 64 positions of
   that copy, else the newest, and the target verifies the proposal in one pass of decode rows; the
   output is the one plain decoding gives.
@@ -616,13 +616,13 @@ cache and its rounds):
   one for the model's experts a block: the release's, recorded on summaries of four corpora and on
   chat, code and reasoning requests, or the [Coder build's](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#coder-build), recorded on 48 coding,
   agent and reasoning requests).
-- **CPU share.** With host experts, CPU threads compute a share of a decode or verification
-  call's misses from the pinned copy while the GPU copies and runs the rest
-  ([below](#the-cpu-share)). Prompt chunks and spans copy every miss.
+- **CPU share.** With host experts, CPU threads compute a share of the misses of a decode or
+  verification call, or of a prompt step of up to 64 tokens, from the pinned copy while the GPU copies
+  and runs the rest ([below](#the-cpu-share)). Longer prompt chunks and spans copy every miss.
 
 ## The CPU share
 
-A decode or verification call of up to eight tokens, or one of 9 to 64 tokens whose
+A call of up to eight tokens, or one of 9 to 64 tokens (decode, verification or, with host experts, a short prompt) whose
 experts take the vector kernels ([GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)), leaves
 part of its missing experts to CPU threads, which compute them from
 the stored blocks while the GPU copies and runs the rest; the GPU then adds the CPU's sums to its
@@ -648,7 +648,9 @@ own:
   with three quarters of them and 17.2 with half. So `auto` copies every miss of disk experts; a
   share below `1` still gives the CPU its part.
 
-A call on the matrix kernel and every prompt chunk copy every miss.
+A call on the matrix kernel and every prompt chunk of more than 64 tokens copy every miss. On an RTX
+3090 the first token after a prompt of 32 tokens came after 544 instead of 809 ms with shared misses
+([short prompts](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#short-prompts-with-experts-in-ram)).
 
 ## The Engram table
 

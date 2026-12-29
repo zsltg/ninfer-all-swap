@@ -4,7 +4,7 @@
 // Each sequence owns an F16 KV latent ring (`kv_lora + qk_rope`) per sliding-window block,
 // an F16 full KV latent cache + compressed k-pool indexer cache (`[max_ctx/kpool][128]` F16)
 // + kpool-slot FP32 tail per sparse block, and an EngramHasher::History. Supports 1..64
-// sequences, prompt chunks up to 2048 tokens, CUDA graphs for device-resident decode,
+// sequences, prompt chunks up to 2048 tokens, CUDA graphs for decode and verification,
 // host/disk expert delivery with CPU share, expert parallelism (--tensor-parallel),
 // context-lookup verification/commit, checkpoints, and host context images.
 
@@ -19,6 +19,7 @@
 #include "models/qwen4_exp/ngram_table.h"
 #include "models/score_rows.h"
 #include "ninfer/model_enums.h"
+#include "ninfer/ops/sampling.h"
 
 #include <cuda_runtime.h>
 
@@ -45,7 +46,15 @@ struct ExecutorOptions {
     std::uint32_t prefill_chunk = 2048;
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
+    // Drafts a round of the draft model and of a context lookup at most: a verification takes the
+    // wider of the two per sequence.
     std::uint32_t draft_tokens  = 0;
+    std::uint32_t lookup_tokens = 0;
+    // Rows of a round that several sequences share, anchors included (0: none is planned).
+    std::uint32_t shared_rows   = 0;
+    bool dfly2                  = false; // draft() with the model's draft model (Model::dfly2)
+    // --gumbel-sampling: draft() may take samplers, whose keyed draws then choose the drafts.
+    bool sampled_drafts         = false;
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
     // sparse layers' latent and pool rows (0: none; --kv-page-budget).
     std::uint64_t kv_page_budget_bytes = 0;
@@ -53,12 +62,16 @@ struct ExecutorOptions {
     std::optional<std::uint64_t> expert_cache_bytes;
     std::optional<ExpertRouteCounts> expert_profile;
     std::optional<float> expert_dma_share;
+    // Host or disk experts on several devices: each one's share of every block's experts. Empty: by
+    // the memory for its cache and its bus speed.
+    std::vector<double> expert_split;
     std::uint32_t expert_cpu_threads = 0;
     float expert_route_bias          = 0.0F;
     bool expert_route_bias_prompts   = false;
     ExpertDiskReads expert_disk{};
     std::optional<qwen4_exp::NgramTableLayout> engram_table;
     QType engram_format = QType::GGUF_Q4_0;
+    std::vector<std::uint32_t> engram_step_tables; // EngramTableSource::step_tables
     qwen4_exp::NgramReadOptions engram_read;
 };
 
@@ -70,7 +83,9 @@ struct PromptPiece {
 
 struct ExecutorMemory {
     std::uint64_t kv_bytes              = 0;
+    std::uint64_t kv_backed_bytes       = 0; // what the device backs of them: all
     std::uint64_t workspace_bytes       = 0;
+    std::uint64_t drafter_bytes         = 0; // the draft model's buffers, beside the workspace
     std::uint64_t engram_resident_bytes = 0;
     // The shared KV page pool (0 pages: none): its pages, their size, and the positions one
     // sequence holds with the whole pool.
@@ -100,7 +115,9 @@ public:
     Executor& operator=(const Executor&) = delete;
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
+    // What every device holds, and what one of them does.
     [[nodiscard]] ExecutorMemory memory() const noexcept;
+    [[nodiscard]] ExecutorMemory rank_memory(std::size_t rank) const noexcept;
     // Position 0; the shared KV page pool takes the sequence's pages back unless `keep_pages`.
     void reset(std::uint32_t sequence, bool keep_pages = false);
     // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes, runtime/engine/kv_page_pool.h).
@@ -115,12 +132,19 @@ public:
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
     void warm_up();
     void check_experts() const;
+    // After a pass that a failed read of the model's files ended (FileReadError): ends the work
+    // under way and has the next pass read its experts again. The sequences of that pass need a
+    // reset().
+    void recover();
     [[nodiscard]] ExpertDeliveryStats expert_stats() const;
     [[nodiscard]] ExpertRouteCounts expert_totals() const;
     [[nodiscard]] std::optional<NgramTableStats> engram_stats() const;
     [[nodiscard]] std::string engram_description() const;
     [[nodiscard]] std::string expert_cpu_description() const;
     [[nodiscard]] std::uint32_t prompt_step() const noexcept;
+    // Host or disk experts on several devices: the last expert of a block that each device serves,
+    // plus one, by device. Empty otherwise.
+    [[nodiscard]] std::vector<std::uint32_t> expert_ends() const;
 
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows);
@@ -138,9 +162,43 @@ public:
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;
 
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
+    // The most drafts a verification takes per sequence.
+    [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> accepted);
+
+    // The draft model (ExecutorOptions::dfly2): the drafts it proposes a round, 0 without it, and
+    // the most sequences of one draft() call.
+    static constexpr std::uint32_t kMaxDraftSequences = 8;
+    [[nodiscard]] std::uint32_t model_drafts() const noexcept;
+    // Whether draft() can run at the sequence's position: the target's last call on it kept that
+    // position's state, so it computed logits of its last token (forward() and score() without
+    // logit rows, restore(), rewind() and load_image() leave none).
+    [[nodiscard]] bool can_draft(std::uint32_t sequence) const;
+    // The first `count` drafts [sequence][count] of the block of model_drafts() that follows each
+    // sequence's newest token `tokens`, which the target has not read, and the draft model's own
+    // estimate of the chance that each is right, given those before it. Greedy, or with
+    // sampled_drafts and one of `samplers` a row that samples, drawn with the keys of the target's
+    // own draws: draft i of a sequence at position p with (seed, p + i + 1, kSamplePurposeDecode).
+    // Changes no sequence.
+    void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
+               std::uint32_t count, std::span<std::int32_t> drafts, std::span<float> confidence,
+               std::span<const ops::SamplingConfig> samplers = {});
+
+    // What draft() reads of the target at the sequence's position, on the host: its last hidden
+    // state after the last norm and, for each layer of the draft model, the positions its target
+    // layer chose and their rows [positions][kv_lora_rank + qk_rope_head_dim] in that layer's
+    // cache. For checks against a reference.
+    struct DraftState {
+        struct Layer {
+            std::vector<std::int32_t> positions;
+            std::vector<float> rows;
+        };
+        std::vector<float> hidden;
+        std::vector<Layer> layers;
+    };
+    [[nodiscard]] DraftState draft_state(std::uint32_t sequence) const;
 
     [[nodiscard]] SequenceSnapshot snapshot(std::uint32_t sequence);
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out);
@@ -163,6 +221,8 @@ public:
     [[nodiscard]] cudaStream_t head_stream() const noexcept;
 
 private:
+    void warm_up_calls();
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -5,10 +5,13 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/evictable_kv_pool.h"
+#include "core/growable_region.h"
 #include "core/kv_expert_loan.h"
+#include "core/workspace_expert_loan.h"
 #include "core/kv_loan.h"
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
+#include "core/vmm.h"
 #include "cuda_availability.h"
 
 #include <cuda_runtime.h>
@@ -329,7 +332,12 @@ int main() {
                                                 shrunk += bytes;
                                                 return bytes;
                                             }});
-            failures += expect(loan.lend(2 * unit) == 1 && grown == 1, "a loan grows the cache");
+            constexpr std::uint64_t kEverything = std::uint64_t{1} << 40U;
+            failures += expect(loan.lend(2 * unit, 1) == 1 && grown == 1 &&
+                                   loan.stats().loaned_pages == unit,
+                               "a loan takes no more pages than hold what the cache can take");
+            failures += expect(loan.lend(2 * unit, kEverything) == 2 && grown == 2,
+                               "a loan grows the cache");
             const std::uint32_t loaned = loan.stats().loaned_pages;
             failures += expect(loaned == (512 - unit) / unit * unit && pages.loaned_pages() == loaned,
                                "the loan takes every free page beyond the margin");
@@ -339,7 +347,7 @@ int main() {
             failures += expect(pages.available_pages() == 512 &&
                                    pages.unpromised_free_pages() == 512 - loaned,
                                "loaned pages stay available, not free");
-            failures += expect(loan.lend(1) == 0, "nothing is left to lend");
+            failures += expect(loan.lend(1, kEverything) == 0, "nothing is left to lend");
 
             std::optional<ninfer::DeviceKVPageReservation> small = pages.reserve(512 - loaned);
             failures += expect(small.has_value() && shrunk == 0,
@@ -364,6 +372,87 @@ int main() {
             failures += expect(arena.released_granules() == 0 && pages.loaned_pages() == 0 &&
                                    pages.unpromised_free_pages() == 512,
                                "recall_all backs every granule and returns every page");
+        }
+
+        // The memory of wide prompt steps between them: the whole granules of its ranges go to the
+        // expert cache and come back, and stay lent while the device cannot supply them.
+        {
+            ninfer::GrowableRegion region(8 * granule, {.device = device.rank(0).device});
+            failures += expect(region.map(0, 8 * granule), "the workspace is backed whole");
+            std::vector<std::uint64_t> asked;
+            std::uint64_t grown = 0;
+            ninfer::WorkspaceExpertLoan loan(region,
+                                             {{.begin = granule + 1, .end = 4 * granule},
+                                              {.begin = 5 * granule, .end = 7 * granule + 9}},
+                                             ninfer::KvExpertLoan::Cache{[&] { return ++grown; },
+                                                                         [&](std::uint64_t bytes) {
+                                                                             asked.push_back(bytes);
+                                                                             return 0;
+                                                                         }});
+            failures +=
+                expect(ninfer::WorkspaceExpertLoan::lendable_bytes(
+                           {.begin = granule + 1, .end = 4 * granule}, granule) == 2 * granule &&
+                           ninfer::WorkspaceExpertLoan::lendable_bytes(
+                               {.begin = 1, .end = 2 * granule - 1}, granule) == 0,
+                       "only whole granules of a range can be lent");
+            failures += expect(loan.take() && asked.empty(), "nothing is lent at first");
+            loan.lend(granule + 1);
+            failures +=
+                expect(region.mapped_bytes() == 6 * granule && loan.lent_bytes() == 2 * granule,
+                       "a loan frees no more than holds what the cache can take");
+            failures += expect(loan.take() && region.mapped_bytes() == 8 * granule,
+                               "a part comes back as a whole does");
+            grown = 0;
+            asked.clear();
+            loan.lend(8 * granule);
+            loan.lend(8 * granule);
+            failures +=
+                expect(loan.lent() && grown == 1 && region.mapped_bytes() == 4 * granule &&
+                           region.mapped(0, 2 * granule) && region.mapped(4 * granule, granule) &&
+                           region.mapped(7 * granule, granule),
+                       "a loan frees the whole granules of its ranges and nothing beside them");
+            failures += expect(loan.take() && !loan.lent() &&
+                                   asked == std::vector<std::uint64_t>{4 * granule} &&
+                                   region.mapped(0, 8 * granule),
+                               "the cache gives back what the ranges lack");
+            CUDA_CHECK(cudaMemsetAsync(region.data(), 0, region.bytes(), device.stream));
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            failures += expect(true, "the returned memory is writable");
+
+            // Another user of the device holds what a loan freed: the ranges stay lent whole, one
+            // that was mapped already included.
+            loan.lend(8 * granule);
+            std::vector<void*> held;
+            const auto fill = [&](std::size_t bytes) {
+                while (bytes >= granule) {
+                    void* block = nullptr;
+                    if (cudaMalloc(&block, bytes) == cudaSuccess) {
+                        held.push_back(block);
+                    } else {
+                        (void)cudaGetLastError();
+                        bytes /= 2;
+                    }
+                }
+            };
+            fill(std::size_t{1} << 30U);
+            // The last block, which goes back below, is one granule.
+            if (!held.empty()) {
+                CUDA_CHECK(cudaFree(held.back()));
+                held.pop_back();
+                fill(granule);
+            }
+            for (int spare = 0; spare < 2; ++spare) {
+                failures += expect(!loan.take() && loan.lent() && loan.lent_bytes() == 4 * granule,
+                                   "a loan the device cannot return stays lent whole");
+                if (!held.empty()) {
+                    CUDA_CHECK(cudaFree(held.back()));
+                    held.pop_back();
+                }
+            }
+            for (void* block : held) { CUDA_CHECK(cudaFree(block)); }
+            failures +=
+                expect(loan.take() && loan.lent_bytes() == 0 && region.mapped(0, 8 * granule),
+                       "and returns once there is room");
         }
 
         // A KV host tier: granules 2 and 3 of the prefix are pinned host memory that the device
@@ -428,6 +517,143 @@ int main() {
                                                           });
             } catch (const std::invalid_argument&) { unordered_refused = true; }
             failures += expect(unordered_refused, "unordered host granules were accepted");
+        }
+
+        // Granules that change hands inside an exchange: the device keeps none of them in between
+        // and supplies none, and gets back what nobody took.
+        {
+            using Exchange = ninfer::vmm::GranuleExchange;
+            ninfer::EvictableKVPool lender(
+                device, ninfer::EvictableKVPool::Config{.arena_bytes           = 8 * granule,
+                                                        .lendable_prefix_bytes = 8 * granule});
+            ninfer::GrowableRegion region(8 * granule, {.device = device.device});
+            const std::vector<std::size_t> lent{1, 2, 3, 5};
+            const std::size_t before = device.free_bytes();
+            {
+                const Exchange exchange(device.device);
+                lender.release_granules(lent);
+                failures += expect(Exchange::held_bytes(device.device) == 4 * granule &&
+                                       device.free_bytes() == before,
+                                   "the exchange holds what the pool released");
+                {
+                    const Exchange inner(device.device);
+                    failures += expect(region.map(0, 3 * granule),
+                                       "the region maps the exchange's granules");
+                }
+                failures += expect(Exchange::held_bytes(device.device) == granule &&
+                                       device.free_bytes() == before,
+                                   "an inner exchange ended the outer one");
+            }
+            failures += expect(Exchange::held_bytes(device.device) == 0 &&
+                                   device.free_bytes() == before + granule,
+                               "the device did not get the rest");
+            {
+                const Exchange exchange(device.device);
+                region.unmap(0, 8 * granule);
+                Exchange::flush(device.device, granule / 2);
+                failures += expect(Exchange::held_bytes(device.device) == 2 * granule &&
+                                       device.free_bytes() == before + 2 * granule,
+                                   "a flush gives the bytes asked for in whole granules");
+                Exchange::flush(device.device, 8 * granule);
+                failures += expect(Exchange::held_bytes(device.device) == 0 &&
+                                       device.free_bytes() == before + 4 * granule,
+                                   "a flush left granules in the exchange");
+                lender.restore_granules(lent);
+            }
+            fill(lender.arena().data, std::byte{0x21}, lender.arena().bytes);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            failures += expect(lender.released_granules() == 0 && device.free_bytes() == before &&
+                                   read_one(at(lender.arena(), 5 * granule)) == std::byte{0x21},
+                               "the pool did not get its granules back");
+            {
+                const Exchange exchange(device.device);
+                lender.release_granules(lent);
+                failures += expect(region.map(0, 4 * granule), "the region maps them again");
+                fill(region.data(), std::byte{0x5a}, 4 * granule);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                region.unmap(0, 4 * granule);
+                lender.restore_granules(lent);
+            }
+            bool clear = true;
+            for (const std::size_t piece : lent) {
+                for (const std::size_t place : {std::size_t{0}, granule / 2 + 77, granule - 1}) {
+                    clear = clear &&
+                            read_one(at(lender.arena(), piece * granule + place)) == std::byte{0};
+                }
+            }
+            failures += expect(clear, "a granule came back with another owner's bytes");
+
+            // Larger granules come from the device and go back to it past the exchange.
+            const std::size_t whole = device.free_bytes();
+            const Exchange exchange(device.device);
+            ninfer::GrowableRegion piece(3 * granule,
+                                         {.device = device.device, .granule = 3 * granule});
+            failures += expect(piece.map(0, 1) && piece.mapped_bytes() == 3 * granule &&
+                                   device.free_bytes() == whole - 3 * granule,
+                               "a region of one piece maps it whole");
+            piece = {};
+            failures +=
+                expect(Exchange::held_bytes(device.device) == 0 && device.free_bytes() == whole,
+                       "and gives it back to the device");
+        }
+
+        // A shadow over a tier: host granules 3 and 4 share device granule 1 there, 5 stays its own
+        // host memory, and every device granule lies there again.
+        {
+            using Pool = ninfer::EvictableKVPool;
+            Pool tiered(device, Pool::Config{.arena_bytes           = 7 * granule + 4096,
+                                             .lendable_prefix_bytes = 7 * granule,
+                                             .window_capacity_bytes = granule,
+                                             .host_granules         = {3, 4, 5},
+                                             .shadow_granules       = {1, 1, Pool::kInPlace}});
+            const ninfer::DeviceSpan home = tiered.arena();
+            const std::ptrdiff_t shadow   = tiered.shadow_offset();
+            failures += expect(shadow != 0, "a pool with shadow granules has a shadow");
+            const auto check = [&](const std::string& when) {
+                for (std::size_t index = 0; index < 7; ++index) {
+                    fill(at(home, index * granule), std::byte(0x10 + index), granule);
+                }
+                fill(at(home, 7 * granule), std::byte{0x17}, 4096);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                const unsigned expected[] = {0x10, 0x11, 0x12, 0x11, 0x11, 0x15, 0x16, 0x17};
+                bool same                 = true;
+                for (std::size_t index = 0; index < 8; ++index) {
+                    same = same && read_one(at(home, index * granule + 77) + shadow) ==
+                                       std::byte(expected[index]);
+                }
+                failures += expect(same, ("the shadow shows the wrong granules" + when).c_str());
+                fill(at(home, 4 * granule) + shadow, std::byte{0x55}, granule);
+                fill(at(home, 5 * granule) + shadow, std::byte{0x66}, granule);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                failures +=
+                    expect(read_one(at(home, granule + 9)) == std::byte{0x55} &&
+                               read_one(at(home, 3 * granule) + shadow) == std::byte{0x55} &&
+                               read_one(at(home, 3 * granule)) == std::byte{0x13} &&
+                               read_one(at(home, 4 * granule)) == std::byte{0x14} &&
+                               read_one(at(home, 5 * granule)) == std::byte{0x66},
+                           ("a shadow write went to the wrong granule" + when).c_str());
+            };
+            check("");
+            tiered.release_backing();
+            tiered.restore_backing();
+            check(" after a suspend");
+            bool release_refused = false;
+            try {
+                const std::size_t one[] = {0};
+                tiered.release_granules(one);
+            } catch (const std::logic_error&) { release_refused = true; }
+            failures += expect(release_refused, "a granule with a shadow was released");
+            for (const std::vector<std::size_t>& bad :
+                 {std::vector<std::size_t>{1, 1}, std::vector<std::size_t>{1, 1, 4}}) {
+                bool refused = false;
+                try {
+                    Pool wrong(device, Pool::Config{.arena_bytes           = 7 * granule,
+                                                    .lendable_prefix_bytes = 7 * granule,
+                                                    .host_granules         = {3, 4, 5},
+                                                    .shadow_granules       = bad});
+                } catch (const std::invalid_argument&) { refused = true; }
+                failures += expect(refused, "a shadow without its device granules was accepted");
+            }
         }
 
         if (failures != 0) {

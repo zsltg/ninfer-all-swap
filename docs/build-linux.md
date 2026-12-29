@@ -192,8 +192,7 @@ forms of those instructions and Turing shapes of the kernels that do not fit
   `NINFER_LINEAR_ROUTES=unified` is refused.
 
 Device route profiles of the TITAN RTX and the other Turing cards the
-[card table](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#turing-75-build-75) marks are built in; another Turing part calibrates at first
-start (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)). What runs and how fast is in the
+[card table](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#turing-75-build-75) marks are built in; other Turing parts run startup probes (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)). What runs and how fast is in the
 [TITAN RTX measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/titan-rtx-2026-10.html).
 
 ## Cards of several architectures in one pipeline
@@ -304,7 +303,7 @@ Q8 embedding and output head stored as Q4 while loading, 14.7 GiB of weights). W
 the [measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/tesla-v100-2026-10.html#models-on-a-16-gb-card).
 
 The device route profiles of the V100 cards that the [card tables](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) mark are built in;
-another V100 part calibrates at first start, in under a minute (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
+other V100 parts run startup probes (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 
 ## Pascal (sm_60, sm_61)
 
@@ -353,21 +352,23 @@ tensor cores or >48 KiB shared memory:
   process is refused by the launcher because no single CUDA toolkit compiles both targets.
 
 The GTX 1080 Ti (250 W) and Tesla P40 (250 W) device route profiles are built in; other Pascal cards
-calibrate once at first start (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
+run startup probes (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 `sm_61` is verified end-to-end on GTX 1080 Ti and 2× Tesla P40; `sm_60` (Tesla P100) is
 compile-verified only because no `sm_60` host with a CUDA 12.8-compatible driver was available.
 
 ## Build options
 
-Every setting below differs from its default; a default build runs the tested routes. Pass them to the
-CMake configure command as `-DNAME=VALUE`.
+Pass these options to CMake as `-DNAME=VALUE`. By default, local builds and Linux CI allow four
+threads per CUDA assembler (ptxas). Build jobs and GPU architectures can run several assemblers
+at once. If memory is tight, reduce the number of build jobs or set `-DNINFER_PTXAS_SPLIT_COMPILE=1`.
 
 | option | effect |
 |---|---|
 | `NINFER_SFU_SIGMOID_SILU=ON` | sigmoid and SiLU evaluate `ex2.approx` and a correctly rounded reciprocal on the SFU instead of `expf` and a divide |
 | `NINFER_SFU_SOFTPLUS=ON` | the GDN decay gate's softplus runs on the SFU as well, switching to a log1p series where e^x is below 1/16 |
 | `NINFER_BF16_RESIDUAL_ADD=ON` | BF16 linear projections are added onto the residual in bf16 instead of fp32 |
-| `NINFER_NVCC_SPLIT_COMPILE=N` | nvcc optimizes one translation unit on N threads (`--split-compile`); `0` is every core, which a parallel ninja multiplies by its job count |
+| `NINFER_NVCC_SPLIT_COMPILE=N` | Set this option to let nvcc split optimization across N threads. This disables the automatic ptxas setting. Leave `NINFER_PTXAS_SPLIT_COMPILE` empty. `0` uses all cores. |
+| `NINFER_PTXAS_SPLIT_COMPILE=N` | Set the thread limit per assembler (`-Xptxas=--split-compile=N`). An empty value selects four threads unless nvcc splits optimization. `1` disables the option. `0` uses all cores. Set only one of the two split options. |
 | `NINFER_CUDA_PTX=OFF` | leaves PTX out of the objects, as the release packages do: the build runs only on cards that its listed architectures cover, and the driver compiles nothing for others |
 | `NINFER_PTXAS_VERBOSE=ON` | ptxas reports each kernel's registers and local-memory spills |
 | `NINFER_CUDA_LINEINFO=ON` | nvcc records each kernel's source lines (`-lineinfo`), so `compute-sanitizer` reports name the file and line and Nsight Compute shows the source beside the SASS; the machine code stays the same, and the kernel images grow about 3.5 times, so the packages grow and their modules load more slowly |

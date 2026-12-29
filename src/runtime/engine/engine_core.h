@@ -2,6 +2,7 @@
 
 // Small fixed-capacity request execution for every backend.
 
+#include "ops/common/device_route_scope.h"
 #include "core/device.h"
 #include "core/device_snapshot.h"
 #include "core/device_wait.h"
@@ -120,6 +121,8 @@ public:
           prefill_chunk_(std::max<std::uint32_t>(instance.program->prefill_chunk(), 1)),
           pacing_(options.prefill_stall_budget_ms, options.prefill_stall_round_budget.value_or(false),
                   context_cost),
+          step_pacing_(instance.program->prefill_batch_capacity(), prefill_chunk_,
+                       instance.program->prefill_short_tail()),
           resources_(make_resource_manager(options, std::move(context_cost))),
           suspend_options_(options.suspend) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
@@ -185,7 +188,9 @@ public:
         publish_memory_summary_locked();
         std::promise<void> startup;
         std::future<void> started = startup.get_future();
-        worker_                   = std::thread([this, startup = std::move(startup)]() mutable {
+        worker_ = std::thread([this, startup = std::move(startup),
+                               profiles = ops::DeviceRouteScope::capture()]() mutable {
+            ops::DeviceRouteScope routes(std::move(profiles));
             std::optional<DeviceWaitWatch> watched;
             try {
                 watched.emplace(device_, "Engine worker");
@@ -2517,8 +2522,8 @@ private:
         (void)progress_context_transaction(false);
     }
 
-    // `paced` marks a step cut under the stall budget, which charges its request's projection by
-    // whole chunks (prefill_step_quanta).
+    // `paced` marks a step cut under the stall budget or to its pieces' time, which charges its
+    // request's projection by whole chunks (prefill_step_quanta).
     void resolve_prefill_progress(
         const std::shared_ptr<Request>& request, typename ModelContract::PrefillProgress&& progress,
         const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start, bool paced = false) {
@@ -2770,8 +2775,10 @@ private:
         // is cut to one that fits it (EngineOptions::prefill_stall_budget_ms).
         const std::uint64_t step_prefix = prompt_position(lane);
         const std::uint32_t planned     = std::min(prefill_chunk_, remaining_prompt(lane));
-        const std::uint32_t step_cap    = paced_prefill_cap(lane);
         const std::uint32_t overlap     = instance_.program->prefill_overlap();
+        const std::uint32_t stall_cap   = step_pacing_.whole_pieces(paced_prefill_cap(lane));
+        const std::uint32_t step_cap =
+            stall_cap == 0 && overlap <= 1 ? step_pacing_.step_cap(planned) : stall_cap;
         PrefillProceed proceed;
         // A step that overlaps the stages stays one chunk while another lane generates.
         if (overlap > 1 && step_cap == 0 && !other_lane_streaming(lane)) {
@@ -2797,9 +2804,10 @@ private:
         if (progress.processed_prompt_tokens != 0 && progress.chunks <= 1) {
             pacing_.step_done(step_prefix, progress.processed_prompt_tokens,
                               progress.timing.elapsed_ns());
+            step_pacing_.step_done(progress.processed_prompt_tokens, progress.timing.elapsed_ns());
         }
         const bool paced = step_cap != 0 && progress.processed_prompt_tokens < planned;
-        if (paced) {
+        if (paced && stall_cap != 0) {
             ++cumulative_stats_.paced_prefill_steps;
             cumulative_stats_.paced_prefill_deferred_tokens +=
                 planned - progress.processed_prompt_tokens;
@@ -4167,6 +4175,7 @@ private:
     const std::uint32_t prefill_chunk_;
     // Declared before resources_, which takes the cost model this copies.
     PrefillPacing pacing_;
+    PromptStepPacing step_pacing_;
     ResourceManagement resources_;
     std::unique_ptr<NgramArchive> ngram_archive_;
 

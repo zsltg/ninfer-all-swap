@@ -79,6 +79,7 @@ struct LoadOptions {
     // Largest merged-token count one media item may occupy; larger media is downscaled at
     // preprocessing, and the Vision workspace is planned for this bound.
     std::uint32_t vision_max_merged_tokens = 16384;
+    std::uint32_t vision_min_merged_tokens = 0;
     // Overlay keeps the Vision tower in pinned Host memory and places the output head, token
     // embedding, proposal head and MTP layer in an evictable device tail that one encode window
     // may borrow. Resident whenever Vision is disabled.
@@ -162,6 +163,10 @@ struct LoadOptions {
             return "dmtp";
         case SpeculativeBackend::DSpine:
             return "dspine";
+        case SpeculativeBackend::DFly2:
+            return "dfly2";
+        case SpeculativeBackend::Eagle3:
+            return "eagle3";
         }
         return {};
     }
@@ -237,6 +242,7 @@ struct LoadOptions {
             .prefill_cublas_projections = options.prefill_cublas_projections,
             .gdn_state_fp16 = options.gdn_state_fp16,
             .vision_max_merged_tokens = options.vision_max_merged_tokens,
+            .vision_min_merged_tokens = options.vision_min_merged_tokens,
             .vision_residency         = options.enable_vision ? options.vision_residency
                                                               : VisionResidency::Resident,
             .ranks = std::max<std::size_t>(options.devices.size(), 1),

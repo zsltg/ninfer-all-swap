@@ -66,7 +66,7 @@ is `true`):
 | `--devices` | Two to eight CUDA devices for [pipeline stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html) on Linux or Windows, or for [tensor parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism) with `--tensor-parallel`. Check the model guide for support. |
 | `--expert-residency`, `--expert-cache-mib` | [Where to keep MoE experts](#where-to-keep-moe-experts) and how much GPU memory to use for their cache |
 | `--ngram-table`, `--ngram-residency` | Table file and row storage. Match the table to [Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use), [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables), [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html), [DeepSeek-V4.1-Flash](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-engram-table) or [Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#serving-and-placements). |
-| `--disk-kv-path`, `--disk-kv-gib`, `--disk-kv-restore` | the disk tier of the context cache |
+| `--disk-kv-path`, `--disk-kv-gib`, `--disk-kv-restore`, `--no-disk-kv-write` | the disk tier of the context cache |
 
 ## Ternary Bonsai 2 27B
 
@@ -125,7 +125,7 @@ ninfer-serve --config configs/bonsai2.5-27b-mtp.ini --max-context 32768 --kv-cap
 - **Which artifact.** In the [November comparison](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html),
   PTQ1_0 decoded a single request faster without drafts and held longer contexts. PQ2_0 led on
   prefill and with MTP on the four main cards. For PTQ1_0 with INT8 KV on RTX 4090 and 5090,
-  [three MTP drafts](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#bonsai-ptq1_0-draft-settings) raised median decode speed at both lengths.
+  [three MTP drafts](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#bonsai-ptq1_0-draft-settings) raised median decode speed at both lengths.
 - **Past 1,019,904 tokens.** 1,019,904 is the RTX 4090's window; the RTX 3090 holds 1,032,192, and
   the RTX 5090 and the PRO 6000 the 1,048,576-token maximum with `rk4v4` and either artifact, MTP
   included.
@@ -180,7 +180,7 @@ ninfer-serve --config configs/qwen3.8-27b-iq3s.ini
   cards, MTP on older ones. On an RTX A5000 it took 20.3 GiB and answered a prompt of 255,067 tokens.
   With `--spec mtp --draft-tokens 3` it holds 413,696 tokens of `rk8v4` on an RTX 4090, and
   `--vision` adds images.
-  With [INT8 KV and one request](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-iq3_s-draft-settings), DFlash2 led at 512 tokens
+  With [INT8 KV and one request](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen38-iq3_s-draft-settings), DFlash2 led at 512 tokens
   with five drafts on the RTX 4090 and seven on the RTX 5090. At 32,768 tokens the highest
   medians came from MTP 3 on the RTX 4090 and DFlash2 5 on the RTX 5090.
 
@@ -253,11 +253,14 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   ghcr.io/iamwavecut/ninfer-all:cuda13.4 serve --config /opt/ninfer/configs/qwen3.8-flash-next-host.ini
 ```
 
-- **Other releases.** IQ3_S and the Coder IQ1_M build take the same files with their own artifact on
+- **Other releases.** IQ3_S, the Coder IQ1_M build and Gyro Coder take the same files with their own artifact on
   the command line (`ninfer-serve models/<file>.ninfer --config ...`) and the same table. The
   [performance page](https://iamwavecut.github.io/ninfer-all/docs/performance-flash.html#qwen38-flash-next) shows the placements measured for each.
-- **Memory.** Host experts pin 34 GB of RAM for Q2_0, 50 GB for IQ3_S and 25 GB for the Coder
-  build. Disk experts need under 1 GB of RAM; the page cache does the rest. The GPU expert cache
+- **Gyro Coder.** The 16 GB of experts of [this coding build](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-Gyro-Coder-TQ2_0-NInfer-all) also
+  fit a 24 GB card without drafts: `--expert-residency device --spec none`
+  ([speeds](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html#gyro-ggufs)).
+- **Memory.** Host experts pin 34 GB of RAM for Q2_0, 50 GB for IQ3_S, 25 GB for the Coder build and
+  16 GB for Gyro Coder. Disk experts need under 1 GB of RAM; the page cache does the rest. The GPU expert cache
   takes what is free after startup, or `--expert-cache-mib`.
 - **The n-gram table.** These commands read Edge0's FP8 table (48.38 GiB), the recommended one
   ([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)). Only when disk space
@@ -355,7 +358,7 @@ For the Q8_0 model on a 24 GB GPU, keep the experts in RAM.
 - **Other releases.** To use `ninfer-serve` directly, pass the model path before
   `--config configs/qwen4-35b-a3b.ini`. The path overrides the file’s UD-IQ4_XS model.
   The same configuration works for UD-IQ1_S, MACaQ-R 3bit, QUASAR IQ2_S, GSQ-RCO IQ2_S, IQ3_S,
-  IQ3_XXS Uncensored, Q3_K and Q4_K_S, and for NVFP4 and NVFP4 Abliterated on a 32 GB RTX 50 series card.
+  IQ3_XXS Uncensored, Q3_K and Q4_K_S, the two OrbitQuant STQ files, and for NVFP4 and NVFP4 Abliterated on a 32 GB RTX 50 series card.
   Use `configs/qwen4-35b-a3b-host.ini` for UD-Q4_K_M, Uncensored DealignAI Q4_K_M or Q8_0. On a
   32 GB card add `--expert-residency device` for the first two, whose experts all fit there.
 - **Memory.** Host experts pin 34 GB of RAM for Q8_0. The GPU expert cache takes what is free after
@@ -365,9 +368,9 @@ For the Q8_0 model on a 24 GB GPU, keep the experts in RAM.
   in addition to the memory for the server and host experts. Otherwise, keep BF16 on disk (the default).
   See [table choices](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables) if disk space is short.
 - **One request on GeForce.** With the BF16 table on disk and INT8 KV, the
-  [UD-IQ4_XS test](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-ud-iq4_xs-draft-settings) favored
+  [UD-IQ4_XS test](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen4-ud-iq4_xs-draft-settings) favored
   `--spec mtp --draft-tokens 6 --draft-min-p 0.9` on both cards. With
-  [GSQ-RCO IQ2_S](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-iq2_s-draft-settings), DFlash2 led at 512 prompt tokens
+  [GSQ-RCO IQ2_S](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen4-iq2_s-draft-settings), DFlash2 led at 512 prompt tokens
   and MTP at 32,768 by median decode speed. With six drafts, use a 0.5 floor for DFlash2.
   The best MTP floor with BF16 was 0.65 on the RTX 4090 and 0.9 on the RTX 5090.
   These explicit settings omit automatic context lookup.
@@ -498,7 +501,10 @@ ninfer-serve --config configs/nemochonk-nano-host.ini
 The file serves a 65,536-token context and pins 44.6 GiB of RAM for the experts. On a Volta or newer
 card the server drafts with the MTP block by itself while it serves one or two requests
 ([drafting](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#prompts-and-generation)).
-With less RAM, append `--expert-residency disk`. See [image input, MTP and memory use](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html).
+With less RAM, append `--expert-residency disk`, or take an OrbitQuant STQ file: the experts take
+26.4 GiB in the [2.5-bit one](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-OrbitQuant-STQ-2.5bit-NInfer-all) (`configs/nemochonk-nano-stq-host.ini`)
+and 31.6 in the [3-bit one](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-OrbitQuant-STQ-3bit-NInfer-all) (`configs/nemochonk-nano-stq-3bit-host.ini`)
+([accuracy and speed](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#orbitquant-stq)). See [image input, MTP and memory use](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html).
 For [OpenUncensored's edit](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all), download `NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-r2-ninferall-v4.ninfer` from it and use `configs/nemochonk-nano-uncensored-host.ini`.
 
 ## Muse Glimmer 1.5
@@ -525,8 +531,27 @@ ninfer-serve --config models/muse-glimmer-openuncensored.ini
 
 For the model with [OpenUncensored's runtime ablation](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all), download `Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer` from it and use `configs/muse-glimmer-uncensored.ini`.
 
+The calibrated [OrbitQuant STQ build of 4 bits](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-NInfer-all)
+is smaller than NVFP4 and closer to Meta's BF16 weights ([accuracy, speed and memory](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#orbitquant-stq)).
+It reads prompts twice as fast by default, and with the default drafts it writes between 7 % slower and 13 % faster, by the text:
+
+```bash
+hf download WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-NInfer-all Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-ninferall-v4.ninfer \
+  --local-dir models
+ninfer-serve --config configs/muse-glimmer-stq4.ini
+```
+
+On a 16 GB card take the [build of 3.3 bits](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-NInfer-all),
+with the same tower, drafter and context:
+
+```bash
+hf download WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-NInfer-all Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-ninferall-v4.ninfer \
+  --local-dir models
+ninfer-serve --config configs/muse-glimmer-stq.ini
+```
+
 ISTA-DASLab's 3-bit [GSQ-RCO IQ3_XXS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-NInfer-all)
-build fits a 16 GB card with the same tower, drafter and context
+build fits such a card as well
 ([memory and speed](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq3_xxs)):
 
 ```bash
@@ -676,7 +701,25 @@ ninfer-serve --config configs/deepseek-v4.1-flash-1214-uncensored-disk.ini
 
 ## Hy4.1-flash
 
-The [OrbitQuant STQ](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all) artifact holds
+OrbitQuant's [conversion of the whole model](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2.4bit-NInfer-all) comes with the release's draft model, which the server
+drafts with by itself, and an Engram table that stays on disk ([Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html)):
+
+```bash
+hf download WaveCut/Hy4.1-flash-OrbitQuant-STQ-2.4bit-NInfer-all --include '*.ninfer' --local-dir models
+
+# One 24 GB GPU and room to pin 41.2 GiB of host memory: the experts in RAM, the most used cached on the
+# GPU, 65,536 tokens.
+ninfer-serve --config configs/hy4.1-flash-2.4bit-host.ini
+
+# Two 24 GB GPUs that divide the experts in RAM.
+ninfer-serve --config configs/hy4.1-flash-2.4bit-two-gpus.ini
+```
+
+On RTX 4090 cards one GPU decoded 68 to 72 tok/s and two 94 to 108
+([measurements](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#hy41-flash-from-one-and-two-rtx-4090-cards)). The server takes 48 GiB of host
+memory; with less, add `--expert-residency disk`: 34 to 36 tok/s with the file in the page cache. `--spec none` turns the drafts off.
+
+The older [OrbitQuant STQ](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all) artifact holds
 the text model with its routed experts at 2 bits on average (34.8 GiB of them). Its repository also has
 the Engram table, which stays on disk ([Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html)):
 
@@ -691,9 +734,10 @@ ninfer-serve --config configs/hy4.1-flash-host.ini
 ninfer-serve --config configs/hy4.1-flash-two-gpus.ini
 ```
 
-On RTX 4090 cards one GPU decoded 35.9 tok/s after 4,089 tokens and two 53.3
-([measurements](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#hy41-flash-with-stq-experts)). With less RAM add
-`--expert-residency disk` to the first command.
+On RTX 4090 cards one GPU decoded 43 to 64 tok/s and two 52 to 108
+([measurements](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#hy41-flash-from-one-and-two-rtx-4090-cards)). The first command takes 41 GiB
+of host memory in all. With less, add `--expert-residency disk`: 30 to 34 tok/s with
+the file in the page cache.
 
 ## Inkling 2 Mini
 
@@ -702,7 +746,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
 Unsloth's UD-IQ4_XS GGUF with the release's vision tower, its DSpark drafter and incoai's DFlash2
 drafter as one artifact ([Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html)); 15.0 GiB of weights with DSpark, which
 these configs draft with.
-For one request, [compare DSpark with plain decoding](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini) using INT8 KV.
+For one request, [compare DSpark with plain decoding](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#inkling-2-mini) using INT8 KV.
 The RTX 5080 test places experts in host memory. The RTX 3090 test keeps them on the GPU.
 
 ```bash
@@ -739,6 +783,23 @@ ninfer-serve models/Inkling-2-Mini-APEX-I-MiniPlus-V2.1-ninfer-v3.ninfer \
   --config configs/inkling2-mini-host.ini
 ```
 
+## Neutrino-2
+
+Fermion Research's quantization of Inkling 2 Mini to 1 to 5 bits a weight, with Fermion's own draft
+head and Inkling 2 Mini's vision tower and DSpark drafter ([Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html)). Powered by Neutrino, Fermion Research: read
+[its license](https://huggingface.co/FermionResearch/Neutrino-2/blob/main/LICENSE.md) before commercial use.
+
+```bash
+hf download WaveCut/Neutrino-2-NInfer-all Neutrino-2-ninferall-v4.ninfer --local-dir models
+
+# 8 GB: the whole model on the GPU, one request over a 32K-token context, images. The engine keeps
+# the vision tower in RAM and leaves the draft head out when the card has no room for them.
+ninfer-serve --config configs/neutrino-2.ini
+
+# 6 GB: the experts in 3.8 GiB of pinned host memory.
+ninfer-serve --config configs/neutrino-2.ini --expert-residency host
+```
+
 ## Qwen3.6-35B-A3B NVFP4
 
 RTX 50 series and RTX PRO 6000 only.
@@ -757,9 +818,8 @@ build (the image has one); `sm_86` and `sm_89` builds refuse the file. On an RTX
 The windows the [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) page measured, checked again in
 November 2026: the server started with `--max-concurrency 1` and answered a request. These three
 cards and most others of this size start with a built-in device profile (the
-[GPU list](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) marks them); another card
-[calibrates once](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#where-profiles-come-from) at its first start, in
-about four to eight minutes on most cards from Turing on (a 70 W RTX A2000 took eleven).
+[GPU list](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) marks them); other cards use
+[startup measurements](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#where-profiles-come-from) before loading weights.
 
 ```bash
 # 8 GB (RTX 3060 Ti): Ternary Bonsai 2 with 24,576 tokens of rk4v4 and no drafter. MTP does not fit.

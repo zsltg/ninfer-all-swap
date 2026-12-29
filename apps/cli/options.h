@@ -30,6 +30,7 @@ struct Options {
     std::uint32_t max_context    = 2048;
     KvCapacityPolicy kv_capacity = KvCapacityPolicy::explicit_capacity(2048);
     KvHostTier kv_host_tier;     // --kv-host-mib
+    KvRecallOptions kv_recall;   // --kv-recall
     std::uint32_t prefill_chunk  = 0; // 0: the Engine's automatic chunk
     int device                   = 0;
     // Several ids split the model's layers into one pipeline stage per device, the first also
@@ -63,6 +64,7 @@ struct Options {
     bool enable_vision  = false;
     VisionResidency vision_residency               = VisionResidency::Auto;
     std::uint32_t vision_max_merged_tokens = 16384;
+    std::uint32_t vision_min_merged_tokens = 0;
     bool vision_adaptive_video                     = false;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
@@ -71,6 +73,7 @@ struct Options {
     bool embedding_q4   = false;
     bool embedding_q6   = false;
     ninfer::EmbeddingResidency embedding_residency = ninfer::EmbeddingResidency::Auto;
+    ninfer::ModelIo model_io                       = ninfer::ModelIo::Automatic;
     bool mtp_experts_q4 = false;
     bool gdn_state_fp16 = false;
     bool rope_yarn      = false;

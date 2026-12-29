@@ -4,8 +4,9 @@
 #include "core/mapped_host_copy.h"
 #include "core/host_memory.h"
 #include "artifact/materializer.h"
+#include "artifact/formats.h"
 #include "calibration/device_calibration.h"
-#include "calibration/route_catalog.h"
+#include "runtime/engine/startup_profile.h"
 #include "core/arena.h"
 #include "ops/common/device_route.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -22,12 +23,14 @@
 #include "core/wddm_budget.h"
 #include "models/qwen3_5/frontend/graft.h"
 #include "models/qwen3_5/load.h"
+#include "ops/linear/fp8/fp8_dispatch.h"
+#include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "models/qwen3_5/execution/expert_runtime.h"
 #include "models/qwen3_5/expert_admission.h"
 #include "models/qwen3_5/measurement.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/pinned_block.h"
-#include "runtime/engine/weight_values.h"
+#include "runtime/engine/weight_source.h"
 #include "runtime/contract/rope_scaling.h"
 
 #include <algorithm>
@@ -81,6 +84,12 @@ void validate_options(const EngineOptions& options) {
         break;
     default:
         throw std::invalid_argument("Engine kv_capacity mode is invalid");
+    }
+    if (options.vision_max_merged_tokens != 0 &&
+        options.vision_min_merged_tokens > options.vision_max_merged_tokens) {
+        throw std::invalid_argument(
+            "--vision-min-merged " + std::to_string(options.vision_min_merged_tokens) +
+            " exceeds --vision-max-merged " + std::to_string(options.vision_max_merged_tokens));
     }
     if (options.suspend.enabled) {
         if (options.wddm_evictable_budget) {
@@ -223,8 +232,8 @@ load_engine_steering(const EngineOptions& options, const models::qwen3_5::TextCo
 
 // Everything the bytes of a persisted hybrid Host tier depend on besides its geometry (which the
 // file records itself): the exact artifact, its execution signature, the KV and speculative
-// formats, RoPE scaling, the control vectors and the product binary's build identity. Any
-// difference makes the saved state meaningless, so the file is ignored.
+// formats, RoPE scaling, the control vectors, --kv-recall and the product binary's build identity.
+// Any difference makes the saved state meaningless, so the file is ignored.
 std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::string& signature,
                                      const std::string& control_vectors) {
     std::error_code error;
@@ -242,6 +251,9 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
            std::to_string(options.rope_scaling_original_context);
     out += ";build=" + options.context_cache.hybrid.persistent_identity;
     if (!control_vectors.empty()) { out += ";control=" + control_vectors; }
+    if (options.kv_recall.enabled()) {
+        out += ";recall=" + std::to_string(options.kv_recall.tokens);
+    }
     if (!options.loop_depth.adapter.empty()) {
         const auto& adapter     = options.loop_depth.adapter;
         const auto adapter_size = std::filesystem::file_size(adapter, error);
@@ -316,9 +328,9 @@ std::vector<std::size_t> free_bytes_by_rank(const DeviceContext& device, std::si
 }
 
 // Disk-tier pages are keyed by token digests, which say nothing about the weights that produced
-// them: each artifact, each set of control vectors run with it and each DSpine drafter beside it
-// (whose ring every StateImage holds) gets its own directory so one model can never restore
-// another's KV or drafter state.
+// them: each artifact, each set of control vectors run with it, each DSpine drafter beside it
+// (whose ring every StateImage holds) and each --kv-recall gets its own directory so one model can
+// never restore another's KV or drafter state.
 EngineOptions artifact_scoped_disk_tier(const EngineOptions& options,
                                         const artifact::ArtifactId& artifact,
                                         const std::string& control_vectors,
@@ -333,6 +345,9 @@ EngineOptions artifact_scoped_disk_tier(const EngineOptions& options,
     }
     if (!control_vectors.empty()) { name += "_control_" + control_vectors; }
     if (!drafter.empty()) { name += "_dspine_" + drafter; }
+    if (options.kv_recall.enabled()) {
+        name += "_recall_" + std::to_string(options.kv_recall.tokens);
+    }
     scoped.context_cache.disk_kv_path /= name;
     return scoped;
 }
@@ -622,6 +637,7 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
            .media_live_bytes         = options.media_live_bytes,
            .media_preprocess_threads = options.media_preprocess_threads,
            .vision_max_merged_tokens = options.vision_max_merged_tokens,
+           .vision_min_merged_tokens = options.vision_min_merged_tokens,
            .thinking_budget_message  = options.thinking_budget_message,
            .ngram_sources_enabled    = options.speculative.ngram_draft_tokens != 0,
            .ngram_archive_enabled    = options.speculative.ngram_archive_bytes != 0,
@@ -647,104 +663,142 @@ void ModelInstance::inject_pinned_grafts() {
 
 namespace {
 
-std::mutex& device_profile_mutex(int device) {
-    static std::mutex map_mutex;
-    static std::map<int, std::mutex> by_device;
-    std::lock_guard<std::mutex> lock(map_mutex);
-    return by_device[device];
-}
-
-// Installs each rank's GPU route profile before any Op runs (see EngineOptions::device_profile).
-// A device with no measured profile is calibrated once, in this process, before the weights claim
-// its memory; the result goes to the profile file for the next start. The installed profile is the
-// calibrated entry layered over the compiled table's (runtime/engine/device_profile.h).
-void install_device_route_profile_on(const EngineOptions& options, int device) {
-    // Serialize profile lookup, calibration, and atomic file writes per GPU so two cold loads
-    // never calibrate the same GPU at once while loads on different GPUs can overlap.
-    const std::lock_guard<std::mutex> profile_lock(device_profile_mutex(device));
-    if (options.device_profile == "off") {
-        ops::install_device_route_profile(device, nullptr);
-        return;
-    }
-    const bool calibrate = options.device_profile == "calibrate";
-    if (!calibrate && options.device_profile != "auto") {
-        throw std::invalid_argument("device_profile must be auto, off or calibrate");
-    }
-    cudaDeviceProp props{};
-    CUDA_CHECK(cudaGetDeviceProperties(&props, device));
-    const std::string hardware_class = context_cost_hardware_class(props.name, props.major, props.minor);
-    const int multiprocessors        = props.multiProcessorCount;
-    const std::filesystem::path path = options.device_profile_path.empty()
-                                           ? default_device_profile_path()
-                                           : options.device_profile_path;
-    const std::string& route_catalog = calibration::calibration_route_catalog_digest(
-        ops::device_tier(device), props.major * 10 + props.minor);
-    std::optional<ops::DeviceRouteProfile> profile;
-    if (!calibrate) {
-        try {
-            profile = find_device_route_profile(
-                hardware_class, multiprocessors, props.memoryBusWidth, path, route_catalog,
-                [&](const std::string& line) {
-                    publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning, "%s",
-                                       line.c_str());
-                });
-        } catch (const std::exception& error) {
-            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
-                               "device profile %s ignored: %s", path.string().c_str(),
-                               error.what());
+// Inspect the existing directory without materializing weights or reading payloads.
+calibration::StartupWork startup_work(
+    const EngineOptions& options, const artifact::Directory& dir, bool causal_cache,
+    std::span<const models::qwen3_5::BoundWeight> bound,
+    std::span<const models::qwen3_5::TensorShare> shares, const DeviceContext& device,
+    std::size_t rank) {
+    calibration::StartupWork work;
+    work.chunk = options.prefill_chunk ? static_cast<int>(std::min(options.prefill_chunk, 4096U)) : 2048;
+    if (causal_cache) {
+        const auto& text = dir.component("text").config;
+        const auto dim = [&](const char* name) {
+            const auto field = text.find(name);
+            if (field == text.end() || !field->is_number_unsigned()) { return 0; }
+            const auto value = field->get<std::uint64_t>();
+            return value <= INT32_MAX ? static_cast<int>(value) : 0;
+        };
+        if (dim("head_dim") == 256) {
+            work.storage = options.kv_cache;
+            work.query_heads = dim("num_attention_heads");
+            work.kv_heads = dim("num_key_value_heads");
+            if (rank < shares.size() && work.kv_heads > 0) {
+                const auto group = work.query_heads / work.kv_heads;
+                work.kv_heads = static_cast<int>(shares[rank].kv_head_end - shares[rank].kv_head_begin);
+                work.query_heads = group * work.kv_heads;
+            }
         }
     }
-    if (!profile) {
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "calibrating routes for %s (%d SMs)", hardware_class.c_str(),
-                           multiprocessors);
-        int previous = 0;
-        CUDA_CHECK(cudaGetDevice(&previous));
-        CUDA_CHECK(cudaSetDevice(device));
-        ops::install_device_route_profile(device, nullptr);
-        calibration::CalibrationOptions calibration_options;
-        DeviceProfileEntry entry = calibrated_device_profile_entry(
-            calibration::calibrate_device_routes(calibration_options), route_catalog);
-        CUDA_CHECK(cudaSetDevice(previous));
-        entry.profile.hardware_class = hardware_class;
-        try {
-            entry = upsert_device_route_profile_atomic(path, entry);
-        } catch (const std::exception& error) {
-            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
-                               "device profile not saved to %s: %s", path.string().c_str(),
-                               error.what());
+    const auto add = [&](std::string_view format, const auto& shape, bool a8) {
+        if (shape.size() != 2 || shape[0] > INT32_MAX || shape[1] > INT32_MAX) { return; }
+        const int n = static_cast<int>(shape[0]), k = static_cast<int>(shape[1]);
+        if (format == "nvfp4" && n >= 128 && n <= 40960 && k >= 256 && k <= 32768 &&
+            n % 128 == 0 && k % 256 == 0 && std::size_t(n) * k <= (256ULL << 20)) {
+            work.nvfp4.emplace(n, k);
         }
-        // Keys calibration does not measure (the unified/* switches of the other formats) keep
-        // the compiled table's routes.
-        const auto compiled =
-            compiled_device_route_profile(hardware_class, multiprocessors, props.memoryBusWidth);
-        profile = compiled ? layer_device_route_profiles(entry.profile, *compiled) : entry.profile;
+        if (format == "fp8_e4m3fn_row_bf16" && options.prefill_a8 && a8 &&
+            ((k == 5120 && (n == 14336 || n == 16384 || n == 34816)) ||
+             (n == 5120 && (k == 6144 || k == 17408)))) { work.fp8.emplace(n, k); }
+        if (format == "bf16" && n >= 128 && k >= 128 && n <= 32768 && k <= 32768 &&
+            n % 8 == 0 && k % 8 == 0 && std::size_t(n) * k <= (96ULL << 20)) {
+            work.bf16.emplace(n, k);
+        }
+        if (format == "gguf_q4_k" || format == "gguf_q5_k" || format == "gguf_q6_k") {
+            work.gguf.emplace(format.substr(5));
+        }
+    };
+    if (!bound.empty()) {
+        // A TP cut may produce a shape absent from the source directory.
+        for (const auto& weight : bound) {
+            // Several logical ranks can share a physical GPU. Install their union once.
+            if (weight.view.parts.empty() ||
+                device.rank(weight.rank).device != device.rank(rank).device) { continue; }
+            const auto* parent = weight.view.parts.front().parent;
+            if (!parent) { continue; }
+            const bool a8 = std::ranges::any_of(weight.uses, [](const auto& use) {
+                return use.policy == ops::LinearPolicy::AllowA8 || use.policy == ops::LinearPolicy::AllowA4;
+            });
+            const auto format = artifact::format_name(parent->geometry.format);
+            if (options.device_profile == "calibrate") {
+                // A rank's share has its own geometry and activation policy. Only
+                // unregistered shapes use the wave selector.
+                const auto& shape = weight.view.shape;
+                if (shape.size() != 2 || shape[0] <= 0 || shape[1] <= 0 ||
+                    shape[0] > 32768 || shape[1] > 32768) continue;
+                const int n = static_cast<int>(shape[0]), k = static_cast<int>(shape[1]);
+                if (std::size_t(n) * k > (96ULL << 20)) continue;
+                using namespace ops::detail;
+                if (format == "nvfp4" && !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int &&
+                    n % kNvfp4ShareUnits.rows == 0 && k % kNvfp4ShareUnits.columns == 0 &&
+                    nvfp4_general_uses_a4(k, work.chunk) && !nvfp4_registered(n, k) &&
+                    std::ranges::any_of(weight.uses, [](const auto& use) {
+                        return use.policy == ops::LinearPolicy::AllowA4;
+                    })) {
+                    work.nvfp4_shares.emplace(n, k);
+                }
+                if (format == "fp8_e4m3fn_row_bf16" && a8 &&
+                    n % kFp8ShareUnits.rows == 0 && k % kFp8ShareUnits.columns == 0 &&
+                    fp8_general_uses_a8(work.chunk) && !fp8_registered(n, k)) {
+                    work.fp8_shares.emplace(n, k);
+                }
+            } else {
+                add(format, weight.view.shape, a8);
+            }
+        }
+        return work;
     }
-    publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                       "device profile %s: %zu routed keys (%s)", hardware_class.c_str(),
-                       profile->routes.size(), profile->origin.c_str());
-    const calibration::RouteCoverage coverage = calibration::route_coverage(
-        *profile, ops::device_tier(device), props.major * 10 + props.minor);
-    if (coverage.lacking != 0) {
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "device profile lacks %zu of the %zu route keys that ninfer-calibrate "
-                           "measures; they keep the compiled routes",
-                           coverage.lacking, coverage.measured);
+    std::set<std::size_t> allow_a8;
+    if (options.prefill_a8) {
+        for (const auto& [key, use] : dir.uses) {
+            if (!use.activation_policy || *use.activation_policy == artifact::ActivationPolicy::A16Only) {
+                continue;
+            }
+            const auto binding = dir.bindings.find(use.parameter);
+            if (binding == dir.bindings.end()) { continue; }
+            for (const auto& part : binding->second.parts) { allow_a8.insert(part.object.index); }
+        }
     }
-    ops::install_device_route_profile(
-        device, std::make_shared<const ops::DeviceRouteProfile>(std::move(*profile)));
+    for (std::size_t index = 0; index < dir.objects.size(); ++index) {
+        const auto& object = dir.objects[index];
+        const auto* t = std::get_if<artifact::TensorObject>(&object);
+        if (!t || (!options.enable_vision && (t->id.starts_with("vision/") ||
+                                              t->id.starts_with("vision.")))) { continue; }
+        add(t->format, t->shape, allow_a8.contains(index));
+    }
+    return work;
 }
 
 } // namespace
 
-void install_device_route_profile_for(const EngineOptions& options, const DeviceContext& device) {
-    // A calibration below times and saves the routes of the default kernels.
+DeviceRates install_device_route_profile_for(const EngineOptions& options, const DeviceContext& device,
+                                              const artifact::Directory& directory,
+                                              bool context_transfers,
+                                              std::span<const models::qwen3_5::BoundWeight> bound,
+                                              std::span<const models::qwen3_5::TensorShare> shares) {
     ops::gguf::set_matrix_shared_scales(false);
-    std::vector<int> installed;
-    for (const int id : device.device_ids()) {
-        if (std::find(installed.begin(), installed.end(), id) != installed.end()) { continue; }
-        install_device_route_profile_on(options, id);
-        installed.push_back(id);
+    const auto path = options.device_profile_path.empty() ? default_device_profile_path()
+                                                          : options.device_profile_path;
+    DeviceRates primary;
+    std::set<int> installed;
+    for (std::size_t rank = 0; rank < device.size(); ++rank) {
+        const int id = device.rank(rank).device;
+        if (!installed.insert(id).second) { continue; }
+        const bool supplement = options.device_profile == "calibrate" && !bound.empty();
+        auto work = options.device_profile == "auto" || supplement
+            ? startup_work(options, directory, context_transfers, bound, shares, device, rank)
+            : calibration::StartupWork{};
+        DeviceBinding bind(id);
+        if (supplement && (!work.rank_shares() || !ops::current_device_blackwell())) continue;
+        const auto rates = install_startup_profile(
+            id, options.device_profile, path, std::move(work),
+            !supplement && context_transfers && options.context_cache.enabled && id == device.device,
+            [&](bool warning, const std::string& line) {
+                publish_diagnostic(options.diagnostic_observer,
+                                   warning ? DiagnosticLevel::Warning : DiagnosticLevel::Info,
+                                   "%s", line.c_str());
+            });
+        if (id == device.device) { primary = rates; }
     }
     if (options.gguf_shared_scales) {
         ops::gguf::set_matrix_shared_scales(true);
@@ -752,6 +806,7 @@ void install_device_route_profile_for(const EngineOptions& options, const Device
                            "dense matrix products of GGUF weights take one activation scale per 128 "
                            "values on Turing and newer cards (--gguf-shared-scales, lossy)");
     }
+    return primary;
 }
 
 void check_expert_route_bias(const EngineOptions& options) {
@@ -860,7 +915,6 @@ ResidencyTransition ModelInstance::resume(DeviceContext& device, DeviceSnapshot&
 
 ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& device) {
     validate_options(requested);
-    install_device_route_profile_for(requested, device);
     const auto start = Clock::now();
     // Every later stage of startup checks its options against the ones the model was loaded with, so
     // the stage split is decided once, here, and carried in the options from then on.
@@ -875,9 +929,14 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
     const auto retained_reader =
-        std::make_shared<artifact::Reader>(options.artifact_path, overlays, weight_values(options));
+        std::make_shared<artifact::Reader>(options.artifact_path, overlays, weight_source(options));
     const artifact::Reader& reader = *retained_reader;
     inspect.complete();
+    DeviceRates rates;
+    const bool rank_profiles = options.tensor_parallel && options.device_profile == "auto";
+    if (!rank_profiles) {
+        rates = install_device_route_profile_for(options, device, reader.directory(), true);
+    }
     // An automatic draft head is the artifact's optimized proposal head when it stores one: it
     // projects drafts onto a shortlist of the vocabulary instead of all of it.
     if (options.speculative.proposal_head == ProposalHead::Auto) {
@@ -986,6 +1045,12 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                 .later_pins_bytes   = models::expert_pinning(options).later_pins_bytes,
                 .locked_after_bytes = options.hybrid_experts.locked_bytes});
         device.synchronize();
+        if (rank_profiles || (options.tensor_parallel && options.device_profile == "calibrate")) {
+            const auto rank_rates = install_device_route_profile_for(
+                options, device, reader.directory(), true, model->weight_data(),
+                model->weights().text.tensor_shares);
+            if (rank_profiles) { rates = rank_rates; }
+        }
         // An automatic Host budget is sized now that the weights are in place, from what the host
         // still has; the media caches grow after startup, so they are reserved too.
         if (options.memory_budget) {
@@ -1022,8 +1087,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         instance = std::make_unique<ModelInstance>(std::move(model), options);
         frontend.complete();
         // CudaGraphMode::Auto resolves before planning prices the graphs.
-        options.cuda_graph_mode = resolved_cuda_graph_mode(
-            resolve_cuda_graphs(options, !instance->model->expert_sources().layers.empty()));
+        options.cuda_graph_mode = resolved_cuda_graph_mode(resolve_cuda_graphs(options));
         planning.emplace(options.startup_observer, StartupPhase::TargetFinalize);
         overlay_window_bytes =
             models::qwen3_5::prepare_vision_overlay(instance->parameters, device, options);
@@ -1117,6 +1181,47 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         device.synchronize();
         options.tensor_split = std::move(*refit);
     }
+    // One request with host or disk experts on one device: a prompt step carries every expert its
+    // tokens route to and the device does not hold over the bus or off the drive once, so steps of
+    // several pieces (TextParameters::prompt_piece) carry them for more tokens. The pieces keep the
+    // arithmetic and its workspace; the Engine holds the steps to a few seconds (PromptStepPacing).
+    // The longer chunk's rows take some memory of the expert cache. Where they would push the
+    // context asked for off the device, or a bank of a whole layer's experts, the chunk stays one
+    // piece.
+    std::optional<std::uint32_t> one_piece;
+    std::int64_t banks_held = 0;
+    if (requested.prefill_chunk == 0 && options.expert_residency != ExpertResidency::Device &&
+        options.max_concurrency == 1 && free_by_rank.size() == 1 &&
+        instance->parameters.text.prompt_piece() != 0) {
+        constexpr std::uint64_t kGranule = 2ULL << 20;
+        const std::uint64_t bank =
+            (models::qwen3_5::execution::NativeExpertRuntime::layer_bytes(*instance->model) +
+             kGranule - 1U) /
+            kGranule * kGranule;
+        // The banks, two at most, that fit beside one context's KV, the expert cache asked for and
+        // the memory the delivery leaves free.
+        const auto banks = [&]() -> std::int64_t {
+            const auto& curve = planner->capacity_curve();
+            const std::int64_t spare =
+                kv_capacity_spare(options.kv_capacity, curve,
+                                  (options.max_context + curve.main_page_tokens - 1U) /
+                                      curve.main_page_tokens,
+                                  free_by_rank.front())
+                    .front() -
+                static_cast<std::int64_t>((512ULL << 20) + options.expert_cache_bytes.value_or(0));
+            return spare < 0 ? 0
+                             : std::min<std::int64_t>(2, spare / static_cast<std::int64_t>(bank));
+        };
+        banks_held                 = banks();
+        const std::uint32_t narrow = std::exchange(options.prefill_chunk, 16384U);
+        plan_sequences();
+        if (banks_held != 0 && banks() == banks_held) {
+            one_piece = narrow;
+        } else {
+            options.prefill_chunk = narrow;
+            plan_sequences();
+        }
+    }
     // --max-concurrency auto: the most requests, up to the count asked for, whose recurrent states
     // and one --max-context KV window each fit beside the weights (with an explicit KV capacity,
     // whose windows it holds), the default hybrid snapshot slots yielding as they do to KV.
@@ -1186,6 +1291,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                 context_cost_hardware_class(device.props.name, device.props.major, device.props.minor),
             .prefill_signature = signature},
         options.context_cost.preset_path);
+    apply_device_transfer_rates(context_cost, rates);
     // A default count of hybrid snapshot slots that yields to the KV capacity is planned again
     // with that many fewer slots, and the capacity resolved on that plan; arena alignment may
     // leave it a little off the curve's estimate, so the smaller plan may yield further.
@@ -1246,7 +1352,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         const auto& curve             = planner->capacity_curve();
         const std::size_t granularity = vmm::granularity(device.device);
         const std::uint64_t step      = curve.bytes_per_additional_main_page_group;
-        if (shape.planes == 0 || granularity == 0 || step == 0 || step != shape.page_bytes) {
+        if (shape.planes == 0 || granularity == 0 || step == 0 ||
+            step != shape.page_bytes + shape.device_page_bytes) {
             throw std::invalid_argument(
                 "--kv-host-mib needs one device with CUDA virtual memory management and no "
                 "full-attention draft layers");
@@ -1261,15 +1368,12 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             throw std::invalid_argument(
                 "--kv-host-mib: the device lacks room for the Program beside its KV pages");
         }
-        // Main pages the device holds beside the slack: what stays device memory.
-        const std::int64_t device_pages =
-            static_cast<std::int64_t>(curve.minimum_main_page_groups) +
-            (free >= fixed ? static_cast<std::int64_t>((free - fixed) / step)
-                           : -static_cast<std::int64_t>((fixed - free + step - 1) / step));
+        KvHostTierRoom room{.device_bytes = free + curve.minimum_main_page_groups * step - fixed,
+                            .page_bytes   = shape.page_bytes,
+                            .device_page_bytes = shape.device_page_bytes};
         const std::uint64_t context_pages =
             (std::uint64_t(options.max_context) + curve.main_page_tokens - 1U) /
             curve.main_page_tokens;
-        std::uint64_t budget_pages = 0;
         if (options.kv_host_tier.automatic) {
             // Pinned host memory left once the hybrid cache's Host tier and the media caches
             // have theirs, less the headroom every pinned allocation keeps.
@@ -1288,31 +1392,28 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                                   (options.enable_vision ? std::uint64_t(options.media_cache_bytes) +
                                                                options.media_live_bytes
                                                          : 0U);
-            budget_pages = *available > taken ? (*available - taken) / step : 0;
+            room.budget_pages = *available > taken ? (*available - taken) / shape.page_bytes : 0;
         } else {
-            budget_pages = options.kv_host_tier.bytes / step;
+            room.budget_pages = options.kv_host_tier.bytes / shape.page_bytes;
         }
-        std::uint64_t target_pages =
+        const std::uint64_t target_pages =
             options.kv_capacity.mode == KvCapacityMode::Explicit
                 ? (std::uint64_t(options.kv_capacity.explicit_tokens) + curve.main_page_tokens -
-                   1U) / curve.main_page_tokens + curve.resident_main_pages
+                   1U) / curve.main_page_tokens +
+                      curve.resident_main_pages
             : options.kv_host_tier.automatic
                 ? context_pages * options.max_concurrency + curve.resident_main_pages
-                : static_cast<std::uint64_t>(std::max<std::int64_t>(device_pages, 0)) +
-                      budget_pages;
-        target_pages = std::min<std::uint64_t>(target_pages, curve.maximum_main_page_groups);
-        const std::uint64_t held = static_cast<std::uint64_t>(std::max<std::int64_t>(device_pages, 0));
-        if (target_pages > held) {
-            if (device_pages <= 0) {
-                throw std::invalid_argument(
-                    "--kv-host-mib: the device holds no KV page beside the Program");
-            }
-            const std::uint64_t host = std::min(target_pages - held, budget_pages);
-            if (host > 0) {
-                kv_host_pages   = static_cast<std::uint32_t>(host);
-                kv_device_pages = held;
-                free_by_rank.front() += host * step - slack;
-            }
+                : curve.maximum_main_page_groups;
+        const KvHostSplit split = split_kv_pool(
+            room, std::min(target_pages, std::uint64_t(curve.maximum_main_page_groups)));
+        if (split.device_pages == 0) {
+            throw std::invalid_argument(
+                "--kv-host-mib: the device holds no KV page beside the Program");
+        }
+        if (split.host_pages != 0) {
+            kv_host_pages   = static_cast<std::uint32_t>(split.host_pages);
+            kv_device_pages = split.device_pages;
+            free_by_rank.front() += split.host_pages * shape.page_bytes - slack;
         }
         if (kv_host_pages == 0) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -1352,41 +1453,63 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         // Price startup with the real allocations before the KV plan is finalized: the delivery
         // keeps free what the runtime reserves (expert_admission.h decides how much KV that is),
         // and automatic KV then resolves on what the cache left.
-        std::vector<std::uint64_t> reserved{resolution.runtime_reservation_bytes};
-        reserved.insert(reserved.end(), resolution.extra_rank_reservation_bytes.begin(),
-                         resolution.extra_rank_reservation_bytes.end());
-        const bool automatic_kv = options.kv_capacity.mode == KvCapacityMode::Automatic;
-        const std::uint64_t headroom =
-            automatic_kv ? options.kv_capacity.automatic_headroom_bytes : 0;
-        const auto& curve = planner->capacity_curve();
+        std::uint64_t kept = 0; // the first device's part of what stays free
         const std::optional<std::uint64_t> effective_expert_cache =
             options.expert_cache_bytes
                 ? options.expert_cache_bytes
                 : (options.memory_budget && options.memory_budget->multi_model_sizing
                        ? std::optional<std::uint64_t>{0ULL}
                        : std::nullopt);
-        reserved[0] = models::qwen3_5::native_expert_runtime_reservation(
-            automatic_kv, effective_expert_cache, reserved[0],
-            curve.minimum_device_reservation_bytes) + headroom;
-        for (std::size_t rank = 1; rank < reserved.size(); ++rank) {
-            reserved[rank] = models::qwen3_5::native_expert_runtime_reservation(
-                automatic_kv, effective_expert_cache, reserved[rank],
-                curve.extra_ranks[rank - 1].minimum_device_reservation_bytes) + headroom;
+        const auto deliver = [&] {
+            std::vector<std::uint64_t> reserved{resolution.runtime_reservation_bytes};
+            reserved.insert(reserved.end(), resolution.extra_rank_reservation_bytes.begin(),
+                            resolution.extra_rank_reservation_bytes.end());
+            const bool automatic_kv = options.kv_capacity.mode == KvCapacityMode::Automatic;
+            const std::uint64_t headroom =
+                automatic_kv ? options.kv_capacity.automatic_headroom_bytes : 0;
+            const auto& curve = planner->capacity_curve();
+            reserved[0]       = models::qwen3_5::native_expert_runtime_reservation(
+                                    automatic_kv, effective_expert_cache, reserved[0],
+                                    curve.minimum_device_reservation_bytes) +
+                                headroom;
+            for (std::size_t rank = 1; rank < reserved.size(); ++rank) {
+                reserved[rank] = models::qwen3_5::native_expert_runtime_reservation(
+                                     automatic_kv, effective_expert_cache, reserved[rank],
+                                     curve.extra_ranks[rank - 1].minimum_device_reservation_bytes) +
+                                 headroom;
+            }
+            kept = reserved[0];
+            // The routing profile given, else the one recorded on this family's release.
+            models::qwen3_5::execution::NativeExpertProfile profile;
+            const auto widths =
+                models::qwen3_5::execution::NativeExpertRuntime::widths(*instance->model);
+            profile.counts = models::expert_profile(
+                options.hybrid_experts.routing_profile, instance->model->info().base_artifact_id,
+                "qwen3.5-moe", widths, instance->model->info().expert_counts);
+            profile.record   = options.hybrid_experts.record_profile;
+            profile.artifact = instance->model->info().base_artifact_id;
+            return std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
+                *instance->model, device, reserved, effective_expert_cache, std::move(profile),
+                models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
+                                                            options.hybrid_experts.cpu_threads},
+                ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
+                options.cuda_graph_mode == CudaGraphMode::On);
+        };
+        try {
+            experts = deliver();
+        } catch (const DeviceMemoryExhausted&) {
+            if (!one_piece) { throw; }
         }
-        // The routing profile given, else the one recorded on this family's release.
-        models::qwen3_5::execution::NativeExpertProfile profile;
-        const auto widths = models::qwen3_5::execution::NativeExpertRuntime::widths(*instance->model);
-        profile.counts = models::expert_profile(options.hybrid_experts.routing_profile,
-                                                instance->model->info().base_artifact_id, "qwen3.5-moe",
-                                                widths, instance->model->info().expert_counts);
-        profile.record   = options.hybrid_experts.record_profile;
-        profile.artifact = instance->model->info().base_artifact_id;
-        experts          = std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
-            *instance->model, device, reserved, effective_expert_cache, std::move(profile),
-            models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
-                                                        options.hybrid_experts.cpu_threads},
-            ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
-            options.cuda_graph_mode == CudaGraphMode::On);
+        if (one_piece && experts && std::int64_t(experts->memory(0).banks) < banks_held) {
+            experts.reset();
+        }
+        if (!experts) {
+            // The rows of the wider chunk took what a bank needed after all.
+            options.prefill_chunk = *one_piece;
+            plan_sequences();
+            resolution = resolve_capacity();
+            experts    = deliver();
+        }
         experts->set_route_bias(options.hybrid_experts.route_bias,
                                 options.hybrid_experts.route_bias_prompts);
         if (const std::string cpu = experts->cpu_description(); !cpu.empty()) {
@@ -1395,26 +1518,44 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                                cpu.c_str(), options.hybrid_experts.dma_share ? "fixed share"
                                                                              : "by measured speeds");
         }
-        free_by_rank = free_bytes_by_rank(device, kernel_reserve(options),
-                                          options.wddm_evictable_budget,
-                                          instance->model->storage_stats().device_capacity_bytes);
-        if (options.memory_budget) {
-            const auto& uploaded = instance->model->storage_stats().device_capacity_by_rank;
-            for (std::size_t rank = 0; rank < free_by_rank.size() && rank < device.size(); ++rank) {
-                const int ordinal = device.rank(rank).device;
-                for (const DeviceMemoryCeiling& ceiling : options.memory_budget->devices) {
-                    if (ceiling.device != ordinal) { continue; }
-                    const auto emem = experts->memory(rank);
-                    const std::uint64_t used =
-                        (rank < uploaded.size() ? uploaded[rank] : 0ULL) + emem.cache_bytes +
-                        emem.bank_bytes + emem.metadata_bytes;
-                    const std::uint64_t cap =
-                        ceiling.budget_bytes > used ? ceiling.budget_bytes - used : 0ULL;
-                    free_by_rank[rank] =
-                        std::min<std::size_t>(free_by_rank[rank], static_cast<std::size_t>(cap));
-                    break;
+        const auto measure = [&] {
+            free_by_rank = free_bytes_by_rank(
+                device, kernel_reserve(options), options.wddm_evictable_budget,
+                instance->model->storage_stats().device_capacity_bytes);
+            if (options.memory_budget) {
+                const auto& uploaded = instance->model->storage_stats().device_capacity_by_rank;
+                for (std::size_t rank = 0; rank < free_by_rank.size() && rank < device.size();
+                     ++rank) {
+                    const int ordinal = device.rank(rank).device;
+                    for (const DeviceMemoryCeiling& ceiling : options.memory_budget->devices) {
+                        if (ceiling.device != ordinal) { continue; }
+                        const auto emem = experts->memory(rank);
+                        const std::uint64_t used =
+                            (rank < uploaded.size() ? uploaded[rank] : 0ULL) + emem.cache_bytes +
+                            emem.bank_bytes + emem.metadata_bytes;
+                        const std::uint64_t cap =
+                            ceiling.budget_bytes > used ? ceiling.budget_bytes - used : 0ULL;
+                        free_by_rank[rank] = std::min<std::size_t>(
+                            free_by_rank[rank], static_cast<std::size_t>(cap));
+                        break;
+                    }
                 }
             }
+        };
+        measure();
+        // Under WDDM the device may have less left than the cache was sized to leave: an elastic
+        // one gives the difference back, as long as that shows in what is free.
+        const std::size_t left = free_by_rank.front();
+        for (std::size_t before = 0; experts->elastic() && free_by_rank.front() < kept &&
+                                     free_by_rank.front() > before;) {
+            before = free_by_rank.front();
+            if (experts->give_way(kept - before) == 0) { break; }
+            measure();
+        }
+        if (free_by_rank.front() > left) {
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "expert cache: gave %llu MiB back to the KV cache and the workspace",
+                               static_cast<unsigned long long>((free_by_rank.front() - left) >> 20));
         }
         resolution = resolve_capacity();
     }

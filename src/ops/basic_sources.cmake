@@ -4,12 +4,15 @@ if(NINFER_WINDOWS_KERNEL_DLL)
   add_library(ninfer_device_tier OBJECT "${CMAKE_CURRENT_LIST_DIR}/common/device_tier.cu")
   ninfer_internal_includes(ninfer_device_tier)
   ninfer_cuda_archive(ninfer_device_tier)
-  add_library(ninfer_device_route OBJECT "${CMAKE_CURRENT_LIST_DIR}/common/device_route.cpp")
+  add_library(ninfer_device_route OBJECT
+    "${CMAKE_CURRENT_LIST_DIR}/common/device_route.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/common/bf16_lt.cpp")
   ninfer_internal_includes(ninfer_device_route)
-  target_link_libraries(ninfer_device_route PRIVATE ${NINFER_CUDART_TARGET})
+  target_link_libraries(ninfer_device_route PRIVATE ${NINFER_CUDART_TARGET} ${NINFER_CUBLAS_TARGET})
 else()
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/common/device_route.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/common/bf16_lt.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/common/device_tier.cu")
 endif()
 
@@ -78,6 +81,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/hyper_connection/prompt_read.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ple_inject/ple_inject.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ple_inject/ngram_rows.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/ple_inject/ngram_step_rows.cu"
   "${CMAKE_CURRENT_LIST_DIR}/qsa_indexer/qsa_indexer.cu"
   "${CMAKE_CURRENT_LIST_DIR}/sparse_attention/byte_attention.cu"
   "${CMAKE_CURRENT_LIST_DIR}/sparse_attention/sealed.cu"
@@ -86,7 +90,14 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/kv_stream/kv_stream.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_route/moe_route.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/dense_rows.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/moe_experts/stq_decode.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/moe_experts/stq_products.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/stq_rows.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/moe_experts/tcq_rows.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/linear/nf/nf_plain.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/linear/nf/nf_rows.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/linear/nf/rotated_table.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/rotation/hadamard_mix.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_experts_bf16.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/expert_rotation.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/expert_sum.cu"
@@ -142,7 +153,8 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     set(gguf_cpu_avx_flags -mavx -msse4.1 -mno-avx2 -mno-fma)
     set(gguf_cpu_avx2_flags -mavx2 -mfma -mf16c -ffp-contract=off)
     set(gguf_cpu_avx_vnni_flags ${gguf_cpu_avx2_flags} -mavxvnni)
-    set(gguf_cpu_avx512_vnni_flags ${gguf_cpu_avx2_flags} -mavx512f -mavx512vl -mavx512vnni)
+    set(gguf_cpu_avx512_vnni_flags ${gguf_cpu_avx2_flags} -mavx512f -mavx512vl -mavx512bw
+      -mavx512dq -mavx512vnni -mbmi2)
   endif()
   include(CheckCXXSourceCompiles)
   set(CMAKE_REQUIRED_FLAGS ${gguf_cpu_avx_vnni_flags})

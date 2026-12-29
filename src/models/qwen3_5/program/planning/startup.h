@@ -75,7 +75,8 @@ struct PersistentLayout {
     std::vector<GdnReplayRecordLayout> extra_replay_records;
     std::optional<DFlashPersistentLayout> dflash;
     qwen3_5::RoundStateLayout round;
-    TensorLayout prefill_hidden;
+    // Empty with prompt chunks of several pieces (WorkspacePlan::hidden_offset).
+    std::optional<TensorLayout> prefill_hidden;
     std::optional<TensorLayout> score_hidden;
     std::optional<TensorLayout> token_counts;
     std::optional<TensorLayout> sampling_config;
@@ -84,6 +85,10 @@ struct PersistentLayout {
     std::optional<TensorLayout> grammar_masks;
     // One per rank with LoRA adapters or control vectors; empty without.
     std::vector<SteeringRankLayout> steering;
+    // --kv-recall: a page record of the index for every attention layer and physical page, U8
+    // [page bytes, pages, layers], and the page numbers a build reads, I32.
+    std::optional<TensorLayout> kv_recall_index;
+    std::optional<TensorLayout> kv_recall_pages;
     // Pinned Host cost of one complete Main Text KV page group, taken from the same planned
     // geometry the Device pool binds. The Host RAM budget compares one StateImage against the Main
     // pages a re-prefill of the gap it covers would pin, and that comparison is denominated in
@@ -121,6 +126,13 @@ struct WorkspacePlan {
     // EngineOptions::prompt_logprobs: one tile of logits and the head's scratch.
     std::size_t prompt_score     = 0;
     std::size_t general_capacity = 0;
+    // With prompt chunks of several pieces: what every pass but a wider step than one piece needs
+    // of the general region, and the final hidden states of a chunk, past everything else (in the
+    // persistent plan without such chunks). 0 without them.
+    std::size_t piece_capacity  = 0;
+    std::size_t hidden_offset   = 0;
+    std::size_t hidden_bytes    = 0;
+    std::int32_t hidden_columns = 0;
     // Resident: folded into capacity after the general region. Overlay: the per-window encode
     // plan, borrowed per item, and nothing but the MTP bridge column lives in this workspace.
     std::optional<VisionWorkspacePlan> vision;
@@ -136,6 +148,7 @@ struct SequencePlanningInputs {
     std::uint32_t capacity                  = 0;
     std::uint32_t max_concurrency           = 1;
     std::uint32_t prefill_chunk             = 0;
+    std::uint32_t prompt_piece              = 0;
     bool fast_prefill_kernel                = false;
     bool invariant_attention                = false;
     std::uint32_t draft_window              = 0;
@@ -148,6 +161,7 @@ struct SequencePlanningInputs {
     ProposalHead proposal_head              = ProposalHead::Full;
     ops::RopeYarn rope_yarn;
     MtpAttentionWindow mtp_attention_window;
+    KvRecall kv_recall;
     models::LoadOptions features;
     std::optional<std::uint64_t> expert_cache_bytes;
     bool use_cuda_graph    = true;
@@ -163,6 +177,8 @@ struct SequencePlanningInputs {
     // distribution at the keys of the columns they fill (runtime::draft_sampling).
     bool gumbel_sampling   = false;
     int device             = 0;
+    // The workspace plan visits each rank under the device that owns its launches.
+    std::vector<int> rank_devices;
     ContextCacheOptions context_cache;
     // Main KV pages that stay allocated for the life of the Engine (injected graft prefixes). The
     // pool grows by this many so requests keep the capacity that was asked for.
@@ -185,6 +201,8 @@ struct SequencePlanImpl {
     std::uint32_t main_page_groups          = 0;
     std::uint32_t max_concurrency           = 1;
     std::uint32_t prefill_chunk             = 0;
+    // What a layer takes of a prompt chunk of several pieces in one call; 0 where chunks are one.
+    std::uint32_t prompt_piece              = 0;
     bool fast_prefill_kernel                = false;
     // --invariant-attention: the text cache's calls take fixed key segments.
     bool invariant_attention                = false;
@@ -199,6 +217,7 @@ struct SequencePlanImpl {
     ProposalHead proposal_head              = ProposalHead::Full;
     ops::RopeYarn rope_yarn;
     MtpAttentionWindow mtp_attention_window;
+    KvRecall kv_recall;
     models::LoadOptions features;
     std::optional<std::uint64_t> expert_cache_bytes;
     bool use_cuda_graph    = true;

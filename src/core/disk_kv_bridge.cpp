@@ -1,5 +1,7 @@
 #include "core/disk_kv_bridge.h"
 
+#include "core/thread_batch.h"
+
 #include <algorithm>
 #include <filesystem>
 #include <stdexcept>
@@ -29,7 +31,7 @@ DiskKVBridge::DiskKVBridge(Options options) : options_(std::move(options)) {
         throw std::invalid_argument("disk KV tier needs a path, a budget, and a main page stride");
     }
     std::error_code error;
-    std::filesystem::create_directories(options_.base_path, error);
+    if (!options_.read_only) { std::filesystem::create_directories(options_.base_path, error); }
     if (error) {
         throw std::runtime_error(options_.base_path +
                                  ": cannot create the disk KV directory: " + error.message());
@@ -49,6 +51,7 @@ DiskKVBridge::DiskKVBridge(Options options) : options_(std::move(options)) {
         store.capacity_bytes      = budget;
         store.verify_crc          = options_.verify_crc;
         store.defer_index_updates = true;
+        store.read_only           = options_.read_only;
         target.store              = std::make_unique<DiskKVStore>(std::move(store));
     };
     open(DiskKVKind::MainKV, options_.main_page_stride, main_share);
@@ -60,17 +63,12 @@ DiskKVBridge::DiskKVBridge(Options options) : options_(std::move(options)) {
     if (options_.direct_storage) { direct_reader_ = DirectStorageReader::open(); }
     workers_.reserve(kWorkerCount);
     for (std::size_t i = 0; i < kWorkerCount; ++i) {
-        workers_.emplace_back([this] { worker_loop(); });
+        workers_.start([this] { worker_loop(); });
     }
 }
 
 DiskKVBridge::~DiskKVBridge() {
-    {
-        std::lock_guard lock(queue_mutex_);
-        quit_ = true;
-    }
-    queue_cv_.notify_all();
-    for (std::thread& worker : workers_) { worker.join(); }
+    workers_.stop();
     flush_indexes();
 }
 
@@ -297,11 +295,11 @@ bool DiskKVBridge::restore_pages(std::span<const DiskKVIdentity> ids, DiskKVKind
         }
     };
     const std::size_t helpers = std::min(kReaders, ids.size()) - (ids.empty() ? 0 : 1);
-    std::vector<std::thread> readers;
+    ThreadBatch readers;
     readers.reserve(helpers);
-    for (std::size_t i = 0; i < helpers; ++i) { readers.emplace_back(read); }
+    for (std::size_t i = 0; i < helpers; ++i) { readers.start(read); }
     read();
-    for (std::thread& reader : readers) { reader.join(); }
+    readers.join();
     std::lock_guard lock(stats_mutex_);
     if (intact.load()) {
         stats_.restores += ids.size();

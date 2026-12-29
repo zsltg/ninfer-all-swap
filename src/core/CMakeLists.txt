@@ -4,6 +4,7 @@
 # it, with the requirements declared here, instead of compiling copies of these units.
 add_library(ninfer_core_device STATIC
   device.cu
+  device_probe.cu
   device_launch.cpp
   device_wait.cu
   nvlink.cpp
@@ -67,6 +68,7 @@ add_library(ninfer_core STATIC
   expert_direct.cpp
   paged_kv_cache.cpp
   kv_expert_loan.cpp
+  workspace_expert_loan.cpp
   linear_attention_state.cpp
   layout.cpp
   tensor.cpp

@@ -36,7 +36,14 @@ public:
         // (the KV host tier): strictly increasing. The device reads and writes them across the
         // bus at their home addresses; they are never lent or released.
         std::vector<std::size_t> host_granules;
+        // A second address range over the arena (shadow_offset), empty for none: every device
+        // granule lies there again at its home offset, and host granule i of `host_granules` is
+        // backed there by the device granule shadow_granules[i], which several may share, or by its
+        // own host memory where that is kInPlace. A pool with a shadow releases no granules.
+        std::vector<std::size_t> shadow_granules;
     };
+
+    static constexpr std::size_t kInPlace = static_cast<std::size_t>(-1);
 
     struct LeaseStats {
         double lease_seconds     = 0.0;
@@ -89,12 +96,16 @@ public:
     // Stable home mapping backing the persistent arena for the process lifetime.
     [[nodiscard]] DeviceSpan arena() const noexcept;
     [[nodiscard]] std::size_t granularity() const noexcept;
+    [[nodiscard]] int device() const noexcept;
     // Granules covering the lendable prefix; indices beyond this are permanently resident.
     [[nodiscard]] std::size_t lendable_granules() const noexcept;
     [[nodiscard]] std::size_t window_capacity_bytes() const noexcept;
     // Whether a granule is backed by host memory, and how many bytes the host backs in all.
     [[nodiscard]] bool host_granule(std::size_t granule) const noexcept;
     [[nodiscard]] std::size_t host_bytes() const noexcept;
+    // What turns an arena address into its shadow address; zero without a shadow. Two addresses of
+    // one granule agree only between kernels and copies that a stream orders.
+    [[nodiscard]] std::ptrdiff_t shadow_offset() const noexcept;
     [[nodiscard]] bool lease_open() const noexcept;
     [[nodiscard]] bool poisoned() const noexcept;
 
@@ -131,10 +142,12 @@ public:
 
     // Gives the physical pieces of resident granules back to the device, for another owner (an
     // expert cache) to allocate; their home addresses stay reserved and unmapped. restore_granules
-    // backs released granules at home again with fresh pieces whose contents are undefined, or,
-    // when the device cannot supply them all, releases what it created and throws. Like lease(),
-    // neither quiesces a stream: the caller guarantees that the granules lie entirely inside KV
-    // pages that no work addresses. A suspend needs every granule restored first.
+    // backs released granules at home again with pieces it clears, or, when the device cannot
+    // supply them all, releases what it created and throws. The driver hands out cleared memory;
+    // from another owner of the process a piece would come with that owner's bytes.
+    // Like lease(), neither quiesces a stream: the caller guarantees that the granules lie
+    // entirely inside KV pages that no work addresses. A suspend needs every granule restored
+    // first. Both pass the pieces through a vmm::GranuleExchange where one is open.
     void release_granules(std::span<const std::size_t> granules);
     void restore_granules(std::span<const std::size_t> granules);
     [[nodiscard]] std::size_t released_granules() const noexcept;

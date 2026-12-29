@@ -7,6 +7,7 @@
 #include "core/paged_kv_view.h"
 #include "ops/common/device_multiprocessors.h"
 #include "ops/common/device_route.h"
+#include "ops/softmax_attention/dense/causal_cache/pv_route.h"
 #include "ops/common/device_tier.h"
 #include "ops/kv_cache/append/launch.h"
 #include "ops/kv_cache/d256_profile.h"
@@ -29,14 +30,14 @@ namespace ninfer::ops::detail {
 namespace {
 
 // Sums each key tile's PV products in FP16 on the packed-value INT8 prompt kernels where the
-// device profile's "attn_pv_f16" says "on"; NINFER_PROMPT_PV_F16=0|1 overrides the profile.
-[[maybe_unused]] bool prompt_pv_f16() {
+// device profile's "attn_pv_f16/prompt" says "on"; NINFER_PROMPT_PV_F16=0|1 overrides the profile.
+[[maybe_unused]] bool prompt_pv_f16(KvCacheStorage storage, int q, int kv) {
     static const int forced = [] {
         const char* value = std::getenv("NINFER_PROMPT_PV_F16");
         return value == nullptr ? -1 : (value[0] == '1' ? 1 : 0);
     }();
     if (forced >= 0) { return forced == 1; }
-    return device_route_schedule("attn_pv_f16", 1) == "on";
+    return pv_schedule(true, storage, q, kv);
 }
 
 // Packs one KV head's query heads into each INT8 prompt tile (causal_attention_prompt_i8_kernel's
@@ -124,7 +125,8 @@ void causal_attention_prompt_attention_launch_for(const CacheView& cache, Prompt
             const bool pv_coding = launch.coding == CausalI8Coding::Lloyd4 ||
                                    launch.coding == CausalI8Coding::Int4E8 ||
                                    launch.coding == CausalI8Coding::PackedValues;
-            launch.pv_f16 = pv_coding && !current_device_pre_turing() && prompt_pv_f16();
+            launch.pv_f16 = pv_coding && !current_device_pre_turing() &&
+                            prompt_pv_f16(cache.storage, launch.q_heads, launch.kv_heads);
             if (launch.coding == CausalI8Coding::Int8) {
                 launch_prompt_i8<Geometry, Form, false>(launch);
             } else {
@@ -174,6 +176,18 @@ bool causal_attention_prompt_fast_kernel(KvCacheStorage storage, bool requested)
     // the profile never selects it. The flag or NINFER_PROMPT_FAST=1 (diagnosis) is its only route.
     if (storage == KvCacheStorage::Fp8E4M3Row256) { return false; }
     return device_route_schedule("attn_prompt_fast", 1) == "on";
+}
+
+bool causal_prompt_takes_wide_rows(std::int32_t tokens, std::int32_t heads, std::int32_t narrow,
+                                   std::int32_t wide, std::int64_t percent) {
+    const auto forced = device_route_schedule("attn_prompt_rows", tokens);
+    if (!forced.empty()) { return forced == "wide"; }
+    const std::int64_t multiprocessors = current_device_multiprocessors(80);
+    const auto waves                   = [&](std::int32_t rows) {
+        const std::int64_t blocks = std::int64_t{(tokens + rows - 1) / rows} * heads;
+        return (blocks + multiprocessors - 1) / multiprocessors;
+    };
+    return waves(wide) * percent < waves(narrow) * 100;
 }
 
 CausalPromptI8FastSplitPolicy causal_attention_prompt_fast_split_policy() {

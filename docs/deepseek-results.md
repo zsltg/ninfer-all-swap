@@ -111,6 +111,24 @@ model file in the page cache:
 
 One run per row; no spread is measured.
 
+### Short prompts with experts in RAM
+
+With host experts a prompt step of up to 64 tokens shares its misses with the CPU, as a decode call
+does. Time to the first token of the Coder build IQ2_XXS on an RTX 3090 (370 W, PCIe 4.0 x16, 10
+threads of a Threadripper PRO 3955WX, `--expert-cache-mib 4096`), the median of four prompts, December
+27, 2026. "Copied" is release 2026-12-26.21, which copied every miss of a prompt; both ran with
+`--no-ngram-table`, so the times leave out the Engram table's reads:
+
+| New tokens | Copied | Shared | After 3,000 cached tokens: copied | shared |
+|---:|---:|---:|---:|---:|
+| 16 | 530 ms | 344 ms | 463 ms | 312 ms |
+| 24 | 599 ms | 414 ms | 633 ms | 418 ms |
+| 32 | 809 ms | 544 ms | 723 ms | 489 ms |
+| 48 | 1,013 ms | 707 ms | 971 ms | 685 ms |
+| 64 | 1,042 ms | 780 ms | 1,059 ms | 806 ms |
+| 96 | 1,255 ms | 1,250 ms | 1,230 ms | 1,227 ms |
+| 128 | 1,319 ms | 1,322 ms | 1,374 ms | 1,370 ms |
+
 ### The decode step on one RTX 4090
 
 On October 26, Nsight Systems (`nsys profile --trace=cuda --cuda-graph-trace=node`) traced one
@@ -190,6 +208,11 @@ tok/s. On a host of the same type the release build of `ed8338c52` prefills 8,08
 tok/s with host experts and 341 with disk experts ([per card](#per-card)).
 
 ### Per card
+
+This section measures the 1017 release with an October build. The 1214 release ran on five cards on
+December 23 and 24 ([its
+table](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#gsq-rco-iq1_m)); the two
+tables differ in the checkpoint and the build.
 
 October 26, 2026, one rented host per card ran the native release build of `ed8338c52` (the CUDA
 13.4 Linux archive) with the same prompts and `ninfer-serve --max-context 16384 --max-concurrency 1`

@@ -884,6 +884,24 @@ void test_prompt_and_output() {
         const Turn turn            = generate(frontend, continued, bytes(" is 4."), true);
         expect(turn.content == " is 4." && turn.reasoning.empty(),
                "continued answer: " + turn.content);
+        // Structured output continues in the open message: the JSON, then the turn's end.
+        const auto state =
+            frontend
+                .make_output_session(continued, {}, {}, {},
+                                     ninfer::StructuredOutputOptions{
+                                         .kind = ninfer::StructuredOutputKind::JsonObject})
+                .grammar_state();
+        std::vector<std::uint32_t> mask((kTokens + 31) / 32);
+        const auto admits = [&](ninfer::TokenId next) {
+            std::fill(mask.begin(), mask.end(), 0U);
+            state->fill_masks(mask, {});
+            return (mask[next / 32] & (1U << (next % 32))) != 0;
+        };
+        expect(admits('{') && !admits('x') && !admits('t'),
+               "structured output in an open answer starts with the JSON");
+        state->accept(std::vector<ninfer::TokenId>{'{', '}'});
+        expect(admits(kEotId) && !admits(kEomId) && !admits('x'),
+               "structured output in an open answer ends the turn after the JSON");
     }
     {
         // Structured output: the headers and any reasoning, the answer's header, then the JSON.
@@ -1229,6 +1247,28 @@ void test_thinking_control() {
     expect(content == "OK", "the answer after the control: " + content);
 }
 
+// The output of a prompt without a chat template: every token is content, the reasoning too, and
+// special tokens have no text.
+void test_plain_text() {
+    const auto frontend = muse_frontend();
+    auto session        = frontend.make_output_session(frontend.prepare_tokens({'H', 'i'}), {},
+                                                       ninfer::OutputOptions{.plain_text = true});
+    std::string text;
+    for (const ninfer::TokenId token : joined({to("self"),
+                                               {kMessageId},
+                                               bytes("ab"),
+                                               {kEomId, kStartId},
+                                               to("user"),
+                                               {kMessageId},
+                                               bytes("OK")})) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+            text += delta.channel == ninfer::OutputChannel::Content ? delta.text : "!";
+        }
+    }
+    expect(text == " to=selfab to=userOK", "plain text: [" + text + "]");
+}
+
 } // namespace
 
 int main() {
@@ -1236,6 +1276,7 @@ int main() {
         test_chat_template();
         test_prompt_and_output();
         test_reasoning_closed();
+        test_plain_text();
         test_tool_calls();
         test_thinking_control();
     } catch (const std::exception& error) {

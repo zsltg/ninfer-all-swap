@@ -2,6 +2,7 @@
 
 #include "artifact/schema.h"
 #include "core/qtype.h"
+#include "core/thread_batch.h"
 #include "core/weight_view.h"
 
 #include <algorithm>
@@ -232,11 +233,11 @@ void transcode_row_split(QType target, std::span<const std::uint64_t> shape,
         transcode_rows(codec, source_geometry, target_geometry, source, destination, 0, rows);
         return;
     }
-    std::vector<std::thread> pool;
-    pool.reserve(static_cast<std::size_t>(workers - 1));
     std::vector<std::exception_ptr> failures(static_cast<std::size_t>(workers));
+    ThreadBatch pool;
+    pool.reserve(static_cast<std::size_t>(workers - 1));
     for (std::uint64_t worker = 1; worker < workers; ++worker) {
-        pool.emplace_back([&, worker] {
+        pool.start([&, worker] {
             try {
                 transcode_rows(codec, source_geometry, target_geometry, source, destination,
                                rows * worker / workers, rows * (worker + 1) / workers);
@@ -251,7 +252,7 @@ void transcode_row_split(QType target, std::span<const std::uint64_t> shape,
     } catch (...) {
         failures[0] = std::current_exception();
     }
-    for (std::thread& thread : pool) { thread.join(); }
+    pool.join();
     for (const std::exception_ptr& failure : failures) {
         if (failure) { std::rethrow_exception(failure); }
     }

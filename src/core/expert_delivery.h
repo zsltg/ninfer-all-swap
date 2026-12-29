@@ -89,15 +89,17 @@ struct ExpertCpuOptions {
     std::size_t input_bytes = 0, product_bytes = 0;
     double share = 0;          // the share of a call's missing experts the CPU computes
     bool balance = false;      // instead, the split whose copies and products end soonest
-    std::uint32_t threads = 0; // the CPU pool, the service thread included; 0: pool_cpu_count()
+    // The CPU pool, the service thread included; 0: pool_cpu_count(), of disk experts
+    // file_pool_place().
+    std::uint32_t threads    = 0;
     std::uint32_t first_core = 0; // the pool's first physical core (another pool holds those before)
 };
 
 struct ExpertDeliveryOptions {
     std::uint32_t pair_capacity = 0;
     // The experts a token routes through a layer: a decode pass's routes, the scale of a routing
-    // profile's and a prompt's counts in the tier (ExpertTier::steady). 0: a profile and a prompt
-    // place experts only into free slots and leave the counts to the decode.
+    // profile's counts in the tier (ExpertTier::steady). 0: a profile places experts only into free
+    // slots and leaves the counts to the decode.
     std::uint32_t top_k = 0;
     // Persistent cache only; the layer banks are separate. Both explicit and automatic cache keep
     // keep_free_bytes free after physical allocation rounding.
@@ -110,8 +112,9 @@ struct ExpertDeliveryOptions {
     // What else the owner placed on the device, for an error that finds it short: "12,288 MiB of
     // weights, 9,216 MiB of attention caches for 393,216 positions".
     std::string residents;
-    // Disk only: the two pinned halves that reads of the artifact's files fill while the other's
-    // copies run. Mistral 5 Nano with disk experts, the file in the page cache and no drafts
+    // Disk only: the pinned memory that reads of the artifact's files fill, in four parts: while one
+    // or two are read, the copies of the others run. In two halves, each read to its end before the
+    // next began, Mistral 5 Nano with disk experts, the file in the page cache and no drafts
     // reached the first token of 4,096 and 64,000 tokens in 1.87-1.88 and 9.23-9.25 s with 16 MiB
     // against 2.03-2.05 and 9.39-9.40 s with 128 MiB on an RTX 4090 (i9-13900KF), and in 0.97-1.03
     // and 6.28-6.35 s against 1.33-1.77 and 6.66-6.70 s on an RTX 5090 (Ryzen 9 9950X3D); 8 and 32
@@ -119,7 +122,7 @@ struct ExpertDeliveryOptions {
     // 7B12) took 2.46-2.49 and 18.94-18.97 s against 2.89-3.06 and 19.13-19.44 s (2.34-2.37 and
     // 18.73-18.78 s with 8 MiB).
     std::uint64_t staging_bytes = 16ULL << 20;
-    // Disk only: the two halves of the direct path's device window (core/expert_direct.h).
+    // Disk only: the two parts of the direct path's device window (core/expert_direct.h).
     std::uint64_t direct_bytes = 128ULL << 20;
     // Disk only: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads disk{};
@@ -139,13 +142,20 @@ struct ExpertDeliveryOptions {
     // Which experts the cache holds once it is full (core/expert_tier.h), a pool per slot size.
     ExpertTierOptions tier{};
     ExpertCpuOptions cpu{};
-    // Whether the calls' copies and their post work's run as kernel launches on the delivery's copy
-    // streams that read their sources in place (core/mapped_host_copy.h, SegmentCopies) instead of
-    // the copy engine. Where a device's copies queue behind one another (serialized_copy_queue),
-    // a copy-engine copy could wait behind the copies a replayed graph queued after a layer's
-    // device-side wait for the call, and the wait would never end. Unset:
-    // copy_kernel_default(device_waits).
+    // Whether a captured call's copies (its missing experts, their table entries, the CPU's
+    // products) run as kernels of the graph beside its cached pairs and before the missing ones,
+    // which read their sources in place once the service has listed them (core/mapped_host_copy.h,
+    // SegmentCopies). The service then submits no device work for a replay, and waits only until
+    // the device has copied a list whose memory it fills again.
+    // Under WDDM work it submitted while the replay waited on the device for it never ran, neither
+    // the copy engine's nor a kernel (#357, #444). Eager calls copy with the copy engine: only the
+    // host waits for those. The default follows copy_kernel_default for this rank.
     std::optional<bool> copy_kernel;
+    // With it, the pinned memory that a replayed call's file reads (and experts in ordinary host
+    // memory) pass through, in four parts, a list of copies each; direct reads take the direct
+    // window's two. A captured call enqueues as many lists as every expert it can route needs, so
+    // smaller parts lengthen its graph.
+    std::uint64_t replay_staging_bytes = 128ULL << 20;
     // Whether a replayed CUDA Graph may wait on the device for the calls (the owner captures
     // graphs); without, only the host waits for them.
     bool device_waits = true;
@@ -246,10 +256,9 @@ struct ExpertDeliveryMemory {
 // the other layer whose wide call followed its last wide call (narrow calls between prompts do not
 // change that order); one with them leaves the next layer's misses to the CPU and the bus by the
 // measured split instead of bringing in the whole layer. A wide call promotes its most routed
-// experts from the bank by device copies: into free cache slots up to the layer's share, then, with
-// top_k, into the slots of colder experts by the tier's scores, its routes joining the tier's
-// counts scaled down to the decode's steady sum (ExpertTier::prompt). A prompt so places the cache
-// its reply starts with, and a long one never outweighs the reply's own routes. While only narrow
+// experts from the bank by device copies into free cache slots, up to the layer's share. It evicts
+// nothing and leaves the tier's counts alone: the experts that earlier replies routed serve the
+// next reply better than those of its prompt (docs/flash-experts.md). While only narrow
 // calls run, the banks are lent to the cache (ExpertDeliveryOptions::lend_banks): a narrow call's
 // miss that no free cache slot takes enters a free slot of a lent bank, else the slot of the
 // coldest expert of both that the call does not route, and stays there. A round candidate that a
@@ -291,6 +300,11 @@ public:
     [[nodiscard]] Call begin(std::size_t layer, const std::int32_t* ids, std::uint32_t pairs,
                              cudaStream_t stream, std::span<const Input> inputs = {});
     void await(cudaStream_t stream);
+    // Before the launch of a graph that captured calls: ends the copies that earlier eager calls
+    // left under way, which could wait for the graph while it waits for the service, and stops the
+    // next bank's filling. Does nothing where the copy engine serves the replays, or after no eager
+    // call.
+    void settle();
     // Projection-major [aliases][experts], including aliases into the same blob.
     [[nodiscard]] const void* const* tables(std::size_t layer) const;
     // The route bias `bias` toward layer `layer`'s experts in the cache or a lent bank (alias 0 of
@@ -305,6 +319,10 @@ public:
     // Drain before suspend. Invalidate preserves allocations and graph addresses for restore.
     void drain();
     void invalidate();
+    // After a call that failed because a file read did (FileReadError), once the caller has given
+    // up the pass: ends the work under way and forgets the failure and what the cache and the banks
+    // hold, so that the next call reads its experts again. Any other failure is thrown again.
+    void recover();
     void release_device_backing(); // drain first, then release every transport device allocation
     void restore_device_backing(); // map at the same addresses and invalidate residency
     [[nodiscard]] std::uint64_t state_backing_bytes() const noexcept;
@@ -333,14 +351,20 @@ public:
     // the cache has fewer, from the pools that hold the largest shares of their experts, keeping
     // each pool's most routed ones (moved into its remaining slots when they sat past them);
     // grow_cache takes free device memory, beyond keep_free_bytes, for empty slots, to the pools
-    // that hold the smallest shares. make_room is for memory that stays taken for long (a growing
-    // KV cache): when the slots hold less than `bytes`, it gives the second layer bank back, and
-    // the slots keep what that frees beyond `bytes`. grow_cache takes the bank again, with slots
-    // where free memory falls short, once enough of them stay beside it. All return the device
-    // bytes they freed or took. Graphs stay valid.
+    // that hold the smallest shares (under WDDM what an open vmm::GranuleExchange holds, and more
+    // only when it is worth a wait for the driver). make_room is for memory that stays taken for
+    // long (a growing KV cache): when the slots hold less than `bytes`, it gives the second layer
+    // bank back, and the slots keep what that frees beyond `bytes`. grow_cache takes the bank
+    // again, with slots where free memory falls short, once enough of them stay beside it. give_way
+    // shrinks by what `bytes` need beyond the free memory past keep_free_bytes (under WDDM beyond
+    // what an open vmm::GranuleExchange holds). All return the device bytes they freed or took.
+    // Graphs stay valid. growable_bytes is what the cache can still take for the experts and the
+    // bank it lacks, within an explicit size.
     std::uint64_t shrink_cache(std::uint64_t bytes);
+    std::uint64_t give_way(std::uint64_t bytes);
     std::uint64_t make_room(std::uint64_t bytes);
     std::uint64_t grow_cache();
+    [[nodiscard]] std::uint64_t growable_bytes() const;
     // The free device memory grow_cache leaves (ExpertDeliveryOptions::keep_free_bytes).
     void set_keep_free_bytes(std::uint64_t bytes);
     // Hard per-Engine byte ceiling enforced by grow_cache independently of device free memory.

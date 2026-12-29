@@ -100,10 +100,10 @@ enum class QType : std::uint16_t {
     GGUF_TQP5  = 46,
     GGUF_TQP6  = 47,
     GGUF_TQP7  = 48,
-    // OrbitQuant's STQ weights (TrellisTiles only): 16 x 16 tiles of 1.5 to 4 bits a weight whose
+    // OrbitQuant's STQ weights (TrellisTiles only): 16 x 16 tiles of 1 to 8 bits a weight whose
     // trellis windows hash to unit-variance values (orbitquant/stq_format.h), times one BF16 norm
     // per row over sqrt(K). They multiply an input in the matrix's own rotated basis (RpbhInput).
-    // STQ1_5, STQ1_75 and STQ2_5 below are the widths that only routed experts have.
+    // STQ1_5, STQ1_75, STQ2_5 and STQ5 are below, and STQ_ROW_BF16 for the other widths.
     STQ2_ROW_BF16 = 49,
     STQ3_ROW_BF16 = 50,
     STQ4_ROW_BF16 = 51,
@@ -116,12 +116,32 @@ enum class QType : std::uint16_t {
     // ggml-common.h describes. T3_2: 512 values {-1, 0, 1} in four groups of 128, each times one
     // entry of a fixed grid of 256 FP32 scales. P5_1: 128 values {-2 .. 2} times one binary16 d.
     // One bank mixes experts of both (ops::GgufExpertTable).
-    GGUF_T3_2 = 54,
-    GGUF_P5_1 = 55,
+    GGUF_T3_2        = 54,
+    GGUF_P5_1        = 55,
     STQ1_5_ROW_BF16  = 56,
     STQ1_75_ROW_BF16 = 57,
     STQ2_5_ROW_BF16  = 58,
+    // Fermion Research's codes (Neutrino-2, CodeRows only), in rows of whole 32-bit words with FP16
+    // scales after every row's codes. They multiply an input that ops::HadamardMix has rotated.
+    // TCQ*: 1 to 2 bits a weight, a circular stream of 144 steps for 576 weights whose windows hash
+    // to INT8 codes of a table (ops/moe_experts/tcq_decode.cuh), one scale a row. NF*: 3, 4 and 5
+    // bits, the first code lowest, each one of the 2^bits centroids of a normal distribution
+    // (nf_centroid), ascending; a scale per 128 columns, NF5 per 64.
+    TCQ1_ROW_FP16    = 59,
+    TCQ1_25_ROW_FP16 = 60,
+    TCQ1_5_ROW_FP16  = 61,
+    TCQ1_75_ROW_FP16 = 62,
+    TCQ2_ROW_FP16    = 63,
+    NF3_G128_FP16    = 64,
+    NF4_G128_FP16    = 65,
+    NF5_G64_FP16     = 66,
+    STQ5_ROW_BF16    = 67,
+    // Plus n: the STQ width of n bits per 16 weights, an even number from 16 to 128 that has no
+    // name above. stq_format(n) is the type of any width.
+    STQ_ROW_BF16 = 1024,
 };
+
+inline constexpr int kStqMinRate = 16, kStqMaxRate = 128;
 
 // Bits per 16 weights of an STQ format; 0 for every other one.
 [[nodiscard]] constexpr int stq_rate(QType format) {
@@ -132,7 +152,34 @@ enum class QType : std::uint16_t {
     case QType::STQ2_5_ROW_BF16: return 40;
     case QType::STQ3_ROW_BF16: return 48;
     case QType::STQ4_ROW_BF16: return 64;
-    default: return 0;
+    case QType::STQ5_ROW_BF16:
+        return 80;
+    default:
+        break;
+    }
+    const int rate = int(format) - int(QType::STQ_ROW_BF16);
+    return rate >= kStqMinRate && rate <= kStqMaxRate && rate % 2 == 0 ? rate : 0;
+}
+
+// The STQ format of `rate` bits per 16 weights, an even number from 16 to 128.
+[[nodiscard]] constexpr QType stq_format(int rate) {
+    switch (rate) {
+    case 24:
+        return QType::STQ1_5_ROW_BF16;
+    case 28:
+        return QType::STQ1_75_ROW_BF16;
+    case 32:
+        return QType::STQ2_ROW_BF16;
+    case 40:
+        return QType::STQ2_5_ROW_BF16;
+    case 48:
+        return QType::STQ3_ROW_BF16;
+    case 64:
+        return QType::STQ4_ROW_BF16;
+    case 80:
+        return QType::STQ5_ROW_BF16;
+    default:
+        return QType(int(QType::STQ_ROW_BF16) + rate);
     }
 }
 
@@ -147,6 +194,38 @@ enum class QType : std::uint16_t {
 // The share of a row of k values in the tiles of its 16 rows.
 [[nodiscard]] constexpr std::int64_t stq_row_bytes(QType format, std::int64_t k) {
     return k * stq_rate(format) / 128;
+}
+
+// Bits per four weights of a TCQ format, the bits of a trellis step; 0 for every other one.
+[[nodiscard]] constexpr int tcq_rate(QType format) {
+    return format >= QType::TCQ1_ROW_FP16 && format <= QType::TCQ2_ROW_FP16
+               ? 4 + int(format) - int(QType::TCQ1_ROW_FP16)
+               : 0;
+}
+
+[[nodiscard]] constexpr bool is_tcq(QType format) { return tcq_rate(format) != 0; }
+
+// Bits of a code of an NF format; 0 for every other one.
+[[nodiscard]] constexpr int nf_bits(QType format) {
+    return format >= QType::NF3_G128_FP16 && format <= QType::NF5_G64_FP16
+               ? 3 + int(format) - int(QType::NF3_G128_FP16)
+               : 0;
+}
+
+[[nodiscard]] constexpr bool is_nf(QType format) { return nf_bits(format) != 0; }
+
+// Columns of a scale of an NF format.
+[[nodiscard]] constexpr int nf_group(QType format) {
+    return format == QType::NF5_G64_FP16 ? 64 : 128;
+}
+
+// Bytes of the codes and FP16 scales of a row of k values in the TCQ and NF formats.
+[[nodiscard]] constexpr std::int64_t code_row_bytes(QType format, std::int64_t k) {
+    return is_tcq(format) ? k * tcq_rate(format) / 32 : k * nf_bits(format) / 8;
+}
+
+[[nodiscard]] constexpr std::int64_t code_row_scales(QType format, std::int64_t k) {
+    return is_tcq(format) ? 1 : k / nf_group(format);
 }
 
 [[nodiscard]] constexpr bool is_fractional_q4(QType q) {

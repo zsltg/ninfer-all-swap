@@ -47,6 +47,8 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         add("moe_stq_rows", {"simt", "wide"});
     } else {
         add("moe_stq_rows", {"simt", "mma"});
+        // Routed experts over TCQ rows (ops/moe_experts/tcq_rows.h) per call width in pairs.
+        add("moe_tcq_rows", {"simt", "octets", "mma"});
     }
     add("gguf_projection/q5_k/12288x2048", {"static_k"});
     for (const auto& shape : ops::gguf::kQ8Projections) {
@@ -54,7 +56,9 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     }
     if (tier != ops::DeviceTier::Blackwell) {
         add("gguf_vector/q4_0", {"w1"});
+        add("gguf_vector/q4_1", {"w1"});
         add("gguf_vector/q5_0", {"w1"});
+        add("gguf_vector/q5_1", {"w1"});
         add("gguf_vector/q8_0", {"w1", "aligned_w1"});
         add("gguf_vector_fused/q8_0", {"w1", "aligned_w1"});
     }
@@ -168,7 +172,9 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
             for (const char* key :
                  {"unified/q4_q5_attn_input", "unified/q4_q5_gdn_input",
                   "unified/q5_linear_add/5120x6144", "unified/q5_linear_add/5120x17408",
-                  "unified/q4_linear_swiglu", "unified/q4_linear_add"}) {
+                  "unified/q4_linear_swiglu", "unified/q4_linear_add", "unified/q8_attn_input",
+                  "unified/q8_gdn_input", "unified/q8_linear_pair", "unified/q8_linear_swiglu",
+                  "unified/q8_linear_add"}) {
                 add(key, {"unified"});
             }
             // QUASAR NVFP4 fused projections: the A16 chain choice at every width a fused launch
@@ -219,7 +225,8 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         // Prompt attention switches, measured on rk8v4. A card without the standard INT8 prompt
         // kernel (causal_prompt_i8_standard) has nothing to pack or to compare the fast one
         // against.
-        add("attn_pv_f16", {"on"});
+        add("attn_pv_f16/prompt", {"on"});
+        add("attn_pv_f16/decode", {"on"});
         if (ops::detail::causal_prompt_i8_standard(turing_shapes)) {
             add("attn_pack_gqa", {"on"});
             add("attn_prompt_fast", {"on"});
@@ -302,7 +309,8 @@ std::string catalog_digest(ops::DeviceTier tier, int cc = 0) {
         hash *= 0x100000001b3ULL;
     };
     for (const RouteCatalogEntry& entry : calibration_route_catalog(tier)) {
-        if (cc >= 90 && (entry.key == "gguf_vector/q4_0" || entry.key == "gguf_vector/q5_0" ||
+        if (cc >= 90 && (entry.key == "gguf_vector/q4_0" || entry.key == "gguf_vector/q4_1" ||
+                         entry.key == "gguf_vector/q5_0" || entry.key == "gguf_vector/q5_1" ||
                          entry.key == "gguf_vector/q8_0" ||
                          entry.key == "gguf_vector_fused/q8_0" ||
                          entry.key.starts_with("nvfp4_cublas_int8/"))) {

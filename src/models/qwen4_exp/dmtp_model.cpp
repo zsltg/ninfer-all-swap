@@ -12,9 +12,10 @@
 namespace ninfer::models::qwen4_exp {
 
 DmtpModel::DmtpModel(const std::filesystem::path& path, DeviceContext& device,
-                     const StartupObserver* observer, artifact::WeightValues weights,
+                     const StartupObserver* observer, artifact::WeightSource weights,
                      bool suspendable) {
-    const auto retained_reader = std::make_shared<artifact::Reader>(path, std::vector<std::filesystem::path>{}, weights);
+    const auto retained_reader =
+        std::make_shared<artifact::Reader>(path, std::vector<std::filesystem::path>{}, weights);
     const artifact::Reader& reader = *retained_reader;
     const auto& components = reader.directory().components;
     if (components.size() != 1 || !components.contains("dmtp")) {

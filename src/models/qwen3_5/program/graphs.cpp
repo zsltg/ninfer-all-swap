@@ -311,7 +311,7 @@ void ProgramImpl::prepare_graphs() {
                                         rope_yarn,
                                         fast_prefill_kernel,
                                         mtp_attention_window, experts.get(), steering.get(),
-                                        read_ahead.get(), weight_ahead.get()};
+                                        read_ahead.get(), weight_ahead.get(), kv_recall_view()};
     };
 
     const auto& text_attention = *parameters.model.config().text.attention;
@@ -547,6 +547,7 @@ void ProgramImpl::prepare_graphs() {
     const auto prepare_profile = [&](const DecodeGraphProfile& profile) {
         prepare_representative(profile.min_execution_frontier, profile.batch_size,
                                profile.verify_window);
+        if (experts) { experts->settle(); }
     };
     const auto untimed = [](const DecodeGraphProfile&, double) {};
     if (!ordinary_graphs.profiles.empty()) {

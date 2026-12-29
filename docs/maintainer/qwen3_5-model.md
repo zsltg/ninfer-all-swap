@@ -261,6 +261,11 @@ FP32 reduction even when K is small. The selected weights sum to one unless
 independent. The same choice applies to resident experts, tensor-parallel shares and streamed
 experts, including the CPU share of misses.
 
+A layer whose routed experts are [STQ matrices](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles)
+runs through Flash-Next's operations instead: `moe_route`, then `moe_experts_gguf` over a table of each
+expert's tiles and norms. Its experts may differ in width. The shared expert runs as a dense FFN of any
+format, and the FP32 sum of both rounds to BF16 once, when it joins the residual. These experts stay on
+the device.
 
 #### Routed expert residency
 
@@ -301,12 +306,12 @@ expert while the rest arrive, then run the delivered pairs; both phases write pe
 that one rank-order sum reduces, adds to the residual and rounds to BF16. This is the resident
 Small-T arithmetic; the Op test holds the streamed Q4/Q5, Q4/Q6 and Q8 outputs to the resident bits
 at every tested call width. A decode or verification call of 47 to 64 columns (up to 64 requests)
-whose experts can miss (the cache has fewer slots than the experts delivered to its device) takes
-the same arithmetic past the frontier, NVFP4 excepted: its router scores each token as a call of at
-most 46 tokens does, so the cached pairs start while the rest arrive and the CPU may take a share,
+whose experts can miss (the cache has fewer slots than the experts delivered to its device), and a
+prompt call that narrow whose misses the CPU shares from host memory, take the same arithmetic past
+the frontier, NVFP4 excepted: its router scores each token as a call of at most 46 tokens does, so the cached pairs start while the rest arrive and the CPU may take a share,
 as below. Such a call's bits differ from a resident call of the same width, which takes the prefill
-route; host and disk experts give the same bits. Wider calls, prompt calls past the frontier and
-calls of experts the cache holds whole take the resident grouped prefill route with per-expert raw
+route; host and disk experts give the same bits, prompt calls of 47 to 64 columns excepted. Wider calls, prompt calls past the frontier that copy every
+miss and calls of experts the cache holds whole take the resident grouped prefill route with per-expert raw
 pointer addressing, after one delivery request per bounded native slice (up to 4096 token rows)
 covers every selected expert. NVFP4 keeps its admitted W4A4 path. Grouped streaming does not take
 the resident adaptive narrow-job shortcut; it takes the same frontier and tile width as resident
@@ -328,9 +333,8 @@ arithmetic reproduced lane by lane (fused multiply-adds in lane order, the shfl_
 `ops::portable_silu`), so it is the GPU's bit for bit, and a placement kernel puts the rows into
 their pairs' slots before the merge. A wide call evicts nothing itself: it promotes its
 most routed experts from the bank into free slots by device copies, up to each layer's share of the
-cache, and its routes join the tier's counts scaled down to the sum a decode settles to
-(`ExpertTier::prompt`), so the first narrow call after it swaps in the experts the prompt calls for
-(`ExpertTier::settle`) and a long prompt does not flush the decode working set. `--expert-cache-mib 0` keeps the banks
+cache, and leaves the tier's counts to the decode, so a long prompt does not flush the decode working
+set. `--expert-cache-mib 0` keeps the banks
 only. Between prompts the layer banks serve as cache slots (`core/expert_delivery`): once two
 passes have run without a wide call, a narrow call's miss that finds no free cache slot enters a free
 slot of a lent bank, else the slot of the coldest expert of both that the call does not route, and stays
@@ -351,7 +355,27 @@ releases the physical granules that lie entirely inside loaned pages and the cac
 reservation the free runs cannot cover recalls the lowest loaned pages, the cache first giving back
 the bytes of the granules they need, and a model suspend recalls every loan before it copies the
 live pages. Host and disk prompts default to 4096-token chunks: each chunk needs nearly every expert
-of every layer, so a wider chunk moves the expert bank across the bus fewer times.
+of every layer, so a wider chunk moves the expert bank across the bus fewer times. A chunk above
+4096 tokens runs each layer in pieces of 4096 while that layer's experts are on the device
+(`TextParameters::prompt_piece`, `TextContext::prompt_pieces`): the first piece brings them in for
+the whole chunk and the workspace of the layers' calls stays that of one piece. Pieces end every
+4096 tokens from the prompt's first step on, whatever cuts a step, and the history snapshots of
+4096-token chunks are taken at those ends inside the pass (`settle_flexible_taps`), so neither the
+text nor what a later turn resumes from depends on the width of the steps. Where the snapshots of a
+step outnumber the device's slots, the step ends with an earlier piece and goes on from there once
+they are in host memory. The last layer appends only its K/V rows in every piece whose final hidden
+states nothing reads. One request on one device
+takes chunks of 16384 where the context asked for and the banks of whole layers still fit. What only
+such steps use, the residual and final hidden states behind the first 4096 rows, lies at the end of
+the workspace region: while no step of several pieces is left, the expert cache holds its granules
+(`core/workspace_expert_loan`), and the next such step takes them back or, where another process took
+the memory, runs one piece. Its steps
+hold the pieces that the steps before predict to run in six seconds, or, where the experts' copies or reads alone take
+most of that, as many as at most double their time (`PromptStepPacing`): a cancellation waits for one
+step, and a tail shorter than the experts a layer has for each one a token takes (32 for 8 of 256)
+runs in a step of its own, since a narrow call has few expert misses to share with the piece before
+it. A pass that several prompts or branches share stays within one piece
+([measurements](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#prompt-chunks-with-host-and-disk-experts)).
 
 MTP has its own MoE source and gets every selected expert through the same full delivery path.
 `--mtp-experts-q4` is an explicit exception: its existing load-time Q4/Q6 transcode keeps the MTP
@@ -412,11 +436,27 @@ rounds to BF16, and RPBH quantizes the FP32 values, so neither replaces the othe
 The parts of a GDN or attention input projection may differ in bit width but share one basis: the
 input is quantized once for all of them, and contiguous rows of one parent run as one product. FFN
 gate and up are one parent. The product ignores the Use's activation policy, because the format fixes
-its INT8 arithmetic. The input goes through in chunks of 512 columns, which bound the workspace: whole
-calls of 2,048 columns would take 3 % less time on the RTX 4060 Ti, 9 % on the RTX 3090 and 14 % on
-the RTX 4090 and 5090, and four times the workspace. One column runs on integer dot products and more
+its INT8 arithmetic. The input goes through in chunks of 2,048 columns up to 8,192 inputs and of 512 beyond,
+and a product that needs an FP32 plane (an accumulation, a residual, SwiGLU) in chunks of 512, which bound the
+workspace. Against chunks of 512, one product of 2,048 columns takes 3 % less time on the RTX 4060 Ti, 9 % on
+the RTX 3090 and 14 % on the RTX 4090 and 5090. With 2,048 columns for every matrix Muse Glimmer took 118 MiB
+more device memory, 312 with its drafter. One column runs on integer dot products and more
 columns on INT8 tensor cores from Turing on. Volta takes its FP16 tensor cores past 32 columns where
 they are faster and dot products otherwise, and Pascal has dot products only.
+
+Calls of one to eight columns run in blocks of NInfer's own from Turing on
+(`src/ops/linear/stq/orbit_vector.h`), made of the library's decoders and products, so with its bits. One
+launch takes up to six matrices of one width that read one input: queries, keys, values and gates, or the
+two halves of a feed-forward stored apart. Microseconds for one column, a launch each in the library's
+fastest shape and one joined launch:
+
+| Card | {8,192; 4,096} x 2,048, 5 bits | {2,048; 2,048; 256; 256; 640} x 2,048, 5 bits | {6,656; 1,664; 1,664} x 6,656, 4 bits | 39,936 x 6,656, 4 bits |
+|---|---:|---:|---:|---:|
+| GeForce RTX 2080 Ti | 54.1 / 41.6 | 51.2 / 19.9 | 88.4 / 65.8 | 264.2 / 239.6 |
+| GeForce RTX 3090 | 38.9 / 28.7 | 38.7 / 13.9 | 70.7 / 48.1 | 178.2 / 176.1 |
+| GeForce RTX 5090 | 13.3 / 9.2 | 16.4 / 5.3 | 28.7 / 18.4 | 88.1 / 88.1 |
+
+The rented RTX 3090 ran below its usual clock (1,260 to 1,365 MHz, limited by temperature) in both columns.
 
 The kernels round the values `v` of the tiles to INT8. OrbitQuant's CPU layers multiply by the
 unrounded values, so a column of their output differs from the engine's by up to 1.3 % of its norm (13
@@ -425,7 +465,8 @@ projections of two Qwen3.8-27B layers at 2, 3 and 4 bits).
 Time of the four products of one GDN layer of Qwen3.8-27B (input projection, mixer output, FFN gate and
 up, FFN down) by the columns of the call, in microseconds, the mean of two runs with the weights read
 from device memory. The packages have one rotation round and INT8 activations; Q4_0 is the GGUF format
-with the routes of each card's built-in profile. Every card ran at its default power limit:
+with the routes of each card's built-in profile. Every card ran at its default power limit. The rows were
+measured before the joined launches, every product in the library's own:
 
 | Card | Weights | 1 | 4 | 8 | 32 | 128 | 512 | 2,048 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -521,9 +562,10 @@ the pass's stream read the mixer's output projection, then the router and shared
 layer or the MLP of a dense one, then the next layer's input projections, as far as the L2 cache
 holds them. A Blackwell card launches in passes of up to four columns and an earlier card in passes
 of one or two; a card whose L2 cache is under 16 MiB, an RTX 3090 among them, launches none. A
-dense layer whose MLP is not ggml blocks launches none either: its kernels stream their rows the
-whole layer long, and Qwen3.8-27B in NVFP4 decoded at 90.8 tok/s without the lanes and 89.7 with
-them on an RTX 5090. The reads change no value. Greedy decode without drafts, the two turns of a
+dense layer whose MLP is not ggml blocks, STQ tiles or NVFP4 launches none either: its kernels stream
+their rows the whole layer long. Of an STQ or NVFP4 matrix that the cache does not hold whole the lanes
+read a part; on an RTX 5090 Qwen3.8-27B in NVFP4 then decodes at 85.0 tok/s, and at 84.7 without the
+lanes (2026-12-28). The reads change no value. Greedy decode without drafts, the two turns of a
 chat, the same tokens in every pair (2026-12-07, each card at its default power limit):
 
 | Card | Model | Before | Now |

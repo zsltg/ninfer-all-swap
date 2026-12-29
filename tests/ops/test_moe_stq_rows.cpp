@@ -5,6 +5,7 @@
 // first tokens alone with their own input, and leaves the rows of another device's pairs untouched.
 // The CPU's products (ops/moe_experts/stq_expert_cpu.h) have those bits with every backend, from a
 // host input too. Without a device they are compared with the oracle alone.
+#include "ops/common/clamped_relu2.h"
 #include "ops/common/device_route.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/moe_experts/stq_expert_cpu.h"
@@ -13,6 +14,7 @@
 #include "ops/stq_oracle.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -37,6 +39,7 @@ struct Case {
     int rows = kWidth, experts = 0, tokens = 0;
     int x_div = 1;
     int skew  = 1; // the tokens' experts come from the first experts / skew more often
+    int k     = kWidth;
 
     [[nodiscard]] int rate(int e) const { return rates[std::size_t(e) % rates.size()]; }
 };
@@ -80,7 +83,7 @@ int run_case(std::mt19937& rng, const Basis& basis, const Case& c) {
     for (int e = 0; e < c.experts; ++e) {
         const bool decoded = std::find(compared.begin(), compared.end(), e) != compared.end();
         formats.push_back(stq_format(c.rate(e)));
-        experts.push_back(make_matrix(rng, c.rows, kWidth, c.rate(e),
+        experts.push_back(make_matrix(rng, c.rows, c.k, c.rate(e),
                                       decoded ? sample(c.rows) : std::vector<std::int32_t>{}));
         banks.push_back(to_device(experts.back().payload));
         const auto* at = static_cast<const std::byte*>(banks.back().p);
@@ -88,11 +91,11 @@ int run_case(std::mt19937& rng, const Basis& basis, const Case& c) {
         norms.push_back(at + experts.back().geometry.scale_offset);
     }
     std::normal_distribution<float> normal;
-    std::vector<float> x(std::size_t(inputs) * kWidth);
+    std::vector<float> x(std::size_t(inputs) * c.k);
     for (int i = 0; i < inputs; ++i) {
         const float size = std::exp2(float(int(rng() % 9U)) - 4.0F);
-        for (int j = 0; j < kWidth; ++j) { x[std::size_t(i) * kWidth + j] = normal(rng) * size; }
-        x[std::size_t(i) * kWidth + rng() % kWidth] *= 20.0F;
+        for (int j = 0; j < c.k; ++j) { x[std::size_t(i) * c.k + j] = normal(rng) * size; }
+        x[std::size_t(i) * c.k + rng() % c.k] *= 20.0F;
     }
     round_to_bf16(x);
 
@@ -104,24 +107,27 @@ int run_case(std::mt19937& rng, const Basis& basis, const Case& c) {
     int failures = 0;
 
     const float sentinel = 12345.0F;
-    const auto product   = [&](int tokens, const std::string& schedule) {
+    const auto multiply  = [&](int tokens, const std::string& schedule, ops::StqRowsOut form,
+                              const DeviceBuffer& out) {
         const int n = tokens * kTopK, columns = c.x_div == 1 ? n : tokens;
-        GuardedDeviceBuffer area(ops::stq_expert_input_bytes(columns, kWidth, device_basis.input));
+        GuardedDeviceBuffer area(ops::stq_expert_input_bytes(columns, c.k, device_basis.input));
         const ops::StqExpertInput input =
-            ops::stq_expert_input(static_cast<const __nv_bfloat16*>(d_x.p), columns, kWidth,
+            ops::stq_expert_input(static_cast<const __nv_bfloat16*>(d_x.p), columns, c.k,
                                   device_basis.input, area.data(), nullptr);
         const ops::DeviceRouteForce force("moe_stq_rows", schedule);
         DeviceBuffer space(ops::gguf::moe_routing_bytes(c.experts, n));
         const auto routing = ops::gguf::moe_sort_routes(static_cast<const std::int32_t*>(d_ids.p),
-                                                        n, c.experts, space.p, nullptr);
-        const DeviceBuffer out =
-            to_device(std::vector<float>(std::size_t(n) * std::size_t(c.rows), sentinel));
-        ops::stq_expert_rows(bank, c.rows, kWidth, device_basis.input, routing,
-                             std::min(n, c.experts), n, input, c.x_div, static_cast<float*>(out.p),
-                             nullptr);
+                                                         n, c.experts, space.p, nullptr);
+        ops::stq_expert_rows(bank, c.rows, c.k, device_basis.input, routing, std::min(n, c.experts),
+                             n, input, c.x_div, out.p, form, nullptr);
         cuda_synchronize();
         failures += area.verify_guards(c.name + " input");
-        return from_device<float>(out.p, std::size_t(n) * std::size_t(c.rows));
+    };
+    const auto product = [&](int tokens, const std::string& schedule) {
+        const std::size_t values = std::size_t(tokens) * kTopK * std::size_t(c.rows);
+        const DeviceBuffer out   = to_device(std::vector<float>(values, sentinel));
+        multiply(tokens, schedule, ops::StqRowsOut::Fp32, out);
+        return from_device<float>(out.p, values);
     };
     const auto got  = product(c.tokens, "simt");
     const auto same = [&](const std::vector<float>& other, const std::string& what) {
@@ -138,12 +144,31 @@ int run_case(std::mt19937& rng, const Basis& basis, const Case& c) {
         same(product(c.tokens, route), "the route " + route);
         same(product(part, route), "the route " + route + " of the first tokens");
     }
+    // The BF16 outputs are functions of the FP32 rows; the rows without an expert stay.
+    for (const auto form : {ops::StqRowsOut::Bf16, ops::StqRowsOut::ClampedRelu2}) {
+        std::vector<std::uint16_t> expected(got.size(), 0x1234);
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            if (ids[i / std::size_t(c.rows)] < 0) { continue; }
+            const float value = form == ops::StqRowsOut::Bf16 ? got[i] : ops::clamped_relu2(got[i]);
+            expected[i] = std::uint16_t(std::bit_cast<std::uint32_t>(ops::bf16_value(value)) >> 16);
+        }
+        for (const std::string route : {"simt", "wide", "mma"}) {
+            if (route == "mma" && !tensor_cores) { continue; }
+            const DeviceBuffer out =
+                to_device(std::vector<std::uint16_t>(got.size(), std::uint16_t(0x1234)));
+            multiply(c.tokens, route, form, out);
+            if (from_device<std::uint16_t>(out.p, got.size()) != expected) {
+                std::cerr << c.name << ": the BF16 rows of the route " << route << " differ\n";
+                ++failures;
+            }
+        }
+    }
 
-    if (ops::stq_cpu_supported(formats.front(), kWidth, device_basis.input)) {
+    if (ops::stq_cpu_supported(formats.front(), c.k, device_basis.input)) {
         // Every pair of the compared experts, from the host's own rotation of the BF16 columns.
-        const ops::StqCpuBasis host_basis(device_basis.input, kWidth);
-        const auto words = from_device<std::uint16_t>(d_x.p, std::size_t(inputs) * kWidth);
-        std::vector<std::int8_t> codes(kWidth);
+        const ops::StqCpuBasis host_basis(device_basis.input, c.k);
+        const auto words = from_device<std::uint16_t>(d_x.p, std::size_t(inputs) * c.k);
+        std::vector<std::int8_t> codes(c.k);
         std::vector<float> space;
         std::sort(compared.begin(), compared.end());
         compared.erase(std::unique(compared.begin(), compared.end()), compared.end());
@@ -153,9 +178,9 @@ int run_case(std::mt19937& rng, const Basis& basis, const Case& c) {
                 if (ids[std::size_t(p)] == e) { own.push_back(p); }
             }
             ops::StqCpuActivation host;
-            host.fit(int(own.size()), kWidth);
+            host.fit(int(own.size()), c.k);
             for (std::size_t j = 0; j < own.size(); ++j) {
-                const auto* column = words.data() + std::size_t(own[j] / c.x_div) * kWidth;
+                const auto* column = words.data() + std::size_t(own[j] / c.x_div) * c.k;
                 const float scale  = host_basis.quantize(column, codes.data(), space);
                 host.set(int(j), codes.data(), scale);
             }
@@ -163,7 +188,7 @@ int run_case(std::mt19937& rng, const Basis& basis, const Case& c) {
             const ops::StqCpuMatrix matrix{
                 formats[std::size_t(e)], tiles,
                 reinterpret_cast<const std::uint16_t*>(tiles + experts[e].geometry.scale_offset),
-                kWidth, ops::stq_expert_factor(formats[std::size_t(e)], kWidth, device_basis.input)};
+                c.k, ops::stq_expert_factor(formats[std::size_t(e)], c.k, device_basis.input)};
             for (const auto backend : {ops::GgufCpuBackend::Scalar, ops::GgufCpuBackend::Avx2}) {
                 if (!ops::gguf_cpu_backend_available(backend)) { continue; }
                 std::vector<float> rows(own.size() * std::size_t(c.rows));
@@ -194,9 +219,8 @@ int run_case(std::mt19937& rng, const Basis& basis, const Case& c) {
         const Matrix& m = experts[std::size_t(ids[std::size_t(p)])];
         if (m.rows.empty() || checked >= 48) { continue; }
         ++checked;
-        const float* from = x.data() + std::size_t(p / c.x_div) * kWidth;
-        const Products want =
-            oracle(m, {quantize(basis, std::vector<double>(from, from + kWidth))});
+        const float* from   = x.data() + std::size_t(p / c.x_div) * c.k;
+        const Products want = oracle(m, {quantize(basis, std::vector<double>(from, from + c.k))});
         for (std::size_t r = 0; r < m.rows.size(); ++r) {
             const double d = double(row[m.rows[r]]) - want.format[r];
             error += d * d;
@@ -218,7 +242,7 @@ int run_case(std::mt19937& rng, const Basis& basis, const Case& c) {
 
 // The CPU's rows of every width against the oracle's integer sums, whose FP32 scaling is the same.
 int cpu_rows(std::mt19937& rng) {
-    constexpr int rows = 32, k = 96, tokens = 7;
+    constexpr int rows = 32, k = 128, tokens = 7;
     std::uniform_int_distribution<int> code(-127, 127);
     std::uniform_real_distribution<float> unit(0.01F, 3.0F);
     ops::StqCpuActivation x;
@@ -235,11 +259,12 @@ int cpu_rows(std::mt19937& rng) {
     std::vector<std::int32_t> all(rows);
     std::iota(all.begin(), all.end(), 0);
     int failures = 0;
-    for (const auto& [rate, format] : kFormats) {
+    for (const Trellis& t : kTrellises) {
+        const int rate      = t.rate;
+        const QType format  = stq_format(rate);
         const Matrix m      = make_matrix(rng, rows, k, rate, all);
         const Products want = oracle(m, want_x);
         const auto* tiles   = m.payload.data();
-        const Trellis t     = trellis(rate);
         const auto factor   = float(t.unit / t.int8 / std::sqrt(double(k)));
         const ops::StqCpuMatrix matrix{
             format, tiles,
@@ -272,7 +297,10 @@ int main() {
         if (cuda_unavailable()) { return failures ? 1 : 77; }
         const Basis one = make_basis(rng, kWidth, 512, 1, 0);
         const Basis two = make_basis(rng, kWidth, 256, 2, 16);
-        const std::vector<int> mixed = {24, 40, 28, 48, 32, 64};
+        const std::vector<int> mixed = {24, 40, 28, 48, 32, 64, 80};
+        std::vector<int> every, coded = mixed; // every width, and those with decoders and one more
+        for (const Trellis& t : kTrellises) { every.push_back(t.rate); }
+        coded.push_back(58);
         const Case cases[] = {
             {"gate_up 2 bits, 1 token", {32}, 2 * kWidth, 24, 1, kTopK},
             {"down 2 bits, 1 token", {32}, kWidth, 24, 1, 1},
@@ -283,14 +311,32 @@ int main() {
             {"down 2.5 bits, 5 tokens", {40}, kWidth, 40, 5, 1},
             {"gate_up 3 bits, 17 tokens", {48}, 2 * kWidth, 32, 17, kTopK},
             {"down 4 bits, 17 tokens", {64}, kWidth, 32, 17, 1},
+            {"gate_up 5 bits, 5 tokens", {80}, 2 * kWidth, 32, 5, kTopK},
+            {"down 5 bits, 17 tokens", {80}, kWidth, 32, 17, 1},
             {"gate_up of mixed widths, 1 token", mixed, 2 * kWidth, 24, 1, kTopK},
             {"down of mixed widths, 5 tokens", mixed, kWidth, 40, 5, 1},
             {"gate_up of mixed widths, 96 tokens", mixed, 2 * kWidth, 40, 96, kTopK, 5},
+            {"down 1 bit, 5 tokens", {16}, kWidth, 40, 5, 1},
+            {"gate_up 2.25 bits, 17 tokens", {36}, 2 * kWidth, 32, 17, kTopK},
+            {"down 3.625 bits, 5 tokens", {58}, kWidth, 40, 5, 1},
+            {"gate_up 8 bits, 5 tokens", {128}, 2 * kWidth, 32, 5, kTopK},
+            {"down of the coded widths and 3.625 bits, 5 tokens", coded, kWidth, 40, 5, 1},
+            {"gate_up of every width, 17 tokens", every, 2 * kWidth, 114, 17, kTopK},
+            {"down of every width, 96 tokens", every, kWidth, 114, 96, 1, 2},
         };
         for (const Case& c : cases) { failures += run_case(rng, one, c); }
         failures += run_case(rng, two, {"down 2 bits, two rounds and a codebook", {32}, kWidth, 24, 9, 1});
         const Basis twice = make_basis(rng, kWidth, 256, 2, 0);
         failures += run_case(rng, twice, {"down 3 bits, two rounds", {48}, kWidth, 24, 3, 1});
+        // 97 tiles of a row, which no kernel's group of tiles divides.
+        const std::vector<int> whole = {24, 40, 48, 32, 64, 80}; // rows of whole bytes
+        const Basis odd              = make_basis(rng, 1552, 16, 2, 0);
+        for (const int tokens : {1, 5, 96}) {
+            failures +=
+                run_case(rng, odd,
+                         {"down of mixed widths, 97 tiles, " + std::to_string(tokens) + " tokens",
+                          whole, 1552, 40, tokens, 1, 1, 1552});
+        }
         if (failures) { std::cerr << failures << " STQ expert check(s) failed\n"; }
         return failures ? 1 : 0;
     } catch (const std::exception& error) {

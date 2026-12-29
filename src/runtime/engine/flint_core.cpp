@@ -38,7 +38,7 @@
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
-#include "runtime/engine/weight_values.h"
+#include "runtime/engine/weight_source.h"
 #include "text/structured_output.h"
 
 #include <cuda_bf16.h>
@@ -140,9 +140,9 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                                     "several with --tensor-parallel");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
+    const artifact::Reader reader(options.artifact_path, {}, weight_source(options));
     inspect.complete();
-    install_device_route_profile_for(options, device);
+    install_device_route_profile_for(options, device, reader.directory());
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     models::flint::LoadOptions load{.artifact          = options.artifact_path,
                                     .experts_per_token = hybrid.experts_per_token,
@@ -201,7 +201,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     executor.image_blocks = options.context_cache.host_cache_sharing.value();
     executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
-    executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
+    executor.cuda_graphs   = resolve_cuda_graphs(options);
     executor.draft_tokens  = dspine ? speculative.draft_tokens : 0;
     executor.lookup_tokens = lookups.rows;
     // Several requests verify their drafts in one pass while its rows are few; the Engine plans how

@@ -7,6 +7,7 @@
 #include "product/option_layers.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
+#include "product/model_io_options.h"
 #include "product/post_thinking_options.h"
 #include "product/reasoning_loop_options.h"
 #include "product/rope_yarn_options.h"
@@ -240,16 +241,18 @@ std::string usage_text(const char* argv0) {
            "                                host memory, or in artifact files\n"
            "  --embedding-residency auto|device|host  token embedding on GPU or in mapped\n"
            "                                pinned host memory, read in place (default auto:\n"
-           "                                host beside Mistral 5 Nano's host or disk experts)\n"
+           "                                host beside the host or disk experts of Mistral 5\n"
+           "                                Nano and Hy4-Flash)\n" +
+           std::string(ninfer::product::kModelIoHelp) +
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma and Flint allow 0 (layer banks only).\n"
            "                                Flash-Next GGUF caps slots including loans at N MiB.\n"
            "                                Disk slots must hold one full layer call\n" +
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
-           "  --no-cuda-graph               decode without CUDA Graphs\n"
-           "  --cuda-graph                  enable graphs for host or disk experts on\n"
-           "                                Windows and WSL2 (already on for Flash-Next)\n"
+           "  --no-cuda-graph               decode without CUDA Graphs (on by default)\n"
+           "  --cuda-graph                  decode in CUDA Graphs again after a configuration\n"
+           "                                file's cuda-graph = false\n"
            "  --gpu-clock-floor MHZ         hold the GPUs' graphics clock at MHZ or more while\n"
            "                                a request runs, so pipeline stages do not wait at\n"
            "                                idle clocks (needs administrator or root rights)\n"
@@ -265,6 +268,11 @@ std::string usage_text(const char* argv0) {
            "                                pool past the device by N MiB of pinned host\n"
            "                                memory the GPU reads across the bus (default 0,\n"
            "                                off); auto: enough for --max-context\n"
+           "  --kv-recall N                 Qwen3.5 family, one device: in decode steps every\n"
+           "                                full-attention layer reads the newest 4096 tokens\n"
+           "                                of its KV cache and the N older ones nearest to\n"
+           "                                the step's queries; prompts read all of it. Lossy\n"
+           "                                (default 0, off)\n"
            "  --kv-dtype T                  bf16 (default), int8, fp8, rk8v4, rk4v4,\n"
            "                                rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
            "                                sk4v4, sk4v2 or sk2v2;\n"
@@ -275,7 +283,7 @@ std::string usage_text(const char* argv0) {
            std::string(product::kLoopDepthHelp) +
            "\n"
            "SPECULATIVE DECODING\n"
-           "  --spec none|mtp|dmtp|dflash|dflash2|dspark|dspine\n"
+           "  --spec none|mtp|dmtp|dflash|dflash2|dspark|dspine|dfly2|eagle3\n"
            "                                speculative decoding backend (default, where the\n"
            "                                artifact has the drafter: dflash2 with 4 drafts\n"
            "                                for Flash-Next with host experts, or with device\n"
@@ -285,13 +293,14 @@ std::string usage_text(const char* argv0) {
            "                                device experts or disk experts on a GPU of 40 GiB\n"
            "                                or more; mtp with 6 for Qwen4-35B-A3B and Gemma 4\n"
            "                                26B-A4B; with one slot mtp or dspark with 7 for\n"
-           "                                Gemma 4 31B (3 on Volta and Turing); mtp with 2\n"
-           "                                for Mistral 5 Nano (up to 8 slots with device\n"
-           "                                experts, up to 2 with host experts on Volta and\n"
-           "                                newer GPUs, or 1 with disk experts on a Volta or\n"
-           "                                newer GPU of 30 GiB or more); dspark with 3 adapting\n"
-           "                                for Inkling 2, with device experts up to 8 slots;\n"
-           "                                dspark for DeepSeek-V4.1 up to 2 slots; dflash2\n"
+           "                                Gemma 4 31B (3 on Volta and Turing) and mtp\n"
+           "                                with 2 for Mistral 5 Nano (up to 8 slots with\n"
+           "                                device or host experts); dspark with 3 adapting\n"
+           "                                for Inkling 2, or eagle3 where Neutrino-2 has it,\n"
+           "                                with device experts up to 8 slots;\n"
+           "                                dspark for DeepSeek-V4.1 up to 2 slots; dfly2\n"
+           "                                for Hy4-Flash with its draft model, with device or\n"
+           "                                host experts up to 8 slots; dflash2\n"
            "                                for Muse Glimmer with its drafter up to 8 slots\n"
            "                                (7 drafts on Volta and newer GPUs, 4 where one is\n"
            "                                older; with GGUF blocks 1..15 adapting on a single\n"
@@ -306,7 +315,9 @@ std::string usage_text(const char* argv0) {
            "                                the Gemma 4 31B: the artifact's DFlash or DSpark\n"
            "                                drafter;\n"
            "                                dmtp: Qwen4-35B-A3B MTP and 1..6 more drafts\n"
-           "                                (7 total by default); dspine: DSpine)\n"
+           "                                (7 total by default); dspine: DSpine; dfly2: the\n"
+           "                                draft model of Hy4.1-flash; eagle3: Neutrino-2's\n"
+           "                                own draft head)\n"
            "  --draft-model PATH            DMTP or DSpine drafter artifact trained for\n"
            "                                this model\n"
            "  --draft-tokens N              drafts per round, 1..15 (Flash-Next dflash2: 1..7;\n"
@@ -317,7 +328,8 @@ std::string usage_text(const char* argv0) {
            "                                dspark: up to its block of 5, the default, 7 for\n"
            "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
-           "                                Flint and DeepSeek-V4.1)\n"
+           "                                Flint and DeepSeek-V4.1; dfly2 and eagle3: 1..7,\n"
+           "                                7 the default)\n"
            "  --batch-draft-tokens A,B,...  Muse DFlash2: the most drafts a request in a round of\n"
            "                                two requests, of three and so on, the last for more\n"
            "                                (0..15; --draft-tokens by default)\n"
@@ -331,7 +343,7 @@ std::string usage_text(const char* argv0) {
            "  --draft-min-p P               draft probability floor 0..1 for Flash-Next MTP,\n"
            "                                DFlash2 and DSpine; Gemma 4 MTP, DSpark and\n"
            "                                DSpine; Flint and DeepSeek-V4.1 DSpine;\n"
-           "                                Inkling 2 DSpark, DFlash2 and DSpine; Muse\n"
+           "                                Inkling 2 DSpark, DFlash2, EAGLE-3 and DSpine; Muse\n"
            "                                Glimmer DFlash2; and Mistral 5 Nano MTP. Verify\n"
            "                                through the first draft at or below P. Default 0\n"
            "                                with --spec, 0.5 for automatic Flash-Next MTP,\n"
@@ -340,10 +352,10 @@ std::string usage_text(const char* argv0) {
            "                                DFlash2 and the seven drafts of Gemma 4 31B, 0.9\n"
            "                                for automatic MTP of six drafts (Qwen4-35B-A3B,\n"
            "                                Gemma 4 26B-A4B).\n"
-           "  --draft-confidence C          dspark: verify drafts while their confidence is\n"
-           "                                at least C, 0..1 (default 0.5, or 0.7 with disk\n"
-           "                                experts mostly outside the GPU cache; 0 keeps\n"
-           "                                every draft)\n"
+           "  --draft-confidence C          DeepSeek-V4.1 dspark and dfly2: verify drafts while\n"
+           "                                their confidence is at least C, 0..1 (default 0.7\n"
+           "                                for dfly2, 0.5 for dspark, or 0.7 with disk experts\n"
+           "                                mostly outside the GPU cache; 0 keeps every draft)\n"
            "  --draft-experts N             dspark: each drafter block keeps its N most routed\n"
            "                                experts on the GPU, 3..128 (0 keeps all; default 64\n"
            "                                with the STQ drafter and host or disk experts,\n"
@@ -369,21 +381,23 @@ std::string usage_text(const char* argv0) {
            "                                followed is proposed, alone (Flint, Hy4-Flash,\n"
            "                                DeepSeek-V4.1, Inkling 2, Mistral 5 Nano, Muse\n"
            "                                Glimmer) or where the drafter's proposal would be\n"
-           "                                (default 0: off; without --spec 8 on Flint, on\n"
-           "                                Hy4-Flash with device or host experts up to 8 slots,\n"
-           "                                beside the MTP of Qwen4-35B-A3B, Gemma 4 26B-A4B and\n"
-           "                                Mistral 5 Nano, beside Muse Glimmer's DFlash2 and,\n"
-           "                                for table rows alone, Inkling 2's DSpark and\n"
-           "                                Flash-Next's drafters)\n"
+           "                                (default 0: off; without --spec 8 on Flint,\n"
+           "                                beside the MTP of Qwen4-35B-A3B, Gemma 4 26B-A4B\n"
+           "                                and Mistral 5 Nano, beside Muse Glimmer's DFlash2,\n"
+           "                                on Hy4-Flash without its draft model and, for\n"
+           "                                table rows alone, beside Hy4-Flash's DFly2 and\n"
+           "                                Flash-Next's drafters; 24 beside Inkling 2's\n"
+           "                                DSpark)\n"
            "  --lookup-draft-tokens N       drafts a context lookup proposes a round, apart\n"
            "                                from --draft-tokens: 1..63 on Flash-Next's family\n"
            "                                (past 15 with device-resident GGUF experts on\n"
            "                                one device), 1..127 on Muse Glimmer (1..63 with\n"
-           "                                sealed KV, above 15 may extend DFlash2), 1..7\n"
-           "                                on other families\n"
+           "                                sealed KV, above 15 may extend DFlash2), 1..14 on\n"
+           "                                Mistral 5 Nano, 1..7 on other families\n"
            "                                (default 31 on a wide route, 7 elsewhere, 3 on\n"
            "                                Inkling 2, DeepSeek-V4.1 and Hy4-Flash; for the\n"
-           "                                next rows of a table 31 on Muse Glimmer, 7 on\n"
+           "                                next rows of a table, and a copy that holds, 31\n"
+           "                                on Muse Glimmer, 14 on Mistral 5 Nano and 7 on\n"
            "                                those three)\n"
            "\n"
            "PRECISION & KERNELS (off by default)\n"
@@ -517,6 +531,8 @@ std::string usage_text(const char* argv0) {
            "                                (default off; preserves frame sampling)\n"
            "  --vision-max-merged N         merged tokens of one media item (default 16384);\n"
            "                                larger media is downscaled\n"
+           "  --vision-min-merged N         enlarge an image of fewer merged tokens to about\n"
+           "                                N, 0..16384 (default 0: its own size)\n"
            "\n"
            "LOGGING\n"
            "  --log-level L                 trace, debug, info (default), warning, error,\n"
@@ -596,6 +612,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 }
                 options.kv_host_tier = KvHostTier{.bytes = static_cast<std::size_t>(mib << 20)};
             }
+        } else if (arg == "--kv-recall") {
+            options.kv_recall.tokens = parse_u32(value(arg), "kv-recall");
         } else if (arg == "--prefill-chunk") {
             options.prefill_chunk = parse_u32(value(arg), "prefill-chunk");
         } else if (arg == "--device") {
@@ -632,6 +650,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             } else {
                 throw std::invalid_argument("--expert-residency must be device, host or disk");
             }
+        } else if (arg == "--model-io") {
+            options.model_io = ninfer::product::parse_model_io(value(arg));
         } else if (arg == "--embedding-residency") {
             const std::string residency = value(arg);
             if (residency == "auto") {
@@ -652,7 +672,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                     std::uint64_t(parse_u32(mib.c_str(), "expert-cache-mib", true)) << 20;
             }
         } else if (product::parse_hybrid_expert_option(arg, options.hybrid_experts,
-                                                      [&] { return value(arg); })) {
+                                                       [&] { return value(arg); })) {
         } else if (product::parse_ngram_table_option(arg, options.ngram_table,
                                                      [&] { return value(arg); })) {
         } else if (product::parse_kv_resident_option(arg, options.kv_resident_positions,
@@ -736,8 +756,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.fp8_fuse_rmsnorm = on; })) {
         } else if (product::switch_option(arg, "fp8-fuse-gated-norm",
                                           [&](bool on) { options.fp8_fuse_gated_norm = on; })) {
-        } else if (product::switch_option(arg, "ada-fp8",
-                                          [&](bool on) { options.ada_fp8 = on; })) {
+        } else if (product::switch_option(arg, "ada-fp8", [&](bool on) { options.ada_fp8 = on; })) {
         } else if (product::switch_option(arg, "nvfp4-w4a8-int",
                                           [&](bool on) { options.nvfp4_w4a8_int = on; })) {
         } else if (product::switch_option(arg, "nvfp4-w4a16",
@@ -842,6 +861,11 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             vision_max_merged_explicit       = true;
             if (options.vision_max_merged_tokens < 64 || options.vision_max_merged_tokens > 16384) {
                 throw std::invalid_argument("--vision-max-merged must be in [64, 16384]");
+            }
+        } else if (arg == "--vision-min-merged") {
+            options.vision_min_merged_tokens = parse_u32(value(arg), "vision-min-merged");
+            if (options.vision_min_merged_tokens > 16384) {
+                throw std::invalid_argument("--vision-min-merged must be in [0, 16384]");
             }
         } else if (product::switch_option(arg, "cuda-graph", [&](bool on) {
                        options.cuda_graph_mode = on ? CudaGraphMode::On : CudaGraphMode::Off;

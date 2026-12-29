@@ -35,7 +35,7 @@ constexpr std::size_t aligned(std::size_t bytes) { return (bytes + 255) & ~std::
 // Native experts' CPU products differ from the GPU's, so only an explicit share moves misses to
 // the CPU; unset copies every one.
 // A host operand the exchange's stream copies to the device after it waited for the supervisor.
-// Where copies queue behind one another across streams (serialized_copy_queue), that copy would sit
+// Where copies can queue behind one another across streams, that copy would sit
 // ahead of the supervisor's expert copies, which must land to end the wait; there the operand is
 // mapped memory and a kernel copies it.
 class ExchangeOperand {
@@ -705,7 +705,7 @@ struct HybridExperts::Impl {
             // retirement. Otherwise mask every routed lane before letting the graph proceed.
             if (!prepared) {
                 if (rank.copies) {
-                    rank.copies->discard();
+                    rank.copies->restart();
                     rank.copies->publish(request.sequence);
                 }
                 std::memset(selection->data(), 0, max_top * tokens);
@@ -843,7 +843,7 @@ HybridExperts::HybridExperts(DeviceContext& d, std::vector<HybridExpertLayer> la
                              std::optional<bool> mapped_exchange)
     : impl_(std::make_unique<Impl>(d, std::move(layers), tokens, cache_bytes, options,
                                    std::move(before_cpu),
-                                   mapped_exchange.value_or(serialized_copy_queue()))) {}
+                                   mapped_exchange.value_or(constrained_expert_copies(d)))) {}
 HybridExperts::~HybridExperts() = default;
 void HybridExperts::run(std::size_t layer, const Tensor& x, const Tensor& ids, const Tensor& weights,
                          const Tensor* shared, ops::NativeMoeWeights banks, bool cpu_allowed,

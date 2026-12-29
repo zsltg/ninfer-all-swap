@@ -9,12 +9,21 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
 
 namespace ninfer::models::mistral5 {
+
+// The bytes of a sequence's recurrent state, of which it keeps the running one and a checkpoint.
+[[nodiscard]] std::uint64_t recurrent_state_bytes(const artifact::Reader& reader, bool mtp);
+// The bytes of an image tower's activations for images of up to `cells` merged cells.
+[[nodiscard]] constexpr std::uint64_t vision_activation_bytes(std::uint64_t cells) {
+    return 4 * cells * 8 * 2048 * sizeof(std::uint16_t);
+}
 
 struct Options {
     std::uint32_t max_context{}, sequences{}, prefill_chunk = 2048, lookup_tokens{}, mtp_tokens{};
@@ -70,7 +79,8 @@ struct Options {
     // The LoRA adapters each sequence may run at its own scales (set_lora); none without --lora.
     std::shared_ptr<const Lora> lora;
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
-    // attention rows (0: none; --kv-page-budget). It takes the place of growing caches.
+    // attention rows (0: none; --kv-page-budget), a pool of this size on each pipeline stage. It
+    // takes the place of growing caches.
     std::uint64_t kv_page_budget_bytes{};
 };
 
@@ -118,6 +128,10 @@ public:
     void warm_up();
     cudaStream_t head_stream() const;
     void check_experts() const;
+    // After a pass that a failed read of the model's files ended (FileReadError): ends the work
+    // under way and has the next pass read its experts again. The sequences of that pass need a
+    // reset().
+    void recover();
     ExpertDeliveryStats expert_stats() const;
     ExpertRouteCounts expert_totals() const;
     std::string expert_cpu_description() const; // ExpertDelivery::cpu_description
@@ -126,6 +140,9 @@ public:
 
     // The most tokens one forward() takes: a chunk, or a span of several.
     std::uint32_t prompt_step() const;
+    // The prompt tokens whose host or disk experts cross the bus once: a step's, or in a pipeline,
+    // whose devices each run a chunk at a time, a chunk's.
+    std::uint32_t expert_step() const;
 
     // The device bytes the sequences' attention caches share (Options::share_context): a request
     // holds context_bytes() of its prompt and output in them while it runs. 0 where every sequence
@@ -137,6 +154,13 @@ public:
     std::uint64_t context_bytes(std::uint32_t positions) const;
     // The positions sequence `sequence`'s attention caches are backed to.
     std::uint32_t backed_positions(std::uint32_t sequence) const;
+    // Two pipeline stages keep the caches of their own layers, and the Engine admits a request
+    // where it fits on both (runtime/engine/cache_ranks.h).
+    std::size_t cache_ranks() const noexcept;
+    std::uint64_t shared_bytes(std::size_t rank) const;
+    std::uint32_t shared_positions(std::size_t rank) const;
+    std::uint64_t context_bytes(std::size_t rank, std::uint32_t positions) const;
+    std::uint32_t backed_positions(std::size_t rank, std::uint32_t sequence) const;
 
     void set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt);
     // After the prompt stream has completed.
@@ -153,6 +177,11 @@ public:
     [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
     [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
     void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
+    // One stage's pool; the forms above take the stages together.
+    [[nodiscard]] std::uint32_t kv_pool_pages(std::size_t rank) const;
+    [[nodiscard]] std::uint32_t pages_for(std::size_t rank, std::uint32_t sequence,
+                                          std::uint32_t tokens) const;
+    [[nodiscard]] std::uint32_t held_pages(std::size_t rank, std::uint32_t sequence) const;
     std::uint32_t position(std::uint32_t sequence) const;
     // The scales of Options::lora's adapters that the sequence's next tokens run with, and their
     // cache identity (qwen3_5::lora_identity); a sequence starts with none. Its state holds what
@@ -177,8 +206,12 @@ public:
 
     std::uint32_t draft_tokens() const { return options().mtp_tokens; }
 
+    // `steps` drafts after each anchor and their probabilities, a sequence's side by side. With a
+    // floor the chain ends once every row holds a draft at or below it (`joint`: whose probability
+    // times those of the drafts before it is); the drafts after are 0 with probability 0.
     void draft(std::span<const std::uint32_t> slots, std::span<const int> anchors,
-               std::uint32_t steps, std::span<int> drafts, std::span<float> confidence);
+               std::uint32_t steps, std::span<int> drafts, std::span<float> confidence,
+               float floor = 0.0F, bool joint = false);
 
     std::uint32_t verify_tokens() const {
         return std::max(options().lookup_tokens, options().mtp_tokens);
@@ -199,10 +232,11 @@ public:
     // sequence's position or a later one); 0 elsewhere and without Options::holds.
     std::uint32_t rewind_reach(std::uint32_t seq, std::uint32_t position) const;
 
+    // Over two pipeline stages an image holds both devices' parts.
     std::uint64_t image_bytes(std::uint32_t position) const;
 
     // The leading bytes of an image at `position` that every later image of the same state
-    // repeats: its whole blocks of positions.
+    // repeats: its whole blocks of positions, every pipeline stage's.
     std::uint64_t image_stable_bytes(std::uint32_t position) const;
 
     // The lowest position the sequence went back to since the last take or loaded image
