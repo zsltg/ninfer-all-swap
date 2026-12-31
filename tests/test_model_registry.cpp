@@ -4668,6 +4668,204 @@ int main() {
                        st_f_after && st_f_after->state == ModelState::Loaded,
                    "exact-fit peer loads without evicting shrink model after cache shrinkage");
         }
+
+        // Follow-up review: estimate cache key must track --loop-adapter and --draft-model
+        // changes between unload and reload, and missing external drafter files must fail
+        // estimation before evicting a resident model (and never reuse a stale estimate after a
+        // background estimation failure).
+        {
+            const std::filesystem::path root =
+                std::filesystem::temp_directory_path() / "ninfer_test_external_cache_key";
+            std::filesystem::remove_all(root);
+            std::filesystem::create_directories(root);
+
+            for (const bool test_loop_adapter : {true, false}) {
+                const std::string tag = test_loop_adapter ? "loop-adapter" : "draft-model";
+                const std::filesystem::path main_art = root / (tag + "-main.ninfer");
+                const std::filesystem::path ext_file = root / (tag + "-ext.ninfer");
+                { std::ofstream(main_art) << "main"; }
+                { std::ofstream(ext_file, std::ios::binary) << std::string(512, '1'); }
+
+                ModelDefinition def   = model("ext-model");
+                def.options.artifact_path = main_art.string();
+                if (test_loop_adapter) {
+                    def.options.loop_depth.adapter = ext_file;
+                } else {
+                    def.options.speculative.backend     = ninfer::SpeculativeBackend::DSpine;
+                    def.options.speculative.draft_model = ext_file.string();
+                }
+
+                ModelDefinition peer = model("peer");
+                peer.options.artifact_path = main_art.string();
+
+                SimMemory mem;
+                mem.free_vram[0] = 24 * kGiB;
+                mem.free_ram     = 14 * kGiB; // Usable host RAM after 3 GiB reserve = 11 GiB.
+                Journal journal;
+                std::atomic<int> ext_estimator_calls{0};
+
+                const auto ram_for_ext = [&]() -> std::uint64_t {
+                    std::error_code ec;
+                    const auto sz = std::filesystem::file_size(ext_file, ec);
+                    if (ec) { throw std::runtime_error("missing external file: " + ext_file.string()); }
+                    return sz <= 1024 ? 4 * kGiB : 9 * kGiB;
+                };
+
+                RegistryPolicy policy;
+                policy.models_max   = 0;
+                policy.memory_aware = true;
+                ModelRegistry reg(
+                    {def, peer}, policy,
+                    [&](const ModelDefinition& d) {
+                        const std::uint64_t ram =
+                            d.id == "peer" ? 5 * kGiB : ram_for_ext();
+                        return std::make_unique<SimService>(
+                            d.id, SimModelSpec{.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = ram},
+                            mem, journal);
+                    },
+                    /*router_mode=*/true,
+                    {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+                     .estimator = [&](const ModelDefinition& d,
+                                      std::optional<ninfer::EngineMemoryBudget> budget) {
+                         if (d.id == "ext-model") { ext_estimator_calls.fetch_add(1); }
+                         const std::uint64_t ram =
+                             d.id == "peer" ? 5 * kGiB : ram_for_ext();
+                         const std::map<std::string, SimModelSpec> specs{
+                             {d.id, {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = ram}},
+                         };
+                         return sim_estimator(specs)(d, std::move(budget));
+                     }});
+
+                // Seed cached estimate with small external file (4 GiB RAM), then unload.
+                { auto l = reg.acquire("ext-model"); }
+                reg.unload("ext-model");
+                const int seeded_calls = ext_estimator_calls.load();
+                expect(seeded_calls >= 1, "initial load seeds estimate cache");
+
+                // Load peer (5 GiB RAM). Remaining usable RAM = 11 - 5 = 6 GiB.
+                { auto l = reg.acquire("peer"); }
+
+                // Unchanged external file hits cached estimate (4 GiB <= 6 GiB -> no eviction).
+                const auto p_hit = reg.plan("ext-model");
+                expect(ext_estimator_calls.load() == seeded_calls && p_hit.fits &&
+                           !p_hit.requires_eviction,
+                       "unchanged external file hits cached estimate and fits beside peer");
+
+                // Replace external file with a larger one (9 GiB RAM > 6 GiB remaining).
+                // Must invalidate cached estimate and change BOTH plan() and live admission
+                // (requiring eviction of peer).
+                { std::ofstream(ext_file, std::ios::binary | std::ios::trunc) << std::string(4096, '3'); }
+                const auto p_replaced = reg.plan("ext-model");
+                expect(ext_estimator_calls.load() == seeded_calls + 1 && p_replaced.fits &&
+                           p_replaced.requires_eviction,
+                       "replacing external file invalidates cache and requires peer eviction in plan()");
+
+                { auto l = reg.acquire("ext-model"); }
+                const auto st_peer_after = reg.status("peer");
+                const auto st_ext_after  = reg.status("ext-model");
+                expect(st_peer_after && st_peer_after->state == ModelState::Unloaded &&
+                           st_ext_after && st_ext_after->state == ModelState::Loaded,
+                       "replacing external file changes live admission decision and evicts peer");
+                reg.unload("ext-model");
+            }
+
+            // Missing external DSpine drafter: must fail estimation without evicting a resident
+            // model, background failure must not poison/reuse a stale estimate, and restoring the
+            // file must allow retry.
+            {
+                const std::filesystem::path main_art   = root / "dspine-main.ninfer";
+                const std::filesystem::path dspine_art = root / "dspine-drafter.ninfer";
+                { std::ofstream(main_art) << "main"; }
+                { std::ofstream(dspine_art, std::ios::binary) << std::string(512, 'd'); }
+
+                ModelDefinition resident = model("resident");
+                resident.options.artifact_path = main_art.string();
+
+                ModelDefinition dspine_def = model("dspine-model");
+                dspine_def.options.artifact_path           = main_art.string();
+                dspine_def.options.speculative.backend     = ninfer::SpeculativeBackend::DSpine;
+                dspine_def.options.speculative.draft_model = dspine_art.string();
+
+                SimMemory mem;
+                mem.free_vram[0] = 24 * kGiB;
+                mem.free_ram     = 32 * kGiB;
+                Journal journal;
+                std::atomic<int> dspine_est_calls{0};
+                std::atomic<int> dspine_est_failures{0};
+
+                RegistryPolicy policy;
+                policy.models_max   = 0;
+                policy.memory_aware = true;
+                ModelRegistry reg(
+                    {resident, dspine_def}, policy,
+                    [&](const ModelDefinition& d) {
+                        return std::make_unique<SimService>(
+                            d.id,
+                            SimModelSpec{.device      = 0,
+                                         .vram_bytes  = 16 * kGiB,
+                                         .ram_bytes   = 4 * kGiB,
+                                         .suspendable = false},
+                            mem, journal);
+                    },
+                    /*router_mode=*/true,
+                    {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+                     .estimator = [&](const ModelDefinition& d,
+                                      std::optional<ninfer::EngineMemoryBudget> budget) {
+                         if (d.id == "dspine-model") {
+                             dspine_est_calls.fetch_add(1);
+                             if (!std::filesystem::exists(dspine_art)) {
+                                 dspine_est_failures.fetch_add(1);
+                                 throw std::runtime_error("missing DSpine drafter");
+                             }
+                         }
+                         const std::map<std::string, SimModelSpec> specs{
+                             {d.id,
+                              {.device      = 0,
+                               .vram_bytes  = 16 * kGiB,
+                               .ram_bytes   = 4 * kGiB,
+                               .suspendable = false}},
+                         };
+                         return sim_estimator(specs)(d, std::move(budget));
+                     }});
+
+                // Seed a valid estimate for dspine-model, unload it, then load resident (16 GiB).
+                { auto l = reg.acquire("dspine-model"); }
+                reg.unload("dspine-model");
+                { auto l = reg.acquire("resident"); }
+
+                // Delete the DSpine drafter file; let background estimation fail once on the new
+                // key without spinning, then request dspine-model in the foreground.
+                std::filesystem::remove(dspine_art);
+                for (int i = 0; i < 40 && dspine_est_failures.load() == 0; ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                const int failures_after_bg = dspine_est_failures.load();
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                expect(dspine_est_failures.load() == failures_after_bg,
+                       "background estimator must not spin on a missing drafter file");
+
+                bool missing_failed = false;
+                try {
+                    auto l = reg.acquire("dspine-model");
+                } catch (const ModelLoadFailed&) { missing_failed = true; }
+                expect(missing_failed,
+                       "missing DSpine drafter must fail foreground load without reusing stale estimate");
+                const auto st_res = reg.status("resident");
+                expect(st_res && st_res->state == ModelState::Loaded,
+                       "resident model must stay loaded when competing DSpine drafter is missing");
+
+                // Restoring the DSpine file changes the key and allows retry (evicting resident).
+                { std::ofstream(dspine_art, std::ios::binary) << std::string(1024, 'r'); }
+                { auto l = reg.acquire("dspine-model"); }
+                const auto st_dspine = reg.status("dspine-model");
+                const auto st_res2   = reg.status("resident");
+                expect(st_dspine && st_dspine->state == ModelState::Loaded &&
+                           st_res2 && st_res2->state == ModelState::Unloaded,
+                       "restoring DSpine drafter file allows retry and loads model");
+            }
+
+            std::filesystem::remove_all(root);
+        }
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

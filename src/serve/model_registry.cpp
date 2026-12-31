@@ -2328,6 +2328,7 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
                 cold_estimate                     = std::move(est);
                 models_[index].last_estimate      = cold_estimate;
                 models_[index].estimate_cache_key = cache_key;
+                models_[index].failed_estimate_cache_key.clear();
                 models_[index].last_blocked_resource.clear();
                 models_[index].last_blocked_missing_bytes = 0;
                 publish_memory_locked(index);
@@ -3909,6 +3910,8 @@ std::string ModelRegistry::compute_estimate_cache_key(const ModelDefinition& def
     add_file(def.options.artifact_path);
     add_file(def.options.ngram_table.path);
     add_file(def.options.context_cache.hybrid.persistent_file);
+    add_file(def.options.loop_depth.adapter);
+    add_file(def.options.speculative.draft_model);
     key << "dev=" << def.options.device << ";ctx=" << def.options.max_context
         << ";conc=" << def.options.max_concurrency
         << ";exp=" << static_cast<int>(def.options.expert_residency)
@@ -3948,7 +3951,9 @@ void ModelRegistry::background_estimate_loop() {
             const Slot& s = models_[i];
             if (!s.definition.copy_of.empty()) { continue; }
             const std::string k = compute_estimate_cache_key(s.definition);
-            if (!s.last_estimate || s.estimate_cache_key != k) {
+            const bool cached_ok     = s.last_estimate && s.estimate_cache_key == k;
+            const bool cached_failed = s.failed_estimate_cache_key == k;
+            if (!cached_ok && !cached_failed) {
                 target     = i;
                 target_key = k;
                 break;
@@ -3976,12 +3981,14 @@ void ModelRegistry::background_estimate_loop() {
                 peak_observations_.apply(*est);
                 slot.last_estimate      = std::move(*est);
                 slot.estimate_cache_key = target_key;
+                slot.failed_estimate_cache_key.clear();
                 publish_memory_locked(*target);
             }
         } else {
-            // Mark cache key so the worker does not spin on a broken artifact; foreground load
-            // still runs a fresh estimate if requested.
-            slot.estimate_cache_key = target_key;
+            // Record the failed key separately from last_estimate / estimate_cache_key so the
+            // worker does not spin on a broken artifact while foreground load and plan() never
+            // reuse a stale estimate for the failed inputs.
+            slot.failed_estimate_cache_key = target_key;
             publish_memory_locked(*target, error_text);
         }
     }

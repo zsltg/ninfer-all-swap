@@ -524,13 +524,13 @@ resolve_qwen35_visit_counts(const artifact::Directory& directory, const artifact
         it != directory.components.end() && it->second.config.is_object()) {
         loop_cfg = it->second.config;
     } else if (!options.loop_depth.adapter.empty()) {
-        try {
-            const artifact::Reader adapter(options.loop_depth.adapter);
-            if (const auto it = adapter.directory().components.find("loop");
-                it != adapter.directory().components.end() && it->second.config.is_object()) {
-                loop_cfg = it->second.config;
-            }
-        } catch (const std::exception&) {}
+        const artifact::Reader adapter(options.loop_depth.adapter);
+        const auto it = adapter.directory().components.find("loop");
+        if (it == adapter.directory().components.end() || !it->second.config.is_object()) {
+            throw artifact::ArtifactError("loop adapter artifact has no 'loop' component: " +
+                                          options.loop_depth.adapter.string());
+        }
+        loop_cfg = it->second.config;
     }
     if (!loop_cfg || !loop_cfg->contains("core_layers") ||
         !loop_cfg->at("core_layers").is_array() || loop_cfg->at("core_layers").size() != 2) {
@@ -577,6 +577,27 @@ resolve_qwen35_visit_counts(const artifact::Directory& directory, const artifact
         }
     }
     return {full_visits, linear_visits};
+}
+
+// Read the DSpine drafter configuration from an embedded component or external --draft-model
+// artifact, propagating read/format errors so router admission fails before evicting another model.
+std::optional<artifact::Json> read_dspine_config(const artifact::Directory& directory,
+                                                 const EngineOptions& options) {
+    if (options.speculative.backend != SpeculativeBackend::DSpine) { return std::nullopt; }
+    if (const auto it = directory.components.find("dspine");
+        it != directory.components.end() && it->second.config.is_object()) {
+        return it->second.config;
+    }
+    if (options.speculative.draft_model.empty()) {
+        throw std::invalid_argument("--spec dspine requires --draft-model");
+    }
+    const artifact::Reader drafter(options.speculative.draft_model);
+    const auto it = drafter.directory().components.find("dspine");
+    if (it == drafter.directory().components.end() || !it->second.config.is_object()) {
+        throw artifact::ArtifactError("DSpine drafter artifact has no 'dspine' component: " +
+                                      options.speculative.draft_model);
+    }
+    return it->second.config;
 }
 
 struct Qwen35HybridHostSlabGeometry {
@@ -677,20 +698,7 @@ estimate_qwen35_hybrid_host_slab_geometry(const artifact::Directory& directory,
             }
         }
     } else if (options.speculative.backend == SpeculativeBackend::DSpine) {
-        std::optional<artifact::Json> dcfg;
-        if (const auto it = directory.components.find("dspine");
-            it != directory.components.end() && it->second.config.is_object()) {
-            dcfg = it->second.config;
-        } else if (!options.speculative.draft_model.empty()) {
-            try {
-                const artifact::Reader drafter(options.speculative.draft_model);
-                if (const auto it = drafter.directory().components.find("dspine");
-                    it != drafter.directory().components.end() && it->second.config.is_object()) {
-                    dcfg = it->second.config;
-                }
-            } catch (const std::exception&) {}
-        }
-        if (dcfg) {
+        if (const std::optional<artifact::Json> dcfg = read_dspine_config(directory, options)) {
             const std::uint64_t d_layers = json_u64(*dcfg, "num_hidden_layers", 0);
             const std::uint64_t d_heads  = json_u64(*dcfg, "num_key_value_heads", kv_heads);
             const std::uint64_t d_dim    = json_u64(*dcfg, "head_dim", head_dim);
@@ -1695,6 +1703,12 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
     const std::vector<double> shares  = device_shares(options, device_count);
     const bool multi_model_sizing =
         options.memory_budget && options.memory_budget->multi_model_sizing;
+
+    // Validate external DSpine drafter availability up front so missing or corrupt drafter files
+    // fail during estimation rather than after the router evicts a resident model.
+    if (options.speculative.backend == SpeculativeBackend::DSpine) {
+        (void)read_dspine_config(directory, options);
+    }
 
     // Classify each object from v3 parameter bindings and use auxiliaries when present so opaque
     // object ids map accurately to text, routed experts, vision, and drafter components.

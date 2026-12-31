@@ -576,6 +576,7 @@ private:
         // Memory-aware tracking for this slot.
         std::optional<ninfer::LoadMemoryEstimate> last_estimate;
         std::string estimate_cache_key;
+        std::string failed_estimate_cache_key;
         std::vector<ninfer::DeviceMemoryCeiling> guaranteed_device_peaks;
         std::uint64_t guaranteed_ram_peak    = 0;
         std::uint64_t guaranteed_pinned_peak = 0;

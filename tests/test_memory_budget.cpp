@@ -2655,6 +2655,33 @@ void test_upstream_merge_load_estimates() {
         check_exact_and_short(base_dir, dspine_opts, 684ULL * kMiB,
                               "DSpine external drafter (max_context 4000 -> ring 4096) -> 684 MiB");
 
+        // Missing external DSpine drafter must propagate a read error (both with and without
+        // split host limits) instead of silently falling back to the base model's estimate.
+        std::filesystem::remove(ext_dspine);
+        bool missing_dspine_split_threw = false;
+        try {
+            (void)estimate_artifact_load(dspine_opts, base_dir);
+        } catch (const std::exception&) { missing_dspine_split_threw = true; }
+        expect(missing_dspine_split_threw,
+               "missing external DSpine drafter must throw with split host limits");
+
+        EngineOptions dspine_default_cache            = dspine_opts;
+        dspine_default_cache.context_cache.host_limits.reset();
+        bool missing_dspine_default_threw = false;
+        try {
+            (void)estimate_artifact_load(dspine_default_cache, base_dir);
+        } catch (const std::exception&) { missing_dspine_default_threw = true; }
+        expect(missing_dspine_default_threw,
+               "missing external DSpine drafter must throw even with default host cache");
+
+        // Missing external --loop-adapter must also propagate a read error.
+        std::filesystem::remove(ext_loop);
+        bool missing_loop_threw = false;
+        try {
+            (void)estimate_artifact_load(ext_loop_opts, base_dir);
+        } catch (const std::exception&) { missing_loop_threw = true; }
+        expect(missing_loop_threw, "missing external --loop-adapter must throw");
+
         std::filesystem::remove_all(tmp_root);
     }
 }
