@@ -966,6 +966,51 @@ EngineOptions prepared_engine_options(EngineOptions options) {
             with_family_kv_host_tier(with_expert_options(std::move(options))))))))));
 }
 
+void validate_prepared_family_options(const EngineOptions& resolved) {
+    if (resolved.speculative.backend == SpeculativeBackend::DMtp &&
+        !runtime::is_qwen4_exp_artifact(resolved.artifact_path)) {
+        throw std::invalid_argument("--spec dmtp requires Qwen4-35B-A3B");
+    }
+    if (resolved.kv_page_budget_mib && !own_family_artifact(resolved.artifact_path)) {
+        throw std::invalid_argument(
+            "--kv-page-budget pools the KV of the families with a core of their own; "
+            "Qwen3.5-family models size their paged KV with --kv-capacity");
+    }
+    if (resolved.kv_page_budget_mib && kv_storage_sealed(resolved.kv_cache) &&
+        !runtime::is_inkling2_artifact(resolved.artifact_path)) {
+        throw std::invalid_argument(
+            "--kv-page-budget: a sealed KV cache keeps pages of its own (--kv-dtype)");
+    }
+    if (resolved.qsa_indexer_dtype != QsaIndexerDtype::Fp32 &&
+        !runtime::is_qwen4_exp_artifact(resolved.artifact_path)) {
+        throw std::invalid_argument("--qsa-indexer-dtype requires Qwen4/Flash-Next");
+    }
+    if (resolved.vision_adaptive_video &&
+        (!resolved.enable_vision || !runtime::is_qwen4_exp_artifact(resolved.artifact_path))) {
+        throw std::invalid_argument(
+            "--vision-adaptive-video requires --vision on Qwen4/Flash-Next");
+    }
+}
+
+LoadMemoryEstimate estimate_prepared_load(EngineOptions resolved,
+                                          std::optional<EngineMemoryBudget> budget) {
+    std::vector<std::filesystem::path> overlays;
+    if (!resolved.loop_depth.adapter.empty()) { overlays.push_back(resolved.loop_depth.adapter); }
+    const artifact::Reader reader(resolved.artifact_path, overlays);
+    const std::vector<int> target_devices =
+        resolved.devices.empty() ? std::vector<int>{resolved.device} : resolved.devices;
+    bool vmm_ok = true;
+    std::vector<std::uint64_t> vmm_granules;
+    vmm_granules.reserve(target_devices.size());
+    for (const int ordinal : target_devices) {
+        const std::size_t g = vmm::granularity(ordinal);
+        if (g == 0) { vmm_ok = false; }
+        vmm_granules.push_back(static_cast<std::uint64_t>(g));
+    }
+    return runtime::estimate_artifact_load(std::move(resolved), reader.directory(),
+                                           std::move(budget), vmm_ok, std::move(vmm_granules));
+}
+
 // One line naming the pairs of devices without peer access: their transfers, a tensor-parallel
 // exchange included, stage through pinned host memory instead of reading each other's memory.
 void report_peer_access(const EngineOptions& options, const DeviceContext& device) {
@@ -1287,35 +1332,13 @@ public:
         : options(prepared_engine_options(engine_options)),
           device(initialize_device(options)),
           clock_floor(device.device_ids(), options.gpu_clock_floor_mhz) {
-        if (options.speculative.backend == SpeculativeBackend::DMtp &&
-            !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
-            throw std::invalid_argument("--spec dmtp requires Qwen4-35B-A3B");
-        }
-        if (options.kv_page_budget_mib && !own_family_artifact(options.artifact_path)) {
-            throw std::invalid_argument(
-                "--kv-page-budget pools the KV of the families with a core of their own; "
-                "Qwen3.5-family models size their paged KV with --kv-capacity");
-        }
-        if (options.kv_page_budget_mib && kv_storage_sealed(options.kv_cache) &&
-            !runtime::is_inkling2_artifact(options.artifact_path)) {
-            throw std::invalid_argument(
-                "--kv-page-budget: a sealed KV cache keeps pages of its own (--kv-dtype)");
-        }
-        if (options.qsa_indexer_dtype != QsaIndexerDtype::Fp32 &&
-            !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
-            throw std::invalid_argument("--qsa-indexer-dtype requires Qwen4/Flash-Next");
-        }
-        if (options.vision_adaptive_video &&
-            (!options.enable_vision || !runtime::is_qwen4_exp_artifact(options.artifact_path))) {
-            throw std::invalid_argument(
-                "--vision-adaptive-video requires --vision on Qwen4/Flash-Next");
-        }
+        validate_prepared_family_options(options);
         report_gpu_clock_floor(options, clock_floor);
         // Enforce router host RAM and pinned ceilings on optional PinnedOrFiles experts
         // so overflow experts spill to disk rather than exceeding the admitted host budget.
         if (options.memory_budget && options.expert_residency == ExpertResidency::Host &&
             (options.memory_budget->host_ram_bytes || options.memory_budget->host_pinned_bytes)) {
-            const LoadMemoryEstimate est = Engine::estimate_load(options, std::nullopt);
+            const LoadMemoryEstimate est = estimate_prepared_load(options, std::nullopt);
             const std::uint64_t non_elastic_ram =
                 est.host.peak_ram_bytes > est.host.elastic_ram_bytes
                     ? est.host.peak_ram_bytes - est.host.elastic_ram_bytes
@@ -2430,44 +2453,8 @@ LoadMemoryEstimate Engine::estimate_load(EngineOptions options,
                                          std::optional<EngineMemoryBudget> budget) {
     if (budget) { options.memory_budget = budget; }
     EngineOptions resolved = prepared_engine_options(std::move(options));
-    if (resolved.speculative.backend == SpeculativeBackend::DMtp &&
-        !runtime::is_qwen4_exp_artifact(resolved.artifact_path)) {
-        throw std::invalid_argument("--spec dmtp requires Qwen4-35B-A3B");
-    }
-    if (resolved.kv_page_budget_mib && !own_family_artifact(resolved.artifact_path)) {
-        throw std::invalid_argument(
-            "--kv-page-budget pools the KV of the families with a core of their own; "
-            "Qwen3.5-family models size their paged KV with --kv-capacity");
-    }
-    if (resolved.kv_page_budget_mib && kv_storage_sealed(resolved.kv_cache) &&
-        !runtime::is_inkling2_artifact(resolved.artifact_path)) {
-        throw std::invalid_argument(
-            "--kv-page-budget: a sealed KV cache keeps pages of its own (--kv-dtype)");
-    }
-    if (resolved.qsa_indexer_dtype != QsaIndexerDtype::Fp32 &&
-        !runtime::is_qwen4_exp_artifact(resolved.artifact_path)) {
-        throw std::invalid_argument("--qsa-indexer-dtype requires Qwen4/Flash-Next");
-    }
-    if (resolved.vision_adaptive_video &&
-        (!resolved.enable_vision || !runtime::is_qwen4_exp_artifact(resolved.artifact_path))) {
-        throw std::invalid_argument(
-            "--vision-adaptive-video requires --vision on Qwen4/Flash-Next");
-    }
-    std::vector<std::filesystem::path> overlays;
-    if (!resolved.loop_depth.adapter.empty()) { overlays.push_back(resolved.loop_depth.adapter); }
-    const artifact::Reader reader(resolved.artifact_path, overlays);
-    const std::vector<int> target_devices =
-        resolved.devices.empty() ? std::vector<int>{resolved.device} : resolved.devices;
-    bool vmm_ok = true;
-    std::vector<std::uint64_t> vmm_granules;
-    vmm_granules.reserve(target_devices.size());
-    for (const int ordinal : target_devices) {
-        const std::size_t g = vmm::granularity(ordinal);
-        if (g == 0) { vmm_ok = false; }
-        vmm_granules.push_back(static_cast<std::uint64_t>(g));
-    }
-    return runtime::estimate_artifact_load(std::move(resolved), reader.directory(),
-                                           std::move(budget), vmm_ok, std::move(vmm_granules));
+    validate_prepared_family_options(resolved);
+    return estimate_prepared_load(std::move(resolved), std::move(budget));
 }
 
 Engine::Engine(EngineOptions options) {

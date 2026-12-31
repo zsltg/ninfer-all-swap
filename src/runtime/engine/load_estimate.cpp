@@ -3,6 +3,7 @@
 #include "core/paged_kv_storage.h"
 #include "core/sealed_kv.h"
 #include "models/mistral5/stage_plan.h"
+#include "models/qwen3_5/program/prefix/hybrid_host_slab.h"
 #include "runtime/contract/draft_round.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/engine/memory_budget.h"
@@ -509,6 +510,132 @@ std::pair<std::uint64_t, std::uint64_t> count_layer_kinds(const artifact::Json& 
         return {full, layers - full};
     }
     return {layers, 0};
+}
+
+struct Qwen35HybridHostSlabGeometry {
+    std::size_t slab_bytes    = 0;
+    std::uint32_t image_slabs = 0;
+};
+
+// Mirror plan_host_kv_page_layout + plan_host_state_image + plan_hybrid_host_layout so
+// admission reserves the exact slab pool startup.cpp allocates for split Qwen3.5 Host limits.
+Qwen35HybridHostSlabGeometry
+estimate_qwen35_hybrid_host_slab_geometry(const artifact::Directory& directory,
+                                          const artifact::Json& text_cfg,
+                                          const EngineOptions& options) {
+    constexpr std::uint64_t kHostAlignment = 256ULL;
+    const auto align256 = [](std::uint64_t bytes) noexcept -> std::uint64_t {
+        return (sat_add(bytes, kHostAlignment - 1ULL) / kHostAlignment) * kHostAlignment;
+    };
+    const auto kv_page_stride = [&](std::uint64_t attn_layers, std::uint64_t heads,
+                                    std::uint64_t dim, KvCacheStorage storage) -> std::uint64_t {
+        if (attn_layers == 0 || heads == 0 || dim == 0) { return 0ULL; }
+        const std::uint64_t page_tokens = static_cast<std::uint64_t>(kPagedKVPageSize);
+        if (dim <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+            try {
+                const PagedKVStorageLayout layout =
+                    paged_kv_storage_layout(storage, static_cast<std::int32_t>(dim));
+                const auto add_plane = [&](std::uint64_t& cursor, std::int32_t leading,
+                                           DType dtype) {
+                    cursor = align256(cursor);
+                    const std::uint64_t head_bytes =
+                        sat_mul(sat_mul(static_cast<std::uint64_t>(leading), page_tokens),
+                                static_cast<std::uint64_t>(dtype_size(dtype)));
+                    cursor = sat_add(cursor, sat_mul(head_bytes, heads));
+                };
+                std::uint64_t cursor = 0;
+                for (std::uint64_t layer = 0; layer < attn_layers; ++layer) {
+                    add_plane(cursor, layout.key.data_leading_extent, layout.key.data_dtype);
+                    if (layout.key.has_scale()) {
+                        add_plane(cursor, layout.key.scale_leading_extent, layout.key.scale_dtype);
+                    }
+                    add_plane(cursor, layout.value.data_leading_extent, layout.value.data_dtype);
+                    if (layout.value.has_scale()) {
+                        add_plane(cursor, layout.value.scale_leading_extent,
+                                  layout.value.scale_dtype);
+                    }
+                }
+                return align256(cursor);
+            } catch (const std::invalid_argument&) {}
+        }
+        const std::uint64_t raw =
+            sat_mul(attn_layers,
+                    sat_mul(sat_mul(heads, page_tokens), kv_head_row_bytes(storage, dim).total()));
+        return align256(raw);
+    };
+
+    const std::uint64_t layers = json_u64(text_cfg, "num_hidden_layers", 1);
+    const std::uint64_t kv_heads =
+        json_u64(text_cfg, "num_key_value_heads", json_u64(text_cfg, "num_attention_heads", 1));
+    const std::uint64_t head_dim = json_u64(text_cfg, "head_dim", 128);
+    const std::uint64_t hidden   = json_u64(text_cfg, "hidden_size", 2048);
+    const auto [full_layers, linear_layers] = count_layer_kinds(text_cfg, layers, 4);
+
+    const std::uint64_t text_stride =
+        kv_page_stride(full_layers, kv_heads, head_dim, options.kv_cache);
+    if (text_stride == 0) { return {}; }
+
+    std::uint64_t backend_stride = 0;
+    if (options.speculative.backend == SpeculativeBackend::Mtp &&
+        directory.components.contains("mtp")) {
+        backend_stride =
+            kv_page_stride(1ULL, kv_heads, head_dim, unsealed_kv_storage(options.kv_cache));
+    } else if (options.speculative.backend == SpeculativeBackend::DFlash ||
+               options.speculative.backend == SpeculativeBackend::DFlash2) {
+        const char* comp = options.speculative.backend == SpeculativeBackend::DFlash2 ? "dflash2"
+                                                                                      : "dflash";
+        const auto it = directory.components.find(comp);
+        if (it != directory.components.end()) {
+            const auto& dcfg             = it->second.config;
+            const std::uint64_t d_layers = json_u64(dcfg, "num_hidden_layers", 0);
+            const auto [d_full, _]       = count_layer_kinds(dcfg, d_layers, 1);
+            const std::uint64_t d_heads  = json_u64(dcfg, "num_key_value_heads", kv_heads);
+            const std::uint64_t d_dim    = json_u64(dcfg, "head_dim", head_dim);
+            if (d_full > 0) {
+                backend_stride = kv_page_stride(d_full, d_heads, d_dim, KvCacheStorage::BFloat16);
+            }
+        }
+    }
+
+    std::size_t slab_bytes = static_cast<std::size_t>(text_stride);
+    if (backend_stride > 0) {
+        slab_bytes = models::qwen3_5::detail::align_hybrid_host_slab(slab_bytes) +
+                     static_cast<std::size_t>(backend_stride);
+    }
+    slab_bytes = models::qwen3_5::detail::align_hybrid_host_slab(slab_bytes);
+
+    std::uint64_t image_cursor = 0;
+    if (linear_layers > 0) {
+        const std::uint64_t v_heads = json_u64(text_cfg, "linear_num_value_heads", 32);
+        const std::uint64_t k_heads =
+            json_u64(text_cfg, "linear_num_key_heads", std::min<std::uint64_t>(v_heads, 16));
+        const std::uint64_t k_dim  = json_u64(text_cfg, "linear_key_head_dim", 128);
+        const std::uint64_t v_dim  = json_u64(text_cfg, "linear_value_head_dim", 128);
+        const std::uint64_t conv_k = json_u64(text_cfg, "linear_conv_kernel_dim", 4);
+        const std::uint64_t conv_width = conv_k > 1 ? conv_k - 1ULL : 0ULL;
+        const std::uint64_t conv_channels =
+            sat_add(sat_mul(2ULL, sat_mul(k_heads, k_dim)), sat_mul(v_heads, v_dim));
+        const std::uint64_t conv_bytes =
+            sat_mul(linear_layers, sat_mul(sat_mul(conv_channels, conv_width), 2ULL));
+        const std::uint64_t state_elem = options.gdn_state_fp16 ? 2ULL : 4ULL;
+        const std::uint64_t rec_bytes =
+            sat_mul(linear_layers, sat_mul(sat_mul(k_dim, v_dim), sat_mul(v_heads, state_elem)));
+        image_cursor = sat_add(align256(image_cursor), conv_bytes);
+        image_cursor = sat_add(align256(image_cursor), rec_bytes);
+    }
+    image_cursor = sat_add(align256(image_cursor), sat_mul(hidden, 2ULL));
+    if (kv_storage_sealed(options.kv_cache) && full_layers > 0 &&
+        head_dim <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) &&
+        kv_heads <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+        const std::uint64_t edge_role = static_cast<std::uint64_t>(sealed_kv_edge_role_bytes(
+            static_cast<std::int32_t>(head_dim), static_cast<std::int32_t>(kv_heads)));
+        image_cursor =
+            sat_add(align256(image_cursor), sat_mul(edge_role, sat_mul(2ULL, full_layers)));
+    }
+    const std::size_t image_bytes = static_cast<std::size_t>(align256(image_cursor));
+    const std::uint32_t image_slabs =
+        models::qwen3_5::detail::hybrid_host_image_slabs(image_bytes, slab_bytes);
+    return {.slab_bytes = slab_bytes, .image_slabs = image_slabs};
 }
 
 FamilyKvAndState estimate_family_kv_and_state(std::string_view architecture,
@@ -1745,7 +1872,42 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
     // Host KV / context cache sizing.
     if (options.context_cache.enabled) {
         std::uint64_t elastic_kv_cache_bytes = 0;
-        if (options.context_cache.host_cache_budget_bytes) {
+        std::optional<ContextCacheOptions::HostLimits> qwen35_host_limits;
+        if (is_qwen35_core(out.architecture)) {
+            if (options.context_cache.host_limits) {
+                qwen35_host_limits = options.context_cache.host_limits;
+            } else if (!options.context_cache.host_cache_budget_bytes &&
+                       !options.context_cache.host_cache_auto &&
+                       (options.context_cache.host_state_slots != kDefaultHostStateSlots ||
+                        options.context_cache.host_kv_capacity_bytes !=
+                            kDefaultHostKvCapacityBytes)) {
+                qwen35_host_limits = ContextCacheOptions::HostLimits{
+                    options.context_cache.host_state_slots != kDefaultHostStateSlots
+                        ? std::optional{options.context_cache.host_state_slots}
+                        : std::nullopt,
+                    options.context_cache.host_kv_capacity_bytes};
+            }
+        }
+        if (qwen35_host_limits) {
+            const std::uint32_t images =
+                qwen35_host_limits->images.value_or(kDefaultHostStateSlots);
+            if (qwen35_host_limits->kv_bytes == 0 && images == 0) {
+                out.host.kv_cache_bytes = 0;
+            } else {
+                const Qwen35HybridHostSlabGeometry layout =
+                    estimate_qwen35_hybrid_host_slab_geometry(directory, text_cfg, options);
+                if (layout.slab_bytes > 0) {
+                    const std::uint32_t slabs = models::qwen3_5::detail::hybrid_host_slab_count(
+                        layout.slab_bytes, layout.image_slabs, qwen35_host_limits->kv_bytes,
+                        images);
+                    out.host.kv_cache_bytes =
+                        sat_mul(static_cast<std::uint64_t>(slabs),
+                                static_cast<std::uint64_t>(layout.slab_bytes));
+                } else {
+                    out.host.kv_cache_bytes = qwen35_host_limits->kv_bytes;
+                }
+            }
+        } else if (options.context_cache.host_cache_budget_bytes) {
             out.host.kv_cache_bytes = *options.context_cache.host_cache_budget_bytes;
         } else if (options.context_cache.host_cache_auto) {
             if (!options.context_cache.disk_kv_path.empty() ||

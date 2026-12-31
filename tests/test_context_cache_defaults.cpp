@@ -326,6 +326,52 @@ int main() {
         failures += check(rejected, "a Host budget below one snapshot was accepted");
     }
 
+    // Router host-expert load with a finite RAM budget and default prefix reuse: single-pass
+    // normalization accepts default, device_state_slots alone, and hybrid.device_snapshot_slots
+    // alone, while rejecting both checkpoint options supplied together.
+    {
+        auto make_router_host_expert = [] {
+            ninfer::EngineOptions opts;
+            opts.purpose                      = ninfer::EnginePurpose::Generation;
+            opts.max_concurrency              = 2;
+            opts.expert_residency             = ninfer::ExpertResidency::Host;
+            opts.memory_budget                = ninfer::EngineMemoryBudget{};
+            opts.memory_budget->host_ram_bytes = 16ULL << 30;
+            return opts;
+        };
+
+        const auto default_norm = normalize_engine_options(make_router_host_expert());
+        failures += check(default_norm.context_cache.hybrid.device_snapshot_slots.has_value() &&
+                              default_norm.context_cache.device_state_slots.has_value(),
+                          "default prefix reuse with router host-expert budget must normalize");
+
+        auto legacy_only                             = make_router_host_expert();
+        legacy_only.context_cache.device_state_slots = 4U;
+        const auto legacy_norm                       = normalize_engine_options(legacy_only);
+        failures += check(legacy_norm.context_cache.hybrid.device_snapshot_slots == 4U,
+                          "device_state_slots alone must normalize");
+
+        auto hybrid_only                                      = make_router_host_expert();
+        hybrid_only.context_cache.hybrid.device_snapshot_slots = 5U;
+        const auto hybrid_norm                                = normalize_engine_options(hybrid_only);
+        failures += check(hybrid_norm.context_cache.device_state_slots == 5U,
+                          "hybrid.device_snapshot_slots alone must normalize");
+
+        auto both                                      = make_router_host_expert();
+        both.context_cache.device_state_slots          = 4U;
+        both.context_cache.hybrid.device_snapshot_slots = 5U;
+        bool both_rejected                             = false;
+        try {
+            (void)normalize_engine_options(both);
+        } catch (const std::invalid_argument& e) {
+            both_rejected =
+                std::string_view(e.what()).find("set the device checkpoint capacity only once") !=
+                std::string_view::npos;
+        }
+        failures += check(both_rejected,
+                          "supplying both device_state_slots and hybrid.device_snapshot_slots must fail");
+    }
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

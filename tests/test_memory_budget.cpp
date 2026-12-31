@@ -2364,6 +2364,97 @@ void test_upstream_merge_load_estimates() {
         expect(unload.source_ram_bytes == 2 * kGiB && unload.source_pinned_bytes == 2 * kGiB,
                "build_unload_transition uses actually pinned host_kv_pinned_bytes");
     }
+
+    // Split Qwen3.5 host cache limits (host_limits): use the hybrid slab calculation for zero
+    // capacity, KV limits above 8 GiB, and mixed limits with partial slabs, checking exact fits
+    // and 1-byte shortages for RAM and pinned memory separately on both dense and MoE Qwen3.5.
+    {
+        for (const char* arch : {"Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM"}) {
+            // 32 layers with full_attention_interval=4 -> 8 full + 24 linear layers.
+            // Full KV slab: 8 * 2 * (256 * 64 * 2 * 4) = 2 MiB exact.
+            // State image: 24 * (1536 * 3 * 2 + 128 * 128 * 8 * 4) + 2048 * 2 ~= 12.22 MiB
+            // -> 7 slabs of 2 MiB each (matching test_context_cache_defaults.cpp).
+            artifact::Directory dir;
+            artifact::Component text;
+            text.config = artifact::Json{
+                {"architectures", artifact::Json::array({arch})},
+                {"num_hidden_layers", 32},
+                {"full_attention_interval", 4},
+                {"num_key_value_heads", 4},
+                {"num_attention_heads", 16},
+                {"head_dim", 256},
+                {"hidden_size", 2048},
+                {"linear_num_value_heads", 8},
+                {"linear_num_key_heads", 4},
+                {"linear_key_head_dim", 128},
+                {"linear_value_head_dim", 128},
+                {"linear_conv_kernel_dim", 4},
+            };
+            dir.components["text"] = text;
+            add_tensor(dir, "text/layers/0/self_attn/q_proj", "bf16", 512 * kMiB);
+
+            EngineOptions base;
+            base.device                = 0;
+            base.max_context           = 4096;
+            base.max_concurrency       = 1;
+            base.context_cache.enabled = true;
+            base.context_cache.mode    = ContextCacheMode::Hybrid;
+
+            auto check_fit_and_one_byte_short = [&](const EngineOptions& opts,
+                                                    std::uint64_t expected_kv,
+                                                    const char* label) {
+                const LoadMemoryEstimate probe = estimate_artifact_load(opts, dir);
+                expect(probe.host.kv_cache_bytes == expected_kv, label);
+
+                EngineMemoryBudget exact_ram;
+                exact_ram.devices        = {{.device = 0, .budget_bytes = 16 * kGiB}};
+                exact_ram.host_ram_bytes = probe.host.peak_ram_bytes;
+                expect(estimate_artifact_load(opts, dir, exact_ram).fits,
+                       (std::string(label) + " exact RAM fits").c_str());
+
+                if (probe.host.peak_ram_bytes > 0) {
+                    EngineMemoryBudget short_ram = exact_ram;
+                    short_ram.host_ram_bytes     = probe.host.peak_ram_bytes - 1ULL;
+                    expect(!estimate_artifact_load(opts, dir, short_ram).fits,
+                           (std::string(label) + " 1-byte short RAM rejected").c_str());
+                }
+
+                EngineMemoryBudget exact_pin;
+                exact_pin.devices           = {{.device = 0, .budget_bytes = 16 * kGiB}};
+                exact_pin.host_pinned_bytes = probe.host.peak_pinned_bytes;
+                expect(estimate_artifact_load(opts, dir, exact_pin).fits,
+                       (std::string(label) + " exact pinned fits").c_str());
+
+                if (probe.host.peak_pinned_bytes > 0) {
+                    EngineMemoryBudget short_pin = exact_pin;
+                    short_pin.host_pinned_bytes  = probe.host.peak_pinned_bytes - 1ULL;
+                    expect(!estimate_artifact_load(opts, dir, short_pin).fits,
+                           (std::string(label) + " 1-byte short pinned rejected").c_str());
+                }
+            };
+
+            // 1) Zero capacity: --host-state-slots 0 --host-kv-mib 0 -> 0 bytes (not 8 GiB).
+            EngineOptions zero_opts          = base;
+            zero_opts.context_cache.host_limits = ContextCacheOptions::HostLimits{0U, 0ULL};
+            check_fit_and_one_byte_short(zero_opts, 0ULL,
+                                         "Qwen3.5 split host limits (0 images, 0 KV) -> 0 bytes");
+
+            // 2) KV limit above 8 GiB: --host-state-slots 0 --host-kv-mib 16384 -> 16 GiB.
+            EngineOptions big_kv_opts = base;
+            big_kv_opts.context_cache.host_limits =
+                ContextCacheOptions::HostLimits{0U, 16ULL * kGiB};
+            check_fit_and_one_byte_short(big_kv_opts, 16ULL * kGiB,
+                                         "Qwen3.5 split host limits (0 images, 16 GiB KV)");
+
+            // 3) Mixed limit with partial slab: 3 images * 7 slabs + floor(5 MiB / 2 MiB) = 23
+            // slabs = 46 MiB.
+            EngineOptions mixed_opts = base;
+            mixed_opts.context_cache.host_limits =
+                ContextCacheOptions::HostLimits{3U, 5ULL * kMiB};
+            check_fit_and_one_byte_short(mixed_opts, 46ULL * kMiB,
+                                         "Qwen3.5 split host limits (3 images, 5 MiB KV -> 46 MiB)");
+        }
+    }
 }
 
 int main() {
