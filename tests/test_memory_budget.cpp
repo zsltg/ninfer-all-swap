@@ -2733,6 +2733,60 @@ void test_upstream_merge_load_estimates() {
         } catch (const std::exception&) { missing_loop_threw = true; }
         expect(missing_loop_threw, "missing external --loop-adapter must throw");
 
+        // Inkling 2 DSpine validation uses visit count (48 visits for 24 stored layers with 12
+        // core layers x 3 passes), independent of loop_kv mode; 48-visit drafter is accepted and
+        // 24-layer drafter is rejected.
+        {
+            artifact::Directory inkling_dir;
+            inkling_dir.components["text"].config = artifact::Json{
+                {"architectures", artifact::Json::array({"Inkling2ForCausalLM"})},
+                {"num_hidden_layers", 24},
+                {"hidden_size", 2304},
+                {"vocab_size", 201024},
+                {"num_key_value_heads", 4},
+                {"num_attention_heads", 16},
+                {"head_dim", 128},
+                {"loop",
+                 {{"core_start", 6}, {"core_end", 18}, {"num_passes", 3}}},
+            };
+            add_tensor(inkling_dir, "text/layers/0/self_attn/q_proj", "bf16", 256 * kMiB);
+
+            auto make_inkling_dspine = [&](std::uint32_t target_layers) {
+                artifact::Json cfg = valid_dspine_cfg;
+                cfg["hidden_size"]       = 2304;
+                cfg["vocab_size"]        = 201024;
+                cfg["num_target_layers"] = target_layers;
+                cfg["dspine_config"]["target_layer_ids"] =
+                    artifact::Json::array({0, 5, 11, 17, target_layers - 1});
+                return cfg;
+            };
+            const std::filesystem::path ink_48 = tmp_root / "inkling_dspine_48.ninfer";
+            const std::filesystem::path ink_24 = tmp_root / "inkling_dspine_24.ninfer";
+            write_minimal_v3(ink_48, {{"dspine", make_inkling_dspine(48)}});
+            write_minimal_v3(ink_24, {{"dspine", make_inkling_dspine(24)}});
+
+            for (const LoopKvCache lkv : {LoopKvCache::PerPass, LoopKvCache::LastFull}) {
+                EngineOptions ok_opts;
+                ok_opts.device                  = 0;
+                ok_opts.max_context             = 4096;
+                ok_opts.max_concurrency         = 1;
+                ok_opts.loop_kv                 = lkv;
+                ok_opts.speculative.backend     = SpeculativeBackend::DSpine;
+                ok_opts.speculative.draft_model = ink_48.string();
+                const LoadMemoryEstimate ok_est = estimate_artifact_load(ok_opts, inkling_dir);
+                expect(ok_est.architecture == "Inkling2ForCausalLM",
+                       "Inkling 2 accepts 48-visit DSpine drafter");
+
+                EngineOptions bad_opts           = ok_opts;
+                bad_opts.speculative.draft_model = ink_24.string();
+                bool rejected_24                 = false;
+                try {
+                    (void)estimate_artifact_load(bad_opts, inkling_dir);
+                } catch (const std::invalid_argument&) { rejected_24 = true; }
+                expect(rejected_24, "Inkling 2 rejects 24-layer DSpine drafter (needs 48 visits)");
+            }
+        }
+
         std::filesystem::remove_all(tmp_root);
     }
 }

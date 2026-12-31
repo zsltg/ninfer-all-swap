@@ -4880,6 +4880,20 @@ int main() {
                          };
                          return sim_estimator(specs)(d, std::move(budget));
                      }});
+                // Release the paused background worker on every exit (including setup exceptions)
+                // before `reg`'s destructor joins the worker thread.
+                struct BgGateRelease {
+                    std::mutex& mu;
+                    std::condition_variable& cv;
+                    bool& allow;
+                    ~BgGateRelease() {
+                        {
+                            std::lock_guard lk(mu);
+                            allow = true;
+                        }
+                        cv.notify_all();
+                    }
+                } release_bg_gate{gate_mu, gate_cv, allow_bg_continue};
 
                 // Wait until the background worker starts scanning resident (parked before
                 // dspine-model).
@@ -4954,6 +4968,82 @@ int main() {
                 expect(st_dspine && st_dspine->state == ModelState::Loaded &&
                            st_res2 && st_res2->state == ModelState::Unloaded,
                        "restoring valid DSpine drafter file allows retry and loads model");
+            }
+
+            // Verify that a setup exception while the background worker is paused unwinds cleanly
+            // via the scope guard without deadlocking ~ModelRegistry().
+            {
+                const std::filesystem::path main_art = root / "unwind-main.ninfer";
+                { std::ofstream(main_art) << "main"; }
+                ModelDefinition m = model("unwind-model");
+                m.options.artifact_path = main_art.string();
+
+                SimMemory mem;
+                mem.free_vram[0] = 24 * kGiB;
+                mem.free_ram     = 32 * kGiB;
+                Journal journal;
+                std::mutex gate_mu;
+                std::condition_variable gate_cv;
+                bool bg_entered    = false;
+                bool allow_bg_exit = false;
+                const std::thread::id main_tid = std::this_thread::get_id();
+
+                RegistryPolicy policy;
+                policy.models_max          = 0;
+                policy.memory_aware        = true;
+                policy.background_estimate = true;
+
+                bool caught_setup_error = false;
+                try {
+                    ModelRegistry reg(
+                        {m}, policy,
+                        [&](const ModelDefinition& d) {
+                            return std::make_unique<SimService>(
+                                d.id,
+                                SimModelSpec{.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 2 * kGiB},
+                                mem, journal);
+                        },
+                        /*router_mode=*/true,
+                        {.probe     = [&](const auto& devs) { return mem.probe(devs); },
+                         .estimator = [&](const ModelDefinition& d,
+                                          std::optional<ninfer::EngineMemoryBudget> budget) {
+                             if (std::this_thread::get_id() != main_tid) {
+                                 std::unique_lock lk(gate_mu);
+                                 bg_entered = true;
+                                 gate_cv.notify_all();
+                                 gate_cv.wait(lk, [&] { return allow_bg_exit; });
+                             }
+                             const std::map<std::string, SimModelSpec> specs{
+                                 {d.id, {.device = 0, .vram_bytes = 4 * kGiB, .ram_bytes = 2 * kGiB}},
+                             };
+                             return sim_estimator(specs)(d, std::move(budget));
+                         }});
+                    struct BgGateRelease {
+                        std::mutex& mu;
+                        std::condition_variable& cv;
+                        bool& allow;
+                        ~BgGateRelease() {
+                            {
+                                std::lock_guard lk(mu);
+                                allow = true;
+                            }
+                            cv.notify_all();
+                        }
+                    } release_gate{gate_mu, gate_cv, allow_bg_exit};
+
+                    {
+                        std::unique_lock lk(gate_mu);
+                        const bool started = gate_cv.wait_for(
+                            lk, std::chrono::seconds(2), [&] { return bg_entered; });
+                        expect(started, "background worker must reach gate before forced setup throw");
+                    }
+                    throw std::runtime_error("forced setup failure");
+                } catch (const std::runtime_error& e) {
+                    caught_setup_error =
+                        std::string_view(e.what()) == "forced setup failure";
+                }
+                expect(caught_setup_error,
+                       "setup exception while background worker is paused must unwind without hanging");
             }
 
             std::filesystem::remove_all(root);

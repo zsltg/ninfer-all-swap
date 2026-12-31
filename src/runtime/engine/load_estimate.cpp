@@ -580,6 +580,28 @@ resolve_qwen35_visit_counts(const artifact::Directory& directory, const artifact
     return {full_visits, linear_visits};
 }
 
+std::uint64_t inkling2_visit_count(const artifact::Json& text_cfg,
+                                   std::uint64_t stored_layers) noexcept {
+    std::uint64_t core_begin  = json_u64(text_cfg, "loop_core_begin", stored_layers / 4);
+    std::uint64_t core_end    = json_u64(text_cfg, "loop_core_end", (stored_layers * 3) / 4);
+    std::uint64_t core_passes = json_u64(text_cfg, "loop_passes", 3);
+    if (text_cfg.is_object() && text_cfg.contains("loop") && text_cfg.at("loop").is_object()) {
+        const auto& loop = text_cfg.at("loop");
+        core_passes      = json_u64(loop, "num_passes", core_passes);
+        if (core_passes > 1) {
+            core_begin = json_u64(loop, "core_start", core_begin);
+            core_end   = json_u64(loop, "core_end", core_end);
+        } else {
+            core_begin = 0;
+            core_end   = 0;
+        }
+    }
+    if (core_passes <= 1 || core_end <= core_begin || core_end > stored_layers) {
+        return stored_layers;
+    }
+    return sat_add(stored_layers, sat_mul(core_passes - 1ULL, core_end - core_begin));
+}
+
 // Read the standalone external DSpine drafter configuration using the loader's exact parser,
 // propagating read and schema errors so router admission fails before evicting another model.
 std::optional<models::dspine::Config> read_dspine_config(const EngineOptions& options) {
@@ -1697,8 +1719,13 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
             const auto& cfg          = text_it->second.config;
             const std::uint64_t h    = json_u64(cfg, "hidden_size", dspine_cfg->hidden_size);
             const std::uint64_t v    = json_u64(cfg, "vocab_size", dspine_cfg->vocab_size);
-            const std::uint64_t l    = json_u64(cfg, "num_hidden_layers", dspine_cfg->num_target_layers);
-            models::dspine::check_target(*dspine_cfg, h, v, l, out.architecture);
+            const std::uint64_t stored =
+                json_u64(cfg, "num_hidden_layers", dspine_cfg->num_target_layers);
+            const std::uint64_t target_layers =
+                out.architecture == "Inkling2ForCausalLM"
+                    ? inkling2_visit_count(cfg, stored)
+                    : stored;
+            models::dspine::check_target(*dspine_cfg, h, v, target_layers, out.architecture);
         }
     }
 
