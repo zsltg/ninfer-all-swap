@@ -50,23 +50,6 @@ constexpr std::uint32_t kPrefetchBatchBlocks = 256;
 // filled the memory rarely goes sooner, and each refusal waits for the restore stream.
 constexpr std::chrono::seconds kRefusedRestorePause{30};
 
-std::uint64_t all_vision_key(std::span<const VisionTokenRange> ranges,
-                             std::uint64_t seed) noexcept {
-    std::uint64_t cumulative = seed;
-    for (const VisionTokenRange& range : ranges) {
-        cumulative = accumulate_vision(cumulative, range.key);
-    }
-    return cumulative;
-}
-
-// A snapshot inside the first block hangs from the root, whose key carries no block extra, so the
-// adapter key cannot tell its prompts apart: only prompts without adapter scales keep or resume
-// from one.
-bool root_snapshot_allowed(const std::array<std::uint64_t, 2>& lora_key,
-                           std::uint32_t anchor_blocks) noexcept {
-    return anchor_blocks != 0 || lora_key == std::array<std::uint64_t, 2>{};
-}
-
 // What a prompt is matched by. A branched read may resume at its whole prompt, since its branches
 // follow the frontier: its lookup reads one branch token past the prompt.
 class PromptLookup {
@@ -88,7 +71,8 @@ public:
     }
 
     [[nodiscard]] pc::MatchResult match(const pc::PrefixCacheIndex& index) const {
-        return index.match(tokens_, prompt_.block_hashes, prompt_.block_extras, tokens());
+        return index.match(tokens_, prompt_.block_hashes, prompt_.block_extras, tokens(),
+                           branched_.empty());
     }
 
 private:
@@ -118,39 +102,62 @@ PrefixReusePath reuse_path_for(pc::SnapshotKind kind) noexcept {
 // ---- construction ------------------------------------------------------------------------------
 
 void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
-    if (context_cache.mode != ContextCacheMode::Hybrid || !context_cache.enabled ||
-        causal_scoring) {
+    if (context_cache.mode != ContextCacheMode::Hybrid || causal_scoring) {
         return;
     }
     const DeviceKVPagePool& text_pool = text_kv_pages->physical_pool();
     const KVPageGeometry* backend_geometry =
         backend_kv_pages ? &backend_kv_pages->physical_pool().geometry() : nullptr;
     const HybridHostLayout host = plan_hybrid_host_layout(text_pool.geometry(), backend_geometry,
-                                                          state_images->host_layout().image_bytes);
-    const std::uint32_t slabs =
-        hybrid_host_slabs(host, context_cache.host_cache_budget_bytes.value_or(0U));
-    const std::uint32_t device_slots        = context_cache.device_state_slots.value_or(0U);
+                                                          state_images->host_layout());
+    const auto& limits = context_cache.host_limits;
+    const auto slabs = limits ? hybrid_host_slabs(host, limits->kv_bytes, limits->images)
+                              : hybrid_host_slabs(host, context_cache.host_cache_budget_bytes.value_or(0U));
+    const std::uint32_t device_slots        = context_cache.hybrid.device_snapshot_slots.value_or(0U);
     const HybridPrefixCacheOptions& options = context_cache.hybrid;
-    if (device_slots == 0 || !options.max_new_taps || !options.tap_ladder_tokens ||
+    if (!options.device_snapshot_slots || !options.max_new_taps || !options.tap_ladder_tokens ||
         !options.tap_min_gap_tokens) {
         throw std::logic_error("hybrid prefix cache options are not normalized");
     }
     pc::PrefixIndexConfig config;
     // Every node holds a Device page bundle or a Host slab.
-    config.max_nodes             = text_pool.capacity_pages() + slabs + 1U;
-    config.max_snapshots         = device_slots + slabs / host.image_slabs + 1U;
+
     config.host_slabs            = slabs;
     config.image_slabs           = host.image_slabs;
+    // When the checkpoint pool cannot keep even one endpoint per lane,
+    // completed turns can also occupy inactive lanes. These index entries
+    // reserve no extra physical states.
     config.device_snapshot_slots = device_slots;
-    config.block_bytes           = host.block_payload_bytes;
-    config.image_bytes           = host.image_bytes;
-    config.host_blocks           = slabs != 0;
+    if (context_cache.enabled && device_slots < max_concurrency &&
+        !options.fit_device_snapshot_slots) {
+        config.device_snapshot_slots += max_concurrency;
+    }
+    config.block_bytes           = host.block_payload();
+    config.image_bytes           = host.image_payload;
+    if (limits) { config.host_image_limit = limits->images; }
+    config.host_blocks   = config.kv_limit() != 0;
+    config.max_nodes     = context_cache.enabled ? text_pool.capacity_pages() + config.kv_limit() + 1U : 1U;
+    config.max_snapshots = config.device_snapshot_slots +
+                           config.host_image_limit.value_or(slabs / host.image_slabs) + 1U;
     config.cost                  = hybrid_cost_;
+    config.recency_eviction      = context_cache.recency_eviction;
+    config.value_aware_demote    = context_cache.value_aware_demote;
+    config.release_diverged_checkpoints = context_cache.release_diverged_checkpoints;
+    config.endpoint_anchors = context_cache.endpoint_anchors;
+    config.private_limit = options.private_limit;
+    config.shared_limit = options.shared_limit;
     config.cost.chunk_tokens     = prefill_chunk;
     const pc::TapPlannerConfig taps{
-        .max_new_taps   = *options.max_new_taps,
+        .max_new_taps   = !device_slots && (!slabs || config.host_image_limit == 0U)
+                              ? 0U : *options.max_new_taps,
         .ladder_tokens  = *options.tap_ladder_tokens,
         .min_gap_tokens = *options.tap_min_gap_tokens,
+        .chunk_tokens   = slabs && config.host_image_limit != 0U ? prefill_chunk : 0U,
+        .progress_tokens = context_cache.progress_anchor_tokens.value_or(0U),
+        .message_spacing = context_cache.long_anchor_min_spacing_tokens,
+        .message_limit = context_cache.max_long_anchors_per_continuation.value_or(
+            ContextCacheOptions::kDefaultLongAnchors),
+        .history_limit = context_cache.max_long_anchors_per_continuation,
     };
     const std::uint64_t host_bytes = static_cast<std::uint64_t>(slabs) * host.slab_bytes;
     std::optional<StartupPhaseScope> phase;
@@ -169,7 +176,31 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     hybrid_ = std::make_unique<HybridPrefixCache>(
         device, config, taps, *text_kv_pages, backend_kv_pages.get(), *state_store, *state_images,
         host, std::move(layers), phase ? &*phase : nullptr);
+    hybrid_sessions_.resize(config.private_limit.value_or(max_concurrency));
+    hybrid_sources_.resize(hybrid_sessions_.size());
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        hybrid_lane_slots_[lane] = lane;
+    }
+    if (disk_kv_write || branch_handoff_) { set_branch_handoff(std::move(branch_handoff_)); }
     if (phase) { phase->complete(host_bytes, host_bytes); }
+}
+
+void ProgramImpl::set_branch_handoff(BranchHandoff observer) {
+    branch_handoff_ = std::move(observer);
+    if (!hybrid_) { return; }
+    if (!branch_handoff_ && !disk_kv_write) {
+        hybrid_->on_remove = {};
+        return;
+    }
+    hybrid_->on_remove = [this](pc::SnapshotRef ref) noexcept {
+        if (disk_kv_write) { spill_branch(ref); }
+        if (!branch_handoff_) { return; }
+        for (std::uint32_t slot = 0; slot < hybrid_sessions_.size(); ++slot) {
+            if (hybrid_sessions_[slot].endpoint() == ref) {
+                try { branch_handoff_(slot, {}); } catch (...) {}
+            }
+        }
+    };
 }
 
 void ProgramImpl::set_hybrid_cost(const pc::CacheCostModel& cost) {
@@ -201,7 +232,33 @@ HybridCachePersistence ProgramImpl::attach_hybrid_cache_file(const std::filesyst
                                                              std::string fingerprint,
                                                              const StartupObserver& observer) {
     if (!hybrid_) { return {.message = "the hybrid prefix cache is not enabled"}; }
-    if (path.empty()) { throw std::invalid_argument("hybrid prefix cache file path is empty"); }
+    // Equal byte counts need not mean equal layout. Linear convolution channels
+    // are packed by tensor part, and the same KV stride can cover different heads.
+    fingerprint += ";linear";
+    for (const auto& shard : state_images->linear_shards()) {
+        fingerprint += "/" + std::to_string(shard.first_layer) + "," +
+                       std::to_string(shard.layers) + "," + std::to_string(shard.part) + "," +
+                       std::to_string(shard.value_heads) + "," + std::to_string(shard.conv_channels);
+    }
+    const auto planes = [&](const HostKVPageLayout& pages) {
+        fingerprint += ";kvplanes=" + std::to_string(pages.page_stride);
+        for (const auto& plane : pages.planes) {
+            fingerprint += "/" + std::to_string(plane.offset) + "," +
+                           std::to_string(plane.page_payload_bytes) + "," +
+                           std::to_string(plane.head_payload_bytes);
+        }
+    };
+    const auto& layout = hybrid_->host_layout();
+    planes(layout.text);
+    if (layout.backend) { planes(*layout.backend); }
+    hybrid_disk_seed_ = pc::kRootLookupHash;
+    for (const unsigned char byte : fingerprint) {
+        hybrid_disk_seed_ = pc::block_lookup_hash(hybrid_disk_seed_, {}, byte);
+    }
+    if (path.empty()) {
+        hybrid_fingerprint_ = std::move(fingerprint);
+        return {};
+    }
     HybridCachePersistence loaded = public_result(hybrid_->load(path, fingerprint, observer));
     hybrid_file_                  = path;
     hybrid_fingerprint_           = std::move(fingerprint);
@@ -248,6 +305,38 @@ std::uint32_t ProgramImpl::hybrid_backend_frontier(std::uint32_t frontier) const
 
 // ---- admission ---------------------------------------------------------------------------------
 
+// Count live lanes even when a cold request has no checkpoint yet. A
+// continued lane extends its deepest surviving point instead of paying
+// for the same history twice. No allocations on the release path.
+bool ProgramImpl::hybrid_trim_owners() {
+    auto& index = hybrid_->index();
+    if (!index.config().private_limit && !index.config().shared_limit) { return true; }
+    std::array<pc::SnapshotRef, kMaximumConcurrency> tips;
+    std::size_t count = 0;
+    for (const auto& lane : hybrid_lanes_) {
+        if (!lane.active) { continue; }
+        auto& tip = tips[count++];
+        std::uint32_t deepest = 0;
+        const auto consider = [&](pc::SnapshotRef ref) {
+            if (!index.valid(ref)) { return; }
+            const auto view = index.snapshot(ref);
+            if (view.frontier > deepest) {
+                tip = ref;
+                deepest = view.frontier;
+            }
+        };
+        consider(lane.resume_snapshot);
+        consider(lane.matched_tap);
+        for (auto it = lane.published.rbegin(); it != lane.published.rend(); ++it) {
+            if (index.valid(*it)) {
+                consider(*it);
+                break;
+            }
+        }
+    }
+    return index.trim_owners(std::span(tips).first(count));
+}
+
 HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
                                                const RequestBasePlan& base,
                                                runtime::LaneId destination, bool may_wait) {
@@ -258,6 +347,8 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
         throw std::out_of_range("hybrid admission lane is out of range");
     }
     hybrid_->poll();
+    // A transfer can temporarily pin the only victim. Retry after completion.
+    while (!hybrid_trim_owners() && hybrid_->await_snapshot_write()) {}
     const RequestBasePlanImpl& plan = *base.impl_;
     const auto n                    = static_cast<std::uint32_t>(prompt.token_ids.size());
     if (n == 0 || n != plan.summary.prompt_tokens) {
@@ -266,6 +357,7 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
 
     auto quote                         = std::make_shared<HybridQuoteImpl>();
     quote->summary                     = plan.summary;
+    quote->allow_prefix_reuse          = plan.allow_prefix_reuse;
     quote->sampling                    = plan.sampling;
     quote->grammar                     = plan.grammar;
     quote->logprobs                    = plan.logprobs;
@@ -282,30 +374,36 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
     quote->destination                 = destination.value;
     quote->destination_epoch           = lane_epochs[destination.value];
 
+    // The pinned root is required even for a request that declines reusable snapshots.
+    // Feeding the placeholder ids to the model would corrupt both the answer and future hits.
+    std::optional<std::uint32_t> graft;
+    if (!prompt.graft_name.empty()) {
+        const auto it = graft_prefix_slots.find(prompt.graft_name);
+        if (it == graft_prefix_slots.end() || it->second.slot_index >= shared_prefix_capacity) {
+            throw std::logic_error("direct graft is not resident");
+        }
+        graft = it->second.slot_index;
+        const auto& slot = shared_prefix_slots[*graft];
+        const auto& source = shared_prefix_states[*graft];
+        if (slot.role != SharedPrefixSlotRole::Pinned || slot.generation != it->second.generation ||
+            !source.kv || !source.frontier || source.frontier != prompt.graft_frontier ||
+            source.frontier >= n || !is_pinned_graft(source)) {
+            throw std::logic_error("invalid direct graft prefix");
+        }
+    }
     pc::PrefixCacheIndex& index = hybrid_->index();
     const bool backend_pool     = backend_kv_pages != nullptr;
     // Every unpinned Device-resident cache entry owns its page bundle exclusively, so evicting
     // one returns exactly one page to each pool. Pages this admission must newly take: the fork
     // entitlement beyond the shared full blocks, plus one per block or tail restored from Host.
-    const auto fits = [&](const pc::MatchCandidate* candidate, std::span<const pc::NodeRef> path) {
-        const std::uint32_t frontier = candidate != nullptr ? candidate->frontier : 0U;
+    const auto fits = [&](const pc::MatchCandidate* candidate, std::uint32_t reclaimable) {
+        const std::uint32_t frontier = candidate != nullptr ? candidate->frontier : prompt.graft_frontier;
         const std::uint32_t restored =
             candidate != nullptr ? candidate->host_only_blocks +
-                                       (candidate->tail && !candidate->tail_on_device ? 1U : 0U)
+                                       (candidate->tail && !candidate->tail_on_device &&
+                                                !candidate->tail_filling ? 1U : 0U)
                                  : 0U;
-        // Entries this admission pins stop being evictable: its unpinned Device-resident path
-        // blocks and the snapshot's Device-resident tail.
-        std::uint32_t evictable_on_path = 0;
-        for (const pc::NodeRef node : path) {
-            const pc::NodeView view = index.node(node);
-            if (view.pins == 0 && view.device == pc::CopyState::Resident) { ++evictable_on_path; }
-        }
-        if (candidate != nullptr && candidate->tail && candidate->tail_on_device &&
-            index.snapshot(candidate->snapshot).pins == 0) {
-            ++evictable_on_path;
-        }
-        // Count after any prefetch has landed, against the same residency the path just saw.
-        const std::uint32_t reclaimable = index.admission_reclaimable_blocks();
+        const std::uint32_t evictable_on_path = candidate ? candidate->evictable_on_path : 0U;
         if (evictable_on_path > reclaimable) {
             throw std::logic_error("hybrid admission counted more path pages than cache pages");
         }
@@ -334,6 +432,7 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
         return std::move(out);
     };
     std::optional<pc::MatchCandidate> selected;
+    bool base_fits = false;
     if (plan.allow_prefix_reuse && prompt.identity.reusable) {
         // Preparation computed the lookup keys once; every quote of this prompt reads them.
         if (prompt.block_hashes.size() != prompt.token_ids.size() / kBlock) {
@@ -346,7 +445,8 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
         const auto usable_match = [&] {
             pc::MatchResult result = lookup.match(index);
             std::erase_if(result.candidates, [&](const pc::MatchCandidate& candidate) {
-                return (candidate.restore_bytes != 0 && hybrid_restores_paused()) ||
+                return candidate.frontier < prompt.graft_frontier ||
+                       (candidate.restore_bytes != 0 && hybrid_restores_paused()) ||
                        pc::inside_exclusion(candidate.frontier, exclusions) ||
                        !root_snapshot_allowed(prompt.lora_key, candidate.path_blocks);
             });
@@ -361,8 +461,22 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
             }
             return result;
         };
-        pc::MatchResult match      = usable_match();
-        pc::AdmissionChoice choice = index.choose(match, lookup.tokens());
+        pc::MatchResult match = usable_match();
+        if (disk_kv_restore && may_wait && !plan.branches &&
+            load_disk_branch(prompt, match.candidates.empty() ? 0U : match.candidates.front().frontier)) {
+            match = usable_match();
+        }
+        // Match and count pages again after a restore settles. A host-only path
+        // can then be resident, and the restore may have released its pins.
+        const auto choose = [&] {
+            const auto reclaimable = index.admission_reclaimable_blocks();
+            base_fits = fits(nullptr, reclaimable);
+            std::erase_if(match.candidates, [&](const pc::MatchCandidate& candidate) {
+                return !fits(&candidate, reclaimable);
+            });
+            return index.choose(match, lookup.tokens(), prompt.graft_frontier, base_fits);
+        };
+        pc::AdmissionChoice choice = choose();
         if (choice.candidate && match.candidates[*choice.candidate].filling()) {
             // Another admission or a prefetch (§6.6) is copying what this prompt resumes from.
             const pc::MatchCandidate source = match.candidates[*choice.candidate];
@@ -371,37 +485,31 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
             // A lane that computes more of this prompt serves it better, and its next pass need
             // not wait for the copies. A request behind the blocked head cannot start in any
             // case.
-            if (((fits(&source, path) || fits(nullptr, {})) &&
-                 hybrid_await_sibling(prompt, source.frontier, destination.value)) ||
-                !may_wait) {
+            if (!may_wait || hybrid_await_sibling(prompt, source.frontier, destination.value)) {
                 return blocked();
             }
             // The choice counted the copies this waits for: a shallower source takes longer.
             hybrid_->settle_restores(path, source.snapshot);
             match = usable_match();
+            std::erase_if(match.candidates,
+                          [](const pc::MatchCandidate& candidate) { return candidate.filling(); });
+            choice = choose();
         }
-        quote->cached_prefix_tokens = static_cast<std::uint32_t>(match.path.size()) * kBlock;
-        std::erase_if(match.candidates,
-                      [](const pc::MatchCandidate& candidate) { return candidate.filling(); });
-        choice = index.choose(match, lookup.tokens());
-        std::vector<std::size_t> order;
-        if (choice.candidate) { order.push_back(*choice.candidate); }
-        for (std::size_t i = 0; i < match.candidates.size(); ++i) {
-            if (!choice.candidate || i != *choice.candidate) { order.push_back(i); }
-        }
-        for (const std::size_t i : order) {
-            const pc::MatchCandidate& candidate = match.candidates[i];
-            const std::span<const pc::NodeRef> path(match.path.data(), candidate.path_blocks);
-            if (fits(&candidate, path)) {
-                selected = candidate;
-                break;
+        quote->divergence = match.divergence;
+        for (const auto& range : exclusions) {
+            if (range.begin < quote->divergence && quote->divergence < range.end) {
+                quote->divergence = range.begin;
             }
         }
+        quote->cached_prefix_tokens = static_cast<std::uint32_t>(match.path.size()) * kBlock;
+        if (choice.candidate) { selected = match.candidates[*choice.candidate]; }
+    } else {
+        base_fits = fits(nullptr, index.admission_reclaimable_blocks());
     }
 
     // Coalescing only defers a quote that could otherwise be admitted now.
-    if (plan.allow_prefix_reuse && prompt.identity.reusable && (selected || fits(nullptr, {})) &&
-        hybrid_await_sibling(prompt, selected ? selected->frontier : 0U, destination.value)) {
+    if (plan.allow_prefix_reuse && prompt.identity.reusable && (selected || base_fits) &&
+        hybrid_await_sibling(prompt, selected ? selected->frontier : prompt.graft_frontier, destination.value)) {
         return blocked();
     }
     if (selected) {
@@ -409,9 +517,12 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
         quote->reuse_frontier                 = selected->frontier;
         quote->summary.reusable_prompt_tokens = selected->frontier;
         quote->summary.prefix_reuse_path = reuse_path_for(index.snapshot(selected->snapshot).kind);
-    } else if (fits(nullptr, {})) {
-        quote->summary.reusable_prompt_tokens = 0;
-        quote->summary.prefix_reuse_path      = PrefixReusePath::Root;
+    } else if (base_fits) {
+        quote->graft_slot = graft;
+        quote->reuse_frontier = prompt.graft_frontier;
+        quote->summary.reusable_prompt_tokens = quote->reuse_frontier;
+        quote->summary.prefix_reuse_path = graft ? PrefixReusePath::SharedStablePrefix
+                                                 : PrefixReusePath::Root;
     } else if (may_wait && hybrid_->transfers_pending()) {
         // Blocks pinned only by their in-flight Host writes become evictable once those land.
         hybrid_->drain();
@@ -466,7 +577,7 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const PreparedPromptDa
         return pc::inside_exclusion(candidate.frontier, exclusions) ||
                !root_snapshot_allowed(prompt.lora_key, candidate.path_blocks);
     });
-    const pc::AdmissionChoice choice = index.choose(match, lookup.tokens());
+    const pc::AdmissionChoice choice = index.choose(match, lookup.tokens(), prompt.graft_frontier);
     if (!choice.candidate) { return 0U; }
     // Another admission's restore holds part of it: once that has landed, the rest may follow.
     if (match.candidates[*choice.candidate].filling()) { return std::nullopt; }
@@ -550,7 +661,10 @@ std::uint32_t ProgramImpl::hybrid_prefetch_room() const noexcept {
 
 bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::uint32_t reuse,
                                        std::uint32_t destination) {
-    if (hybrid_coalesce_wait_seconds_ <= 0.0 || !prompt.vision_items.empty()) { return false; }
+    if (hybrid_coalesce_wait_seconds_ <= 0.0 || prompt.token_ids.size() < 2 ||
+        !hybrid_->taps().max_new_taps || hybrid_->index().config().shared_limit == 0U) {
+        return false;
+    }
     const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
 
     struct Wait {
@@ -568,16 +682,16 @@ bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::ui
             continue;
         }
         const RequestControl::Prefill& prefill = *request.prefill;
-        // Vision placeholders are equal tokens for different media, so token equality proves
-        // nothing there.
-        if (!prefill.prompt.vision_items.empty()) { continue; }
-        // The waiting request keeps at least one prompt token to prefill.
+        // A prefill lane installs the entire prompt identity before the first
+        // chunk. Token equality alone cannot identify media or adapter scales.
+        const auto& identity = active_sequence(lane).prefix_identity;
+        if (identity.lora_key() != prompt.lora_key) { continue; }
         const std::size_t limit = std::min<std::size_t>(n - 1U, prefill.prompt.token_ids.size());
-        const auto shared       = static_cast<std::uint32_t>(
+        const auto matched = static_cast<std::uint32_t>(
             std::mismatch(prompt.token_ids.begin(), prompt.token_ids.begin() + limit,
-                          prefill.prompt.token_ids.begin())
-                .first -
-            prompt.token_ids.begin());
+                          prefill.prompt.token_ids.begin()).first - prompt.token_ids.begin());
+        if (matched <= reuse) { continue; }
+        const auto shared = identity.common_frontier(prompt, matched);
         if (shared <= reuse) { continue; }
         const auto consider = [&](const Wait& wait) {
             if (!best || wait.target > best->target) { best = wait; }
@@ -593,7 +707,10 @@ bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::ui
         // prefilling the tokens between it and the new tap costs more than the split.
         for (std::size_t tap = state.next_tap; tap < state.taps.size(); ++tap) {
             const pc::PlannedTap& planned = state.taps[tap];
-            if (planned.position > shared) { break; }
+            if (planned.position > shared ||
+                !pc::publishes_in_prefill(planned.position, prefill.prompt_tokens)) {
+                break;
+            }
             if (planned.placement != pc::TapPlacement::Exact ||
                 planned.position <= prefill.cursor || planned.position <= reuse) {
                 continue;
@@ -623,7 +740,8 @@ bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::ui
         // A snapshot the sibling captured inside the shared prefix but has not published yet (its
         // block or its MTP backend page is incomplete) publishes within the sibling's next chunk.
         for (const HybridPendingTap& tap : state.pending) {
-            if (tap.frontier > reuse && tap.frontier <= shared) {
+            if (tap.frontier > reuse && tap.frontier <= shared &&
+                pc::publishes_in_prefill(tap.frontier, prefill.prompt_tokens)) {
                 consider(Wait{.lane = lane, .target = tap.frontier, .plan_tap = false});
             }
         }
@@ -632,6 +750,8 @@ bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::ui
     // The snapshot the waiting request resumes from is where two conversations diverge: it is
     // published as a boundary, so neither lineage supersedes it.
     HybridLaneState& state = hybrid_lanes_[best->lane];
+    pc::prioritize_peer(state.taps, state.next_tap, requests[best->lane].prefill->cursor,
+                        best->target);
     const auto first       = state.taps.begin() + static_cast<std::ptrdiff_t>(state.next_tap);
     const auto at = std::upper_bound(first, state.taps.end(), best->target,
                                      [](std::uint32_t position, const pc::PlannedTap& planned) {
@@ -640,6 +760,13 @@ bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::ui
     if (at != first && std::prev(at)->position == best->target &&
         std::prev(at)->placement == pc::TapPlacement::Exact) {
         std::prev(at)->boundary = true;
+    } else if (best->plan_tap && at != state.taps.end() && !at->boundary &&
+               at->placement == pc::TapPlacement::Exact &&
+               at->position - best->target < pc::kMinimumTapSeparation) {
+        // The live peer needs this state before decode. Move a nearby automatic
+        // point instead of making a second split. Never move a client boundary.
+        at->position = best->target;
+        at->boundary = true;
     } else if (best->plan_tap) {
         state.taps.insert(at, pc::PlannedTap{.position  = best->target,
                                              .placement = pc::TapPlacement::Exact,
@@ -674,6 +801,7 @@ ProgramImpl::hybrid_reserve_materialization(HybridAdmissionQuote&& quote,
     // Staging runs before the prompt is taken: a quote that went stale since it was computed
     // leaves the waiting request intact, and the Engine plans it again.
     HybridMaterializationTransaction transaction;
+    quote.impl->publication_order = quote.publication_order;
     transaction.quote = std::move(quote.impl);
     bool staged       = false;
     try {
@@ -784,7 +912,13 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
 
     std::vector<pc::NodeRef> path;
     pc::SnapshotView snapshot;
-    if (reuse != 0) {
+    const bool cached = reuse && !quote.graft_slot;
+    if (quote.graft_slot) {
+        const auto it = graft_prefix_slots.find(prompt.graft_name);
+        if (it == graft_prefix_slots.end() || it->second.slot_index != *quote.graft_slot ||
+            prompt.graft_frontier != reuse) { return false; }
+    }
+    if (cached) {
         if (!index.valid(quote.snapshot)) { return false; }
         snapshot = index.snapshot(quote.snapshot);
         const pc::MatchResult match = PromptLookup(prompt, quote.branches.get()).match(index);
@@ -797,7 +931,7 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
     index.acquire_path(path);
     transaction.path   = std::move(path);
     transaction.staged = true;
-    if (reuse != 0) {
+    if (cached) {
         index.pin_snapshot(quote.snapshot);
         transaction.snapshot_pinned = true;
     }
@@ -812,8 +946,8 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
         }
     }
     if (tail != 0 && snapshot.tail_device_copy == pc::CopyState::Filling) { return false; }
-    const bool tail_restore  = tail != 0 && snapshot.tail_device_copy == pc::CopyState::Absent;
-    const bool image_restore = reuse != 0 && snapshot.device_slot == pc::kNoId;
+    const bool tail_restore  = cached && tail != 0 && snapshot.tail_device_copy == pc::CopyState::Absent;
+    const bool image_restore = cached && snapshot.device_slot == pc::kNoId;
     const bool backend_pool  = backend_kv_pages != nullptr;
     const auto restored = static_cast<std::uint32_t>(host_only.size()) + (tail_restore ? 1U : 0U);
     const std::uint32_t text_need = quote.text_kv_page_entitlement - full + restored;
@@ -831,15 +965,26 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
         if (!transaction.backend_pages) { return false; }
     }
     transaction.state = state_store->reserve_destination();
-    if (!transaction.state) { return false; }
+    if (!transaction.state &&
+        index.config().device_snapshot_slots > *context_cache.hybrid.device_snapshot_slots) {
+        // A write may still pin the last idle image. Do not start a restore
+        // until its source has settled and one lane is guaranteed a state.
+        hybrid_->drain();
+        if (cached && !image_restore && index.snapshot(quote.snapshot).pins == 1) {
+            transaction.take_idle = true;
+        } else if (hybrid_->reclaim_idle_image(compute_streams, device.transfer_stream)) {
+            transaction.state = state_store->reserve_destination();
+        }
+    }
+    if (!transaction.state && !transaction.take_idle) { return false; }
     if (restored == 0 && !image_restore) { return true; }
 
     // Host restores run on the restore stream while other lanes keep executing; the transaction
     // stays in progress until they complete.
-    const std::uint64_t block_bytes = hybrid_->host_layout().block_payload_bytes;
+    const std::uint64_t block_bytes = hybrid_->host_layout().block_payload();
     transaction.restore_bytes =
         static_cast<std::uint64_t>(restored) * block_bytes +
-        (image_restore ? static_cast<std::uint64_t>(hybrid_->host_layout().image_bytes) : 0U);
+        (image_restore ? hybrid_->host_layout().image_payload : 0U);
     hybrid_->open_restore(compute_streams);
     const auto destination = [&](std::uint32_t columns) {
         HybridBlockPages pages{.text = text_kv_pages->materialize_transfer_destination(
@@ -888,7 +1033,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
     if (lane >= max_concurrency || lane_epochs[lane] != quote.destination_epoch ||
         requests[lane].lifecycle != Lifecycle::Empty ||
         active_continuations[lane] < continuation_capacity || requests[lane].prefill ||
-        !transaction.state) {
+        (!transaction.state && !transaction.take_idle)) {
         throw std::logic_error("hybrid admission destination is not free");
     }
     const auto started          = Clock::now();
@@ -899,9 +1044,12 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
     const std::uint32_t full    = reuse / kBlock;
     const std::uint32_t tail    = reuse % kBlock;
     const std::span<const pc::NodeRef> path(transaction.path);
+    const SharedPrefixState* graft =
+        quote.graft_slot ? &shared_prefix_states[*quote.graft_slot] : nullptr;
+    const bool cached = reuse != 0 && !graft;
     const pc::SnapshotView snapshot =
-        reuse != 0 ? index.snapshot(quote.snapshot) : pc::SnapshotView{};
-    if (reuse != 0 && tail != 0 && snapshot.tail_device_copy == pc::CopyState::Absent) {
+        cached ? index.snapshot(quote.snapshot) : pc::SnapshotView{};
+    if (cached && tail != 0 && snapshot.tail_device_copy == pc::CopyState::Absent) {
         throw std::logic_error("hybrid admission tail is not on the Device");
     }
 
@@ -924,15 +1072,19 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
 
         // State: a zero image, a Device snapshot copy, or the Host restore already landed in the
         // destination.
-        const StateImageHandle state = *transaction.state;
+        const StateImageHandle state = transaction.take_idle
+            ? hybrid_->image(quote.snapshot) : *transaction.state;
         transaction.state.reset();
         sequence.state = ActiveStateBinding{.read = state, .write = state};
-        if (reuse == 0) {
+        if (transaction.take_idle) {
+            // The prefill starts only after activation commits. Until then this
+            // binding only reads the immutable image and the source stays pinned.
+        } else if (reuse == 0) {
             state_store->activate_reset(state, compute_streams);
         } else if (transaction.state_restored) {
             state_store->activate_copied(state);
         } else {
-            const StateImageHandle image = hybrid_->image(quote.snapshot);
+            const StateImageHandle image = graft ? graft->state : hybrid_->image(quote.snapshot);
             state_images->copy_slot(state_store->physical_slot(image),
                                     state_store->physical_slot(state), compute_streams);
             state_store->activate_copied(state);
@@ -954,12 +1106,20 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                 std::vector<LogicalKVPageHandle> shared;
                 shared.reserve(full_pages);
                 for (std::uint32_t page = 0; page < full_pages; ++page) {
+                    if (graft) {
+                        shared.push_back(addresses.logical_page(
+                            backend ? graft->kv->backend.value() : graft->kv->text, page));
+                        continue;
+                    }
                     const HybridBlockPages& block =
                         hybrid_->block(index.node(path[page]).device_id);
                     shared.push_back(backend ? *block.backend : block.text);
                 }
                 std::optional<LogicalKVPageHandle> tail_source;
-                if (tail_columns != 0) {
+                if (tail_columns && graft) {
+                    tail_source = addresses.logical_page(
+                        backend ? graft->kv->backend.value() : graft->kv->text, full_pages);
+                } else if (tail_columns != 0) {
                     const HybridBlockPages& block =
                         full_pages < full ? hybrid_->block(index.node(path[full_pages]).device_id)
                                           : hybrid_->block(snapshot.tail_device);
@@ -1001,12 +1161,11 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                 is_masked_draft_backend(speculative_backend) ? reuse : 0U;
         }
         sequence.endpoint_valid    = false;
-        sequence.tail_hidden_valid = false;
+        sequence.tail_hidden_valid = cached && reuse == n && !quote.branches;
         sequence.ledger.assign(prompt.token_ids.begin(), prompt.token_ids.end());
         sequence.prefix_identity.assign(prompt);
         sequence.prefix_digests.assign(prompt);
-        // The generated-output rebuild ledger continues from the root recipe exactly as Legacy
-        // materialization installs it; it does not depend on the reuse source.
+        // The root recipe determines rebuild work for every reuse source.
         sequence.rebuild_work       = quote.root_rebuild_work;
         sequence.rebuild_tail_begin = quote.root_rebuild_tail_begin;
         bind_sequence_kv(sequence);
@@ -1103,26 +1262,71 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         const bool publish = quote.summary.publish_continuation && prompt.identity.reusable;
         std::vector<pc::TapExclusion> exclusions = media_exclusions(ranges);
         std::vector<pc::PlannedTap> taps;
-        if (publish) {
+        if (publish && hybrid_->taps().max_new_taps) {
             // A request that resumed from a previous generation's endpoint proves its client
             // echoes generated turns token for token (agent loops, preserved reasoning): its own
             // endpoint will serve the next turn, so the generation opener is not worth the prefill
             // split an exact tap costs. Otherwise the history is re-rendered (for example with
             // reasoning stripped) and the next turn diverges at the opener.
             std::vector<pc::TapHint> hints = prompt.tap_hints.hints;
-            if (reuse != 0 && snapshot.kind == pc::SnapshotKind::Endpoint) {
+            if (cached && snapshot.kind == pc::SnapshotKind::Endpoint) {
                 std::erase_if(hints, [](const pc::TapHint& hint) {
                     return hint.kind == pc::TapHintKind::GenerationOpener;
                 });
+            }
+            // Only an admitted prompt can vote. Remember the precise cut even
+            // when no state slot exists or this pass cannot justify a split.
+            if (quote.allow_prefix_reuse && !quote.prompt_logprobs && !quote.branches &&
+                !prompt.tap_hints.disposable && hybrid_->taps().max_new_taps) {
+                const auto key = [&](std::uint32_t at) {
+                    return pc::prefix_lookup_hash(prompt.token_ids, prompt.block_hashes, at, 0);
+                };
+                const auto value = [&](std::uint32_t at, double votes)
+                    -> pc::BranchHistory::Candidate {
+                    if (pc::inside_exclusion(at, exclusions)) { return {}; }
+                    const auto gap = std::max(pc::kMinimumTapSeparation,
+                        static_cast<std::uint32_t>(hybrid_->taps().min_gap_tokens /
+                                                   std::max(1.0, votes)));
+                    const auto cut = pc::predicted_tap(at, n, reuse, gap);
+                    if (!cut || pc::inside_exclusion(cut, exclusions)) { return {}; }
+                    const auto io = hybrid_cost_.restore_seconds(hybrid_->host_layout().image_payload);
+                    const auto saved = hybrid_cost_.prefill_seconds(reuse, cut - reuse);
+                    return {cut, votes * (saved - io) - hybrid_cost_.chunk_seconds - io};
+                };
+                const auto cut = hybrid_->branches.predict(
+                    quote.divergence, reuse, n, key, value, prompt.context_cache.grid);
+                if (cut) {
+                    hints.push_back({cut, pc::TapHintKind::Structural});
+                } else if (quote.divergence > reuse &&
+                           quote.divergence - reuse >= pc::kMinimumTapSeparation) {
+                    const auto before = pc::preceding_message(hints, quote.divergence, n);
+                    if (before && !pc::inside_exclusion(before, exclusions)) {
+                        hints.push_back({before, pc::TapHintKind::Automatic});
+                    }
+                }
             }
             const std::array<std::uint32_t, 1> existing{reuse};
             // A branched read's prompt frontier is a tap position: its branches follow it, and its
             // explicit boundary is what the next read of the same state resumes from.
             const std::uint32_t tap_tokens = quote.branches != nullptr ? n + 1U : n;
+            // The extra history image is speculative. When every slot is
+            // occupied, leave eviction and transfer waits to the regular plan.
+            auto planner = hybrid_->taps();
+            if (quote.branches || quote.prompt_logprobs || prompt.tap_hints.disposable ||
+                !quote.allow_prefix_reuse) {
+                planner.progress_tokens = 0;
+                planner.message_spacing.reset();
+            }
+            if (planner.chunk_tokens && !index.stats().free_device_slots) {
+                planner.chunk_tokens = 0;
+            }
             taps = pc::plan_taps(tap_tokens, reuse, hints,
                                  reuse != 0 ? std::span<const std::uint32_t>(existing)
                                             : std::span<const std::uint32_t>(),
-                                 exclusions, hybrid_->taps());
+                                 exclusions, planner);
+            if (index.config().shared_limit == 0U) {
+                std::erase_if(taps, [](const pc::PlannedTap& tap) { return tap.boundary; });
+            }
             if (prompt.tap_hints.disposable) {
                 // No request continues a disposable one: past the last boundary its client named,
                 // the prompt is its own (a decision read's question), so no snapshot there serves
@@ -1147,9 +1351,22 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
             drafter_frontier = taps.empty() ? reuse : std::max(reuse, taps.back().position);
         }
         const bool disposable = prompt.tap_hints.disposable;
+        std::string session_key;
+        if (publish && request.publish_continuation && !disposable && !quote.prompt_logprobs) {
+            session_key = prompt.context_cache.live_session();
+        }
+        // Save a retry only when its new columns stay in the private tail.
+        const bool save_retry =
+            publish && cached && pc::private_retry_tail(reuse, n) && !disposable &&
+            !quote.branches && !quote.prompt_logprobs && quote.drafting &&
+            taps.size() < hybrid_->taps().max_new_taps;
+        if (reuse == n && transaction.restore_ticket) {
+            // Sampling skips the layer loop that normally waits on these copies.
+            hybrid_->order_after_restore(transaction.restore_ticket, compute_streams);
+        }
         const std::uint64_t path_hash =
-            full == 0 ? pc::kRootLookupHash : transaction.hashes[full - 1U];
-        const std::uint64_t trailing = all_vision_key(ranges, prompt_extra_seed(prompt));
+            transaction.path.empty() ? pc::kRootLookupHash : transaction.hashes[full - 1U];
+        const std::uint64_t trailing = prompt.trailing_extra;
 
         RequestControl::Prefill prefill{
             .prompt             = std::move(prompt),
@@ -1165,7 +1382,9 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
             .prepare_mtp        = prepare_mtp,
             .reuse              = quote.summary.prefix_reuse_path,
             .mtp_bridge =
-                prepare_mtp && reuse != 0 ? MtpBridgeMode::BeforeSuffix : MtpBridgeMode::None,
+                !prepare_mtp || reuse == 0 ? MtpBridgeMode::None
+                : reuse == n && !quote.branches ? MtpBridgeMode::AfterExactHit
+                                                : MtpBridgeMode::BeforeSuffix,
         };
         request.prefill.emplace(std::move(prefill));
         if (request.prefill->vision_plan) {
@@ -1210,18 +1429,69 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
 
         // The lane takes over the staged path pins; nothing below throws.
         HybridLaneState& lane_state = hybrid_lanes_[lane];
+        // A public slot identifies a session, not a physical state. With
+        // an explicit history limit, follow the resumed conversation or
+        // pick an unused slot before replacing a cold session.
+        auto& destination = hybrid_lane_slots_[lane];
+        const bool independent = index.config().private_limit.has_value();
+        if (independent || branch_handoff_) {
+            std::size_t count = 0;
+            auto free = pc::kNoId;
+            auto cold = pc::kNoId;
+            double lowest = 0;
+            for (std::uint32_t slot = 0; slot < hybrid_sessions_.size(); ++slot) {
+                const auto& session = hybrid_sessions_[slot];
+                const auto ref = session.endpoint();
+                if (cached && ref == quote.snapshot &&
+                    (!session.sampled() || (reuse < sequence.ledger.size() &&
+                                            sequence.ledger[reuse] == *session.sampled()))) {
+                    hybrid_sources_[count++] = slot;
+                }
+                if (!independent || free != pc::kNoId || count) { continue; }
+                bool busy = false;
+                for (std::uint32_t peer = 0; peer < max_concurrency; ++peer) {
+                    if (hybrid_lanes_[peer].active && hybrid_lane_slots_[peer] == slot) {
+                        busy = true;
+                        break;
+                    }
+                }
+                if (busy) { continue; }
+                if (!index.valid(ref)) {
+                    free = slot;
+                } else {
+                    const double score = index.retained_priority(std::span(&ref, 1));
+                    if (cold == pc::kNoId || score < lowest) {
+                        cold = slot;
+                        lowest = score;
+                    }
+                }
+            }
+            if (independent) {
+                destination = count ? hybrid_sources_[0] : free != pc::kNoId ? free : cold;
+            }
+            if (branch_handoff_) {
+                try { branch_handoff_(destination, std::span(hybrid_sources_).first(count)); }
+                catch (...) {}
+            }
+        }
+        hybrid_sessions_[destination] = {};
         lane_state                  = HybridLaneState{};
+        lane_state.session_key = std::move(session_key);
+        lane_state.session_prompt_tokens = n;
+        lane_state.publication_order = quote.publication_order;
+        lane_state.save_retry = save_retry;
         lane_state.taps.swap(taps);
         lane_state.exclusions.swap(exclusions);
         lane_state.prompt_extras.swap(transaction.extras);
         lane_state.path.swap(transaction.path);
+        lane_state.graft_blocks = graft ? full : 0U;
         lane_state.active                 = true;
         lane_state.publish                = publish;
         lane_state.disposable             = disposable;
         lane_state.path_hash              = path_hash;
         lane_state.trailing_extra         = trailing;
         lane_state.deepest_snapshot       = reuse;
-        lane_state.resume_snapshot        = reuse != 0 ? quote.snapshot : pc::SnapshotRef{};
+        lane_state.resume_snapshot        = cached ? quote.snapshot : pc::SnapshotRef{};
         lane_state.resume_frontier        = reuse;
         lane_state.last_capture           = reuse;
         lane_state.restore_ticket         = transaction.restore_ticket;
@@ -1233,13 +1503,25 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
 
         HybridCacheCounters& counters = hybrid_->counters();
         ++counters.admissions;
-        if (reuse != 0) {
+        if (publish) { index.admitted(); }
+        if (graft) { counters.reused_tokens += reuse; }
+        if (cached) {
             index.note_hit(quote.snapshot);
+            if (context_cache.rolling_retention && publish && !disposable &&
+                !quote.branches) {
+                lane_state.lineage_heat = index.rolling_heat(quote.snapshot, lane_state.session_key);
+            }
             ++counters.snapshot_hits;
             counters.reused_tokens += reuse;
             index.unpin_snapshot(quote.snapshot);
             transaction.snapshot_pinned = false;
+            if (transaction.take_idle) {
+                hybrid_->take_idle_image(quote.snapshot);
+                transaction.take_idle = false;
+                if (!index.valid(quote.snapshot)) { lane_state.resume_snapshot = {}; }
+            }
         }
+        hybrid_trim_owners();
         invalidate_lane(lane);
         advance_resource_revision();
         return StartResult{
@@ -1247,7 +1529,10 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                 ContractAccess::make_sequence(this, runtime::LaneId{lane}, lane_epochs[lane]),
         };
     } catch (...) {
-        if (continuation_bound) { clear_lane_best_effort(active_sequence(lane), request); }
+        if (continuation_bound) {
+            if (transaction.take_idle) { active_sequence(lane).state = {}; }
+            clear_lane_best_effort(active_sequence(lane), request);
+        }
         invalidate_lane(lane);
         throw;
     }
@@ -1281,6 +1566,11 @@ void ProgramImpl::hybrid_publish_blocks(SequenceState& sequence) {
         const pc::NodeRef parent      = lane.path.empty() ? pc::NodeRef{} : lane.path.back();
         const pc::InsertResult result = hybrid_->insert_block(parent, hash, tokens, extra, pages);
         lane.path.push_back(result.node);
+        // Full graft pages remain owned by their startup slot. A device eviction could
+        // never recover them. Hold a single extra pin until the whole index is cleared.
+        if (block < lane.graft_blocks && result.device_attached) {
+            hybrid_->index().pin_node(result.node);
+        }
         lane.path_hash = hash;
     }
     if (!lane.pending.empty()) { hybrid_publish_pending(sequence, false); }
@@ -1315,12 +1605,13 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_copy_tail(const HybridBlockPage
     return hybrid_->register_tail_copy(copy, columns);
 }
 
-void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing) {
+pc::SnapshotRef ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing) {
+    pc::SnapshotRef endpoint;
     HybridLaneState& lane         = hybrid_lanes_[sequence.lane];
     pc::PrefixCacheIndex& index   = hybrid_->index();
     HybridCacheCounters& counters = hybrid_->counters();
     const auto drop               = [&](const HybridPendingTap& tap) {
-        (void)state_store->release(tap.image);
+        if (tap.image.valid()) { (void)state_store->release(tap.image); }
         index.release_device_slot(tap.slot);
         ++counters.taps_skipped;
     };
@@ -1348,7 +1639,7 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             }
         }
         if (!anchored || (tail != 0 && !tail_source)) {
-            if (!finishing) { return; }
+            if (!finishing) { return endpoint; }
             lane.pending.erase(lane.pending.begin());
             drop(tap);
             continue;
@@ -1381,13 +1672,25 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             tap.endpoint   ? pc::SnapshotKind::Endpoint
             : tap.boundary ? pc::SnapshotKind::Boundary
                            : pc::SnapshotKind::Tap,
-            lane.lineage_hits);
+            lane.lineage_heat, tap.final_hidden);
+        if (tap.endpoint) { endpoint = published.snapshot; }
+        if (published.created && !context_cache.rolling_retention) { lane.lineage_heat = {}; }
         if (!published.created) {
-            (void)state_store->release(tap.image);
+            // A peer owns the exact same tap. It may serve both sessions,
+            // but this lane did not create it or acquire its storage.
+            if (published.snapshot.valid()) { lane.matched_tap = published.snapshot; }
+            if (tap.image.valid()) { (void)state_store->release(tap.image); }
             ++counters.taps_skipped;
             continue;
         }
-        hybrid_->attach_image(published.snapshot, tap.image);
+        if (tap.image.valid()) {
+            hybrid_->attach_image(published.snapshot, tap.image);
+        } else if (!hybrid_->write_live_image(published.snapshot, sequence.state.write,
+                                               lane.superseded_tap, compute_streams,
+                                               device.transfer_stream)) {
+            ++counters.taps_skipped;
+            continue;
+        }
         lane.deepest_snapshot = std::max(lane.deepest_snapshot, tap.frontier);
         ++(tap.endpoint ? counters.endpoints_created : counters.taps_created);
         lane.published.push_back(published.snapshot);
@@ -1402,13 +1705,21 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             lane.tap_snapshot = published.snapshot;
             lane.tap_frontier = tap.frontier;
         }
-        (void)hybrid_->start_snapshot_host_write(published.snapshot, lane.superseded_tap,
-                                                 compute_streams, device.transfer_stream);
+        if (lane.lineage_heat.weight) {
+            index.inherit_heat(published.snapshot, lane.lineage_heat);
+            if (!context_cache.rolling_retention) { lane.lineage_heat = {}; }
+        }
+        if (tap.image.valid() && index.eager_backup()) {
+            (void)hybrid_->start_snapshot_host_write(published.snapshot, lane.superseded_tap,
+                                                     compute_streams, device.transfer_stream);
+        }
     }
+    if (!finishing) { hybrid_trim_owners(); }
+    return endpoint;
 }
 
 void ProgramImpl::hybrid_capture_tap(SequenceState& sequence, std::uint32_t frontier,
-                                     bool boundary) {
+                                     bool boundary, bool final_hidden) {
     HybridLaneState& lane         = hybrid_lanes_[sequence.lane];
     pc::PrefixCacheIndex& index   = hybrid_->index();
     HybridCacheCounters& counters = hybrid_->counters();
@@ -1419,15 +1730,33 @@ void ProgramImpl::hybrid_capture_tap(SequenceState& sequence, std::uint32_t fron
     hybrid_supersede_resume(lane, frontier, pc::Supersession::Resumed);
     hybrid_supersede_tap(lane, frontier);
     const std::optional<std::uint32_t> slot = hybrid_tap_slot(index.estimate_priority(
-        lane.last_capture, frontier, frontier % kBlock != 0, lane.lineage_hits));
+        lane.last_capture, frontier, frontier % kBlock != 0, lane.lineage_heat));
     if (!slot) {
         ++counters.taps_skipped;
         return;
     }
-    const std::optional<StateImageHandle> image = state_store->reserve_destination();
+    const auto image = context_cache.hybrid.device_snapshot_slots == 0U
+                           ? std::nullopt : state_store->reserve_destination();
     if (!image) {
-        index.release_device_slot(*slot);
-        ++counters.taps_skipped;
+        // With no staging image a tap must complete now. Never queue a
+        // mutable state for publication after the next prefill step.
+        if (!hybrid_->host_tier() || index.config().host_image_limit == 0U ||
+            frontier != sequence.text_kv_valid || sequence.state.read != sequence.state.write ||
+            !lane.pending.empty()) {
+            index.release_device_slot(*slot);
+            ++counters.taps_skipped;
+            return;
+        }
+        try {
+            lane.pending.push_back(HybridPendingTap{
+                .frontier = frontier, .slot = *slot, .boundary = boundary,
+                .final_hidden = final_hidden});
+        } catch (...) {
+            index.release_device_slot(*slot);
+            throw;
+        }
+        lane.last_capture = frontier;
+        hybrid_publish_pending(sequence, true);
         return;
     }
     try {
@@ -1435,7 +1764,8 @@ void ProgramImpl::hybrid_capture_tap(SequenceState& sequence, std::uint32_t fron
                                 state_store->physical_slot(*image), compute_streams);
         state_store->publish_copied_checkpoint(*image);
         lane.pending.push_back(HybridPendingTap{
-            .frontier = frontier, .image = *image, .slot = *slot, .boundary = boundary});
+            .frontier = frontier, .image = *image, .slot = *slot, .boundary = boundary,
+            .final_hidden = final_hidden});
     } catch (...) {
         (void)state_store->release(*image);
         index.release_device_slot(*slot);
@@ -1452,15 +1782,18 @@ std::optional<HybridPendingTap> ProgramImpl::hybrid_hold_reserve(SequenceState& 
     hybrid_hold_drop(lane);
     // The conditions of an endpoint there (hybrid_finish_lane): nearer the deepest snapshot than
     // a tap's separation, the turn's rest is cheaper to compute again than a snapshot is to keep.
-    if (!lane.active || !lane.publish || !requests[sequence.lane].publish_continuation ||
+    if (context_cache.hybrid.device_snapshot_slots == 0U ||
+        !lane.active || !lane.publish || !requests[sequence.lane].publish_continuation ||
         !sequence.kv || frontier == 0 || pc::inside_exclusion(frontier, lane.exclusions) ||
         frontier < lane.deepest_snapshot + pc::kMinimumTapSeparation ||
         !root_snapshot_allowed(sequence.prefix_identity.lora_key(), frontier / kBlock)) {
         return std::nullopt;
     }
     pc::PrefixCacheIndex& index             = hybrid_->index();
-    const std::optional<std::uint32_t> slot = index.acquire_device_slot(index.estimate_priority(
-        lane.deepest_snapshot, frontier, frontier % kBlock != 0, lane.lineage_hits));
+    const auto slot = hybrid_->acquire_slot(
+        compute_streams, device.transfer_stream,
+        index.estimate_priority(lane.deepest_snapshot, frontier, frontier % kBlock != 0,
+                                lane.lineage_heat));
     if (!slot) { return std::nullopt; }
     const std::optional<StateImageHandle> image = state_store->reserve_destination();
     if (!image) {
@@ -1483,10 +1816,10 @@ void ProgramImpl::stop_hold_copy(SequenceState& sequence) {
         sequence.state.fork_pending ||
         sequence.state.read != sequence.state.write || !state_store->valid(sequence.state.write) ||
         state_store->role(sequence.state.write) != StateImageRole::ActiveMutable) {
-        if (!hybrid_ && sequence.lane < max_concurrency) { stop_hold_release(sequence.lane); }
+        if (stop_hold_slots_) { stop_hold_release(sequence.lane); }
         return;
     }
-    if (!hybrid_) {
+    if (!hybrid_ || stop_hold_slots_) {
         const std::optional<std::int32_t> slot =
             stop_hold_slot(sequence, sequence.execution_frontier);
         if (!slot) { return; }
@@ -1512,7 +1845,7 @@ void ProgramImpl::stop_hold_copy(SequenceState& sequence) {
 
 std::optional<std::int32_t> ProgramImpl::stop_hold_slot(SequenceState& sequence,
                                                          std::uint32_t frontier) {
-    if (hybrid_ || sequence.lane >= max_concurrency) { return std::nullopt; }
+    if (sequence.lane >= max_concurrency) { return std::nullopt; }
     stop_holds_[sequence.lane].reset();
     if (stop_hold_slots_ == 0 || !requests[sequence.lane].publish_continuation || !sequence.kv ||
         frontier == 0 || frontier < sequence.execution_frontier) {
@@ -1662,9 +1995,22 @@ void ProgramImpl::hybrid_after_prefill_chunk(SequenceState& sequence, std::uint3
 std::optional<std::uint32_t> ProgramImpl::hybrid_tap_slot(double claim) {
     // The snapshots of the step before may hold every slot while they go to Host memory: a few
     // milliseconds, where a tap that finds none is lost or splits its chunk into two passes.
-    pc::PrefixCacheIndex& index       = hybrid_->index();
-    std::optional<std::uint32_t> slot = index.acquire_device_slot(claim);
-    while (!slot && hybrid_->await_snapshot_write()) { slot = index.acquire_device_slot(claim); }
+    const auto reserve = [&] {
+        return hybrid_->acquire_slot(compute_streams, device.transfer_stream, claim);
+    };
+    auto slot = reserve();
+    while (!slot && hybrid_->await_snapshot_write()) { slot = reserve(); }
+    // A free descriptor can represent an active lane. Recycle an idle
+    // image with a complete backup before splitting the prompt for a tap.
+    auto& index = hybrid_->index();
+    if (slot && *context_cache.hybrid.device_snapshot_slots &&
+        index.config().device_snapshot_slots > *context_cache.hybrid.device_snapshot_slots &&
+        state_store->device_occupied() == state_store->device_capacity()) {
+        const auto victim = index.idle_victim();
+        if (victim.valid() && index.snapshot(victim).host == pc::CopyState::Resident) {
+            index.release_idle_image(victim);
+        }
+    }
     return slot;
 }
 
@@ -1675,12 +2021,13 @@ std::optional<HybridPendingTap> ProgramImpl::hybrid_in_pass_reserve(SequenceStat
     HybridLaneState& lane       = hybrid_lanes_[sequence.lane];
     pc::PrefixCacheIndex& index = hybrid_->index();
     // The conditions hybrid_after_prefill_chunk and hybrid_capture_tap put on an exact tap.
-    if (!lane.active || !lane.publish || sequence.state.fork_pending || frontier == 0 ||
+    if (context_cache.hybrid.device_snapshot_slots == 0U ||
+        !lane.active || !lane.publish || sequence.state.fork_pending || frontier == 0 ||
         pc::inside_exclusion(frontier, lane.exclusions) || frontier <= lane.last_capture) {
         return std::nullopt;
     }
     const std::optional<std::uint32_t> slot = hybrid_tap_slot(index.estimate_priority(
-        lane.last_capture, frontier, frontier % kBlock != 0, lane.lineage_hits));
+        lane.last_capture, frontier, frontier % kBlock != 0, lane.lineage_heat));
     if (!slot) { return std::nullopt; }
     const std::optional<StateImageHandle> image = state_store->reserve_destination();
     if (!image) {
@@ -1702,7 +2049,7 @@ void ProgramImpl::hybrid_in_pass_keep(SequenceState& sequence, const HybridPendi
 }
 
 void ProgramImpl::hybrid_in_pass_release(const HybridPendingTap& tap, bool skipped) noexcept {
-    (void)state_store->release(tap.image);
+    if (tap.image.valid()) { (void)state_store->release(tap.image); }
     hybrid_->index().release_device_slot(tap.slot);
     if (skipped) { ++hybrid_->counters().taps_skipped; }
 }
@@ -1716,7 +2063,17 @@ void ProgramImpl::hybrid_supersede_resume(HybridLaneState& lane, std::uint32_t f
         !index.valid(lane.resume_snapshot)) {
         return;
     }
-    lane.lineage_hits    = index.supersede(lane.resume_snapshot, cause);
+    // A short extension can require a new saveable endpoint even though it would
+    // not justify a separate tap. Its predecessor still serves a retry or a turn
+    // that renders the reply differently. Leave it eligible for ordinary eviction.
+    if (context_cache.endpoint_anchors && cause == pc::Supersession::Endpoint &&
+        frontier - lane.resume_frontier < pc::kMinimumTapSeparation) { return; }
+    const auto carried = index.supersede(lane.resume_snapshot, cause, lane.session_key,
+                                         lane.publication_order);
+    if (!carried.weight && !index.snapshot(lane.resume_snapshot).superseded) { return; }
+    if (carried.weight && (!context_cache.rolling_retention || !lane.lineage_heat.weight)) {
+        lane.lineage_heat = carried;
+    }
     lane.resume_snapshot = {};
 }
 
@@ -1726,7 +2083,10 @@ void ProgramImpl::hybrid_supersede_tap(HybridLaneState& lane, std::uint32_t fron
         !index.valid(lane.tap_snapshot)) {
         return;
     }
-    index.supersede(lane.tap_snapshot, pc::Supersession::NextTap);
+    const auto carried = index.supersede(lane.tap_snapshot, pc::Supersession::NextTap);
+    if (carried.weight && (!context_cache.rolling_retention || !lane.lineage_heat.weight)) {
+        lane.lineage_heat = carried;
+    }
     if (index.snapshot(lane.tap_snapshot).superseded) { lane.superseded_tap = lane.tap_snapshot; }
     lane.tap_snapshot = {};
 }
@@ -1738,7 +2098,7 @@ std::span<const cudaEvent_t> ProgramImpl::hybrid_take_restore_layers(std::uint32
     return hybrid_->restore_layer_events(state.restore_ticket);
 }
 
-void ProgramImpl::hybrid_release_lane(std::uint32_t lane) noexcept {
+void ProgramImpl::hybrid_release_lane(std::uint32_t lane, AbortResult* aborted) noexcept {
     if (!hybrid_ || lane >= max_concurrency) { return; }
     HybridLaneState& state = hybrid_lanes_[lane];
     try {
@@ -1750,7 +2110,7 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane) noexcept {
         }
         pc::PrefixCacheIndex& index = hybrid_->index();
         for (const HybridPendingTap& tap : state.pending) {
-            (void)state_store->release(tap.image);
+            if (tap.image.valid()) { (void)state_store->release(tap.image); }
             index.release_device_slot(tap.slot);
         }
         state.pending.clear();
@@ -1764,22 +2124,36 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane) noexcept {
                                                  compute_streams, device.transfer_stream);
             } catch (...) {}
             index.release_path(state.path);
+            state.active = false;
+            hybrid_trim_owners();
+            // Host write-through can evict a tap. Check after it settles the
+            // victims and before the lane forgets which snapshots it created.
+            if (aborted) {
+                const auto& prefill = requests[lane].prefill;
+                aborted->salvaged = index.kept_progress(state.published, state.resume_frontier,
+                                                          prefill ? prefill->prompt_tokens : 0U);
+            }
         }
     } catch (...) { std::terminate(); }
     state = HybridLaneState{};
 }
 
 bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& request,
-                                     std::uint32_t lane, bool endpoint) noexcept {
+                                     std::uint32_t lane, bool endpoint, AbortResult* aborted) noexcept {
     HybridLaneState& lane_state = hybrid_lanes_[lane];
     bool image_moved            = false;
+    pc::SnapshotRef retained;
+    if (aborted) { lane_state.session_key.clear(); }
     try {
         if (lane_state.active && lane_state.publish && sequence.kv) {
             hybrid_publish_blocks(sequence);
             // A turn that ends at a stop string resumes where its visible text ends: the state
             // kept when the stop string's match began. The live state has read the tokens the
             // cut removed, so no prompt continues it and it is not published.
-            if (lane_state.stop_cut) {
+            const auto& hold = stop_holds_[lane];
+            const bool held = lane_state.stop_cut && hold && stop_hold_images_[lane] &&
+                              hold->frontier <= sequence.text_kv_valid;
+            if (lane_state.stop_cut && !held) {
                 endpoint = false;
                 if (lane_state.hold && lane_state.hold->frontier <= sequence.text_kv_valid &&
                     lane_state.hold->frontier >=
@@ -1788,13 +2162,15 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                     lane_state.hold.reset();
                 }
             }
-            hybrid_publish_pending(sequence, true);
-            const std::uint32_t frontier         = sequence.text_kv_valid;
+            retained = hybrid_publish_pending(sequence, true);
+            const auto frontier = held ? hold->frontier : sequence.text_kv_valid;
+            const auto draft_frontier = held ? hold->draft_context_frontier
+                                             : sequence.dflash_context_frontier;
             const std::uint32_t backend_frontier = hybrid_backend_frontier(frontier);
             const bool backend_caught_up =
                 (!sequence.kv->backend || backend_kv_valid(sequence) >= backend_frontier) &&
                 (!is_masked_draft_backend(speculative_backend) ||
-                 sequence.dflash_context_frontier == frontier);
+                 draft_frontier == frontier);
             const std::uint32_t anchor_blocks = frontier / kBlock;
             // Moving the endpoint image into the index commits this lane to the strict KV release
             // below, which cannot report failure; a release that would fail keeps the image here
@@ -1803,10 +2179,17 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                 text_kv_addresses->can_release_after_deactivate(sequence.kv->text) &&
                 (!sequence.kv->backend || backend_kv_addresses->can_release_after_deactivate(
                                               *sequence.kv->backend));
+            // A nearby shared boundary can leave the cache independently
+            // of a private session. Let a short answer compete for its own
+            // state under explicit owner limits, at its normal priority.
+            const bool keep_endpoint = context_cache.hybrid.session_files ||
+                context_cache.hybrid.private_limit || context_cache.hybrid.shared_limit ||
+                hybrid_->index().config().device_snapshot_slots >
+                    *context_cache.hybrid.device_snapshot_slots;
             if (endpoint && request.publish_continuation && kv_releasable && backend_caught_up &&
                 frontier != 0 && !pc::inside_exclusion(frontier, lane_state.exclusions) &&
                 root_snapshot_allowed(sequence.prefix_identity.lora_key(), anchor_blocks) &&
-                frontier >= lane_state.deepest_snapshot + pc::kMinimumTapSeparation &&
+                (keep_endpoint || frontier >= lane_state.deepest_snapshot + pc::kMinimumTapSeparation) &&
                 frontier <= sequence.ledger.size() && lane_state.path.size() >= anchor_blocks &&
                 !sequence.state.fork_pending && sequence.state.read == sequence.state.write &&
                 state_store->role(sequence.state.write) == StateImageRole::ActiveMutable) {
@@ -1814,15 +2197,29 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                 // An echoing client's lineage moves past the endpoint it resumed from here, so a
                 // slot it needs comes from its own lineage before another conversation's snapshot.
                 hybrid_supersede_resume(lane_state, frontier, pc::Supersession::Endpoint);
-                const std::optional<std::uint32_t> slot = index.acquire_device_slot(
-                    index.estimate_priority(lane_state.deepest_snapshot, frontier,
-                                            frontier % kBlock != 0, lane_state.lineage_hits));
+                // Save even a short reply for file-backed sessions. A lane can
+                // also lend its own image without taking a spare from a peer.
+                const double claim = context_cache.hybrid.session_files
+                    ? std::numeric_limits<double>::infinity()
+                    : index.estimate_priority(lane_state.deepest_snapshot, frontier,
+                                              frontier % kBlock != 0, lane_state.lineage_heat);
+                const auto slot = hybrid_->acquire_slot(compute_streams, device.transfer_stream,
+                                                        claim);
                 if (slot) {
                     const std::uint32_t tail = frontier % kBlock;
                     std::optional<std::uint32_t> tail_id;
                     try {
+                        if (held) {
+                            // Reuse the retiring lane's state slot. Keep every KV page
+                            // intact, including a full block shared past the visible cut.
+                            const auto source = state_images->slot_count() -
+                                static_cast<std::int32_t>(stop_hold_slots_) +
+                                static_cast<std::int32_t>(*stop_hold_images_[lane]);
+                            state_images->copy_slot(source, state_store->physical_slot(
+                                sequence.state.write), compute_streams);
+                        }
                         if (tail != 0) {
-                            // The finishing lane hands its last partial page to the snapshot.
+                            // The finishing lane lends the page up to the endpoint.
                             HybridBlockPages pages{.text = text_kv_addresses->logical_page(
                                                        sequence.kv->text, anchor_blocks)};
                             std::uint32_t backend_columns = 0;
@@ -1848,7 +2245,8 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                         anchor_blocks == 0 ? pc::NodeRef{} : lane_state.path[anchor_blocks - 1U];
                     const pc::PublishResult published =
                         index.publish_snapshot(anchor, frontier, tail_tokens, tail_id, *slot,
-                                               pc::SnapshotKind::Endpoint, lane_state.lineage_hits);
+                                               pc::SnapshotKind::Endpoint, lane_state.lineage_heat);
+                    retained = published.snapshot;
                     if (published.snapshot.valid()) {
                         lane_state.deepest_snapshot =
                             std::max(lane_state.deepest_snapshot, frontier);
@@ -1862,9 +2260,11 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                         // Superseded first, so the Host write below can take its slabs.
                         hybrid_supersede_resume(lane_state, lane_state.deepest_snapshot,
                                                 pc::Supersession::Endpoint);
-                        (void)hybrid_->start_snapshot_host_write(
-                            published.snapshot, lane_state.superseded_tap, compute_streams,
-                            device.transfer_stream);
+                        if (index.eager_backup()) {
+                            (void)hybrid_->start_snapshot_host_write(
+                                published.snapshot, lane_state.superseded_tap, compute_streams,
+                                device.transfer_stream);
+                        }
                     } else {
                         state_store->thaw(image);
                     }
@@ -1877,7 +2277,34 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
         // Terminal publication is optional; a failure keeps whatever was published and releases
         // the lane normally.
     }
-    hybrid_release_lane(lane);
+    // A multi-round stop has executed tokens beyond the retained state.
+    // The slot and the named session end before the first removed token.
+    auto visible = std::span<const TokenId>(sequence.ledger);
+    if (lane_state.stop_cut && hybrid_->index().valid(retained)) {
+        const auto cut = hybrid_->index().snapshot(retained).frontier;
+        if (cut <= visible.size()) { visible = visible.first(cut); }
+    }
+    if (!lane_state.session_key.empty()) {
+        try {
+            auto& index = hybrid_->index();
+            const auto target = index.valid(retained) ? retained : lane_state.matched_tap;
+            index.publish_session(lane_state.session_key, lane_state.publication_order,
+                                  target, lane_state.published, lane_state.path,
+                                  visible, lane_state.session_prompt_tokens);
+        } catch (const std::bad_alloc&) {
+            // Session metadata is optional. The content remains reusable.
+        }
+    }
+    if (retained.valid()) {
+        try {
+            hybrid_sessions_[hybrid_lane_slots_[lane]].capture(hybrid_->index(), retained, lane_state.published,
+                                           visible);
+        } catch (...) {
+            // A missing observation must not fail the release of a completed request.
+            hybrid_sessions_[hybrid_lane_slots_[lane]] = {};
+        }
+    }
+    hybrid_release_lane(lane, aborted);
     if (!image_moved) { return clear_lane_strict(sequence, request); }
     // The endpoint StateImage now belongs to the index; release the rest of the lane. The release
     // was checked before the image moved, so its strict invariants hold here.
@@ -1885,6 +2312,11 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
     retire_continuation_slot(static_cast<std::uint32_t>(&sequence - continuation_states.data()));
     request.retire();
     return true;
+}
+
+SlotState ProgramImpl::hybrid_slot_state(std::uint32_t lane) const {
+    if (!hybrid_ || lane >= hybrid_sessions_.size()) { return {}; }
+    return hybrid_sessions_[lane].state(hybrid_->index());
 }
 
 // ---- Device pressure and statistics ------------------------------------------------------------
@@ -1926,8 +2358,12 @@ HybridPrefixCacheStats ProgramImpl::hybrid_stats() const noexcept {
     out.device_evictable_blocks         = index.device_evictable_blocks;
     out.host_slabs                      = config.host_slabs;
     out.host_free_slabs                 = index.host_free_slabs;
+    out.host_state_slots                = index.host_images;
+    out.host_kv_slabs                   = index.host_kv_slabs;
     out.host_slab_bytes                 = hybrid_->host_layout().slab_bytes;
-    out.free_device_snapshot_slots      = index.free_device_slots;
+    out.free_device_snapshot_slots = std::min({index.free_device_slots,
+        *context_cache.hybrid.device_snapshot_slots,
+        state_store->device_capacity() - state_store->device_occupied()});
     out.admissions                      = counters.admissions;
     out.snapshot_hits                   = counters.snapshot_hits;
     out.reused_tokens                   = counters.reused_tokens;
@@ -1943,8 +2379,11 @@ HybridPrefixCacheStats ProgramImpl::hybrid_stats() const noexcept {
     out.host_image_restores             = counters.host_image_restores;
     out.host_block_restores             = counters.host_block_restores;
     out.host_tail_restores              = counters.host_tail_restores;
-    out.host_write_bytes                = counters.host_write_bytes;
-    out.host_restore_bytes              = counters.host_restore_bytes;
+    out.host_tail_writes                = counters.host_tail_writes;
+    const auto& layout                  = hybrid_->host_layout();
+    out.host_image_bytes                = layout.image_payload;
+    out.host_main_page_bytes            = layout.text_payload;
+    out.host_backend_page_bytes         = layout.backend_payload;
     out.evicted_blocks                  = counters.evicted_blocks;
     out.host_snapshot_evictions         = index.host_snapshot_evictions;
     out.host_dead_reclaims              = index.host_dead_reclaims;

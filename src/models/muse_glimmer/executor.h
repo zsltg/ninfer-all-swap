@@ -34,6 +34,7 @@
 #include "models/qwen3_5/program/vision_embedding_key.h"
 #include "models/score_rows.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/kv_transforms.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/ops/sampling.h"
 
@@ -66,6 +67,7 @@ struct ExecutorOptions {
     std::uint32_t prefill_chunk = 2048; // prompt tokens per forward()
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
+    bool allow_eager_on_oom = false;
     // Drafts the DFlash2 drafter proposes per sequence a round (0: none), at most its block less
     // one.
     std::uint32_t draft_tokens = 0;
@@ -101,6 +103,7 @@ struct ExecutorOptions {
     // (--fast-prefill on Ada).
     bool fast_prefill_int8_cores = false;
     // The full-attention blocks' KV storage (kv_format.h).
+    KvTransforms kv_transforms;
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
     // full-attention rows (0: each sequence owns rows for its whole context; --kv-page-budget).
@@ -254,7 +257,7 @@ public:
     [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t position) const;
     std::uint32_t take_image_floor(std::uint32_t sequence);
     void load_image(std::uint32_t sequence, const SequenceImage& image,
-                    std::span<std::byte* const> pages, std::size_t page_bytes);
+                    std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page = 0);
 
 private:
     struct Impl;

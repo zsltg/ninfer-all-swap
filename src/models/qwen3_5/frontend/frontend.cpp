@@ -282,6 +282,41 @@ fi::DeepSeekMediaOptions deepseek_media_options(const FrontendResources& resourc
     return out;
 }
 
+// Hy4-Flash's processor_config.json (the converter's description of the release's image
+// processing): patches of 16 merged 2 x 2, the pixel bounds and aspect bound of an image, the
+// Lanczos resize, values (x / 255 - 0.5) / 0.5.
+fi::HyMediaOptions hy_media_options(const FrontendResources& resources) {
+    constexpr std::string_view kResource = "processor_config.json";
+    const Json config = parse_resource_json(resources.processor_config_json, kResource);
+    const Json& image = require_object(config, "image_processor", kResource);
+    fi::HyMediaOptions out;
+    const auto halves = [&](const char* field) {
+        const Json& v = image.contains(field) ? image.at(field) : Json();
+        return v.is_array() && v.size() == 3 &&
+               std::all_of(v.begin(), v.end(), [](const Json& x) {
+                   return x.is_number() && x.get<double>() == 0.5;
+               });
+    };
+    if (require_integer(image, "patch_size", kResource) != out.patch ||
+        require_integer(image, "merge_size", kResource) != out.merge ||
+        require_integer(image, "max_aspect_ratio", kResource) != out.max_ratio ||
+        require_integer(image, "resample", kResource) != 1 || !halves("image_mean") ||
+        !halves("image_std") ||
+        image.value("image_token", std::string()) != fi::kHyMediaPads.image) {
+        throw std::invalid_argument(
+            "processor_config.json does not match the compiled Hy4-Flash image processing");
+    }
+    out.min_pixels = positive_u64(require_integer(image, "min_pixels", kResource), "min_pixels");
+    const std::uint64_t most =
+        positive_u64(require_integer(image, "max_pixels", kResource), "max_pixels");
+    // max_tokens holds every span within the compiled bound.
+    if (most > out.max_pixels || out.min_pixels > most) {
+        throw std::invalid_argument("processor_config.json max_pixels is out of range");
+    }
+    out.max_pixels = most;
+    return out;
+}
+
 // Inkling 2's processor_config.json (the converter's description of the release's image
 // processing): patches of 20 merged 2 x 2, the cell budget of an image, padding -1, values
 // (x / 255 - 0.5) / 0.5.
@@ -693,6 +728,13 @@ void apply_direct_graft(const PromptGraft& graft, PreparedPromptData& prompt,
     for (std::optional<std::uint32_t>& boundary : cache_boundaries) {
         if (boundary) { boundary = shifted(*boundary); }
     }
+    // A short sequence of placeholder ids can also occur in ordinary text. Tag every block,
+    // including the first one, with the injected state. The same adapter identity protects
+    // tail-only matches and persisted sessions. Direct injection excludes LoRA and LoopCD.
+    prompt.lora_key = {0x47524146544b5601ULL, n_slots};
+    for (const unsigned char byte : graft.payload_sha256) {
+        prompt.lora_key[1] = (prompt.lora_key[1] ^ byte) * 0x100000001b3ULL;
+    }
     prompt.graft_name     = graft.name;
     prompt.graft_frontier = static_cast<std::uint32_t>(n_slots);
 }
@@ -819,7 +861,7 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
                       std::span<const VisionItem> vision_items,
                       std::optional<std::size_t> engine_tool_marker_index,
                       std::optional<std::uint32_t> leading_boundary,
-                      std::uint32_t full_prompt_frontier, std::uint32_t automatic_long_anchors,
+                      std::uint32_t full_prompt_frontier, std::uint32_t message_anchor_limit,
                       std::uint32_t long_anchor_min_spacing, std::uint32_t progress_anchor_tokens,
                       std::uint32_t graft_frontier, std::uint32_t direct_graft_slots) {
     if (hints.markers.size() > kMaximumExplicitPromptCacheMarkers) {
@@ -907,13 +949,13 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
             ? 0U
             : (full_prompt_frontier - 1U) / progress_anchor_tokens;
     out.opportunities.reserve(8U + (hints.allow_engine_prefix_grid ? kPrefixGridCandidates : 0U) +
-                              automatic_long_anchors + progress_anchors);
+                              message_anchor_limit + progress_anchors);
     const auto add_opportunity = [&](PromptCacheMarkerKind kind, SharedCandidateEvidence evidence,
                                      std::uint32_t frontier, std::uint32_t input_order) {
         // A direct graft's positions are restored whole from its pinned slot, so nothing at or
         // below its end is worth capturing: the slot already is that prefix.
         if (frontier <= direct_graft_slots || !exact_vision_frontier(frontier, vision_items)) {
-            return;
+            return false;
         }
         const auto duplicate = std::find_if(
             out.opportunities.begin(), out.opportunities.end(), [&](const auto& existing) {
@@ -927,6 +969,7 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
         } else if (kind == PromptCacheMarkerKind::SharedStablePrefix) {
             duplicate->evidence |= evidence;
         }
+        return true;
     };
 
     for (std::size_t index = 0; index < hints.markers.size(); ++index) {
@@ -988,9 +1031,14 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
         // share that prefix.
         std::uint32_t stride = kPrefixGridPageTokens;
         while (full_prompt_frontier / stride > kPrefixGridCandidates) { stride *= 2U; }
-        for (std::uint32_t frontier = stride; frontier <= full_prompt_frontier; frontier += stride) {
-            add_opportunity(PromptCacheMarkerKind::SharedStablePrefix,
-                            SharedCandidateEvidence::EngineObserved, frontier, engine_order++);
+        if (out.session_key) { out.grid.identify(out.session_key->view()); }
+        std::size_t count = 0;
+        for (std::uint32_t i = 1; i <= full_prompt_frontier / stride; ++i) {
+            const auto frontier = i * stride;
+            if (add_opportunity(PromptCacheMarkerKind::SharedStablePrefix,
+                                SharedCandidateEvidence::EngineObserved, frontier, engine_order++)) {
+                out.grid.points[count++] = frontier;
+            }
         }
     }
     // Automatic private long anchors: message boundaries are where history rewrites diverge, so a
@@ -1003,16 +1051,12 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
     // candidate) keeps it and still occupies its grid position; the full prompt frontier is the
     // session endpoint's.
     std::uint32_t grid_positions = 0;
-    std::uint32_t grid_point     = full_prompt_frontier;
-    std::uint64_t spacing        = long_anchor_min_spacing;
+    runtime::prefix_cache::MessageGrid grid{full_prompt_frontier, long_anchor_min_spacing};
     for (std::size_t index = message_boundaries.size();
-         index > 0 && grid_positions < automatic_long_anchors; --index) {
+         index > 0 && grid_positions < message_anchor_limit; --index) {
         const std::optional<std::uint32_t> boundary = message_boundaries[index - 1];
-        if (!boundary || *boundary == 0 || *boundary >= full_prompt_frontier) { continue; }
-        if (static_cast<std::uint64_t>(grid_point - *boundary) < spacing) { continue; }
+        if (!boundary || !grid.take(*boundary)) { continue; }
         ++grid_positions;
-        grid_point = *boundary;
-        spacing = std::min<std::uint64_t>(spacing * 2U, std::numeric_limits<std::uint32_t>::max());
         if (std::any_of(out.opportunities.begin(), out.opportunities.end(),
                         [&](const auto& existing) { return existing.frontier == *boundary; })) {
             continue;
@@ -1046,9 +1090,7 @@ PreparedTapHints prepare_tap_hints(const ContextCacheHints& hints,
                                    const std::optional<RewriteCheckpointSpec>& rewrite_checkpoint) {
     using runtime::prefix_cache::TapHint;
     using runtime::prefix_cache::TapHintKind;
-    // Protocol write-policy hints (OpenAI explicit mode, Anthropic cache_control) govern Legacy
-    // shared-prefix publication. Hybrid taps are cheap and content-deduplicated, so explicit
-    // markers only add taps; automatic placement is never suppressed.
+    // Protocol markers add taps. Automatic placement remains available.
     PreparedTapHints out;
     out.disposable = hints.retention == CacheRetentionHint::Disposable;
     out.hints.reserve(message_boundaries.size() + hints.markers.size() + 3U);
@@ -1259,7 +1301,7 @@ public:
                     : options.architecture == Architecture::MuseGlimmer ? fi::ProcessorOptions{}
                                                                         : processor_options(resources)),
           vision_enabled(options.vision_enabled), max_context(options.max_context),
-          automatic_long_anchors(options.automatic_long_anchors),
+          message_anchor_limit(options.message_anchor_limit),
           long_anchor_min_spacing_tokens(options.long_anchor_min_spacing_tokens),
           progress_anchor_tokens(options.progress_anchor_tokens),
           grafts(std::move(options.grafts)), steering(std::move(options.steering)),
@@ -1274,7 +1316,13 @@ public:
         const bool pixtral = options.architecture == Architecture::Mistral5;
         const bool grid_media = (options.architecture == Architecture::Inkling2 || pixtral) && vision_enabled;
         const bool muse_media = options.architecture == Architecture::MuseGlimmer && vision_enabled;
-        if (muse_media) {
+        const bool hy_media = options.architecture == Architecture::Hy4Flash && vision_enabled;
+        if (hy_media) {
+            fi::HyMediaOptions& k = processor.hy.emplace(hy_media_options(resources));
+            if (options.vision_max_merged_tokens != 0) {
+                k.max_tokens = std::min(k.max_tokens, options.vision_max_merged_tokens);
+            }
+        } else if (muse_media) {
             fi::MuseMediaOptions& m = processor.muse.emplace(muse_media_options(resources));
             if (options.vision_max_merged_tokens != 0) {
                 m.image_tokens = std::min(m.image_tokens, options.vision_max_merged_tokens);
@@ -1343,12 +1391,14 @@ public:
             muse_media ? std::uint64_t(processor.muse->merge) * processor.muse->merge
             : grid_media       ? std::uint64_t(processor.image_grid->merge) * processor.image_grid->merge
             : deepseek_media ? std::uint64_t(processor.deepseek->merge) * processor.deepseek->merge
+            : hy_media       ? std::uint64_t(processor.hy->merge) * processor.hy->merge
             : gemma_media  ? std::uint64_t(processor.gemma->pooling) * processor.gemma->pooling
                            : kRawPatchesPerVisionToken;
         const std::uint64_t patch_features =
             muse_media ? std::uint64_t(6) * processor.muse->patch * processor.muse->patch
             : grid_media       ? std::uint64_t(3) * processor.image_grid->patch * processor.image_grid->patch
             : deepseek_media ? std::uint64_t(3) * processor.deepseek->patch * processor.deepseek->patch
+            : hy_media       ? std::uint64_t(3) * processor.hy->patch * processor.hy->patch
             : gemma_media  ? std::uint64_t(3) * processor.gemma->patch * processor.gemma->patch
                            : kPreparedVisionPatchFeatures;
         processor.max_vision_tokens = vision_tokens;
@@ -1648,9 +1698,9 @@ public:
     // Startup-fixed, published once through Frontend::publish_long_anchor_limit while the Engine
     // is still single-threaded; atomic so the request threads that read it see the published value
     // without a data race on a const shared implementation.
-    mutable std::atomic<std::uint32_t> automatic_long_anchors{0};
+    mutable std::atomic<std::uint32_t> message_anchor_limit{0};
     std::uint32_t long_anchor_min_spacing_tokens = 0;
-    std::uint32_t progress_anchor_tokens         = 0;
+    mutable std::atomic<std::uint32_t> progress_anchor_tokens{0};
     std::vector<PromptGraft> grafts;
     std::shared_ptr<const Steering> steering;
     bool loop_cd = false;
@@ -1749,9 +1799,10 @@ const ModelSamplingDefaults& Frontend::sampling_defaults() const noexcept {
 }
 
 void Frontend::publish_long_anchor_limit(std::uint32_t anchors) noexcept {
-    // Only a frontend that anchors automatically offers the grid the resolved count sizes.
-    if (impl_->automatic_long_anchors.load(std::memory_order_relaxed) == 0) { return; }
-    impl_->automatic_long_anchors.store(anchors, std::memory_order_relaxed);
+    // The hybrid tree and a disabled catalog have no private checkpoint capacity.
+    if (impl_->message_anchor_limit.load(std::memory_order_relaxed) == 0) { return; }
+    if (!anchors) { impl_->progress_anchor_tokens.store(0, std::memory_order_relaxed); }
+    impl_->message_anchor_limit.store(anchors, std::memory_order_relaxed);
 }
 
 Frontend make_frontend(const FrontendResources& resources, FrontendOptions options) {
@@ -1855,13 +1906,14 @@ BranchedPrompt split_branches(std::vector<PreparedPrompt> prompts) {
     if (data.graft_frontier > prefix) {
         data.graft_name.clear();
         data.graft_frontier = 0;
+        data.lora_key = {};
     }
     // A read drafts nothing: it takes no n-gram index or archive views.
     data.ngram_archive_sources.clear();
     data.ngram_snapshot.reset();
     data.ngram_sources.clear();
     data.ngram_index.reset();
-    detail::prompt_block_keys(data, data.block_hashes, data.block_extras);
+    detail::prompt_block_keys(data);
     out.prefix = PreparedPrompt(std::make_unique<PreparedPromptData>(std::move(data)));
     return out;
 }
@@ -2107,7 +2159,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         std::move(cache_hints), message_count, message_boundaries, rendered_markers,
         cache_boundaries, result.vision_items, engine_tool_marker_index, leading_boundary,
         checked_token_count(result.token_ids.size()),
-        impl_->automatic_long_anchors.load(std::memory_order_relaxed),
+        impl_->message_anchor_limit.load(std::memory_order_relaxed),
         impl_->long_anchor_min_spacing_tokens, impl_->progress_anchor_tokens,
         (graft && !is_direct_graft) ? graft_context_slots(*graft) : 0U,
         is_direct_graft ? graft_context_slots(*graft) : 0U);
@@ -2115,7 +2167,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         fi::check_preparation_control(control, "ngram index");
         build_ngram_index(result);
     }
-    detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
+    detail::prompt_block_keys(result);
     result.prepare.seconds = std::chrono::duration<double>(Clock::now() - start).count();
     return PreparedPrompt(std::move(prepared));
 }
@@ -2221,7 +2273,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool all
         result.ngram_archive_sources.push_back({result.token_ids, NgramSourceKind::Text});
     }
     assign_text_positions(result);
-    detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
+    detail::prompt_block_keys(result);
     result.identity.reusable                  = allow_prefix_identity;
     result.context_cache.retention            = runtime::RetentionClass::RecentPrivate;
     result.context_cache.update_session_index = false;
@@ -2280,7 +2332,7 @@ PreparedPrompt Frontend::append_read_tokens(PreparedPrompt prompt,
     data.token_ids.insert(data.token_ids.end(), tokens.begin(), tokens.end());
     data.token_types.resize(count, 0);
     data.positions = std::move(positions);
-    detail::prompt_block_keys(data, data.block_hashes, data.block_extras);
+    detail::prompt_block_keys(data);
     return prompt;
 }
 
@@ -2354,7 +2406,7 @@ PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
     } else if (source.ngram_index) {
         build_ngram_index(data);
     }
-    detail::prompt_block_keys(data, data.block_hashes, data.block_extras);
+    detail::prompt_block_keys(data);
     return PreparedPrompt(std::move(prepared));
 }
 

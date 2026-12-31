@@ -10,6 +10,7 @@ enum class Priority : std::uint8_t {
     Explicit,
     GenerationOpener,
     Structural,
+    Message,
     PromptTail,
     Ladder,
 };
@@ -42,6 +43,23 @@ constexpr std::uint32_t distance(std::uint32_t a, std::uint32_t b) noexcept {
 
 } // namespace
 
+std::uint32_t preceding_message(std::span<const TapHint> hints, std::uint32_t matched,
+                                  std::uint32_t end) {
+    std::uint32_t opener = 0;
+    for (const auto& hint : hints) {
+        if (hint.kind == TapHintKind::GenerationOpener) { opener = hint.position; }
+    }
+    if (opener <= matched || opener >= end) { return 0; }
+    std::uint32_t at = 0;
+    for (const auto& hint : hints) {
+        if (hint.kind == TapHintKind::MessageBoundary && hint.position > matched &&
+            hint.position < opener && end - hint.position < kMinimumTapSeparation) {
+            at = at ? std::min(at, hint.position) : hint.position;
+        }
+    }
+    return at;
+}
+
 std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t base,
                                   std::span<const TapHint> hints,
                                   std::span<const std::uint32_t> existing_frontiers,
@@ -71,6 +89,16 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
             boundaries.push_back(hint.position);
             break;
         }
+    }
+    if (config.message_spacing) {
+        message_points(hints, prompt_tokens, *config.message_spacing, config.message_limit,
+                       [&](std::uint32_t at) {
+                           if (at <= base) { return false; }
+                           if (!inside_exclusion(at, exclusions)) {
+                               candidates.push_back({at, Priority::Message});
+                           }
+                           return true;
+                       });
     }
     candidates.push_back({last, Priority::PromptTail});
     std::sort(boundaries.begin(), boundaries.end());
@@ -135,8 +163,32 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
                          return left.position > right.position;
                      });
 
+    auto history = config.history_limit.value_or(config.max_new_taps);
     for (const Candidate& candidate : candidates) {
+        const bool extra = candidate.priority == Priority::Message ||
+                           candidate.priority == Priority::Ladder;
+        if (extra && !history) { continue; }
         if (accepted.size() >= config.max_new_taps) { break; }
+        // The single prompt tail follows all named and structural candidates.
+        // Generate progress points in order until the spare slots run out.
+        if (candidate.priority == Priority::PromptTail && history && config.progress_tokens) {
+            progress_points(base, prompt_tokens, config.progress_tokens, [&](std::uint32_t at) {
+                if (prompt_tokens - at < kMinimumTapSeparation) { return false; }
+                const auto close = [&](std::uint32_t other) {
+                    return distance(at, other) < kMinimumTapSeparation;
+                };
+                if (close(base) || inside_exclusion(at, exclusions) ||
+                    std::any_of(existing_frontiers.begin(), existing_frontiers.end(), close) ||
+                    std::any_of(accepted.begin(), accepted.end(),
+                                [&](const auto& tap) { return close(tap.position); })) {
+                    return true;
+                }
+                accepted.push_back(PlannedTap{.position = at, .placement = TapPlacement::Exact});
+                --history;
+                return history && accepted.size() < config.max_new_taps;
+            });
+            if (accepted.size() >= config.max_new_taps) { break; }
+        }
         const std::uint32_t position = candidate.position;
         if (position <= base || position == 0 || position > last) { continue; }
         const auto same     = [&](std::uint32_t other) { return other == position; };
@@ -175,6 +227,7 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
                 continue;
             }
         }
+        if (extra) { --history; }
         const bool flexible =
             candidate.priority == Priority::PromptTail || candidate.priority == Priority::Ladder;
         accepted.push_back(PlannedTap{
@@ -187,6 +240,30 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
               [](const PlannedTap& left, const PlannedTap& right) {
                   return left.position < right.position;
               });
+    // When chunk rounding leaves a larger gap at the root than the
+    // next interval, spend a spare tap there. Keep all existing frontiers.
+    const auto step = config.chunk_tokens;
+    if (step && history && accepted.size() >= 2 && accepted.size() < config.max_new_taps &&
+        accepted[0].placement == TapPlacement::Flexible &&
+        accepted[1].placement == TapPlacement::Flexible) {
+        const auto first = (accepted[0].position - base - 1) / step + 1;
+        const auto second = (accepted[1].position - base - 1) / step + 1;
+        if (first < second && first > (second + 1) / 2) {
+            // Balance the original pair at chunk ends. Flexible positions
+            // are thresholds. The next image is at least one full chunk later.
+            const auto middle = (second + 1) / 2;
+            const auto at = base + middle * step;
+            const auto gap = std::max(config.min_gap_tokens, kMinimumTapSeparation);
+            const auto nearby = [&](std::uint32_t other) { return distance(at, other) < gap; };
+            if (at - base >= gap && (first - middle) * step >= gap &&
+                !inside_exclusion(at, exclusions) &&
+                std::none_of(existing_frontiers.begin(), existing_frontiers.end(), nearby)) {
+                accepted.insert(accepted.begin(), PlannedTap{.position = at,
+                                                            .placement = TapPlacement::Flexible,
+                                                            .spare = true});
+            }
+        }
+    }
     return accepted;
 }
 

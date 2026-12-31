@@ -3,10 +3,12 @@
 #include "ninfer/base.h"
 #include "ninfer/engine_options.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/kv_transforms.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/request.h"
 #include "product/launch_config/launch_config.h"
 #include "product/logging/logging.h"
+#include "product/option_layers.h"
 #include "product/prompt_route_options.h"
 #include "product/steering_options.h"
 #include "serve/request.h"
@@ -123,6 +125,7 @@ struct ServeOptions {
     std::uint32_t kv_page_budget_mib = 0;
     QsaIndexerDtype qsa_indexer_dtype = QsaIndexerDtype::Fp32; // Flash-Next: --qsa-indexer-dtype
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
+    KvTransforms kv_transforms;
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     bool kv_cache_automatic                = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)
     LoopKvCache loop_kv                    = LoopKvCache::PerPass; // Inkling 2: --loop-kv
@@ -130,14 +133,8 @@ struct ServeOptions {
     SpeculativeOptions speculative;
     bool ngram_native_sessions = false;
     ContextCacheOptions context_cache;
-    // The option that named the hybrid prefix cache (--use-alt-prefix-caching or one of its
-    // settings, --prefix-cache-file only when no other does); empty when it is the default. A
-    // family without the hybrid cache refuses it, except --prefix-cache-file in the families with
-    // an Engine core of their own, which save their own cache to it.
+    // Record a tree-only option first. Image stores also support --prefix-cache-file.
     std::string hybrid_cache_flag;
-    // The option that selected the checkpoint catalog beside --prefix-cache-file, which only the
-    // families with an Engine core of their own then accept.
-    std::string catalog_cache_flag;
     bool enable_vision      = false;
     VisionResidency vision_residency            = VisionResidency::Auto;
     std::uint32_t vision_max_merged_tokens = 16384;
@@ -339,10 +336,17 @@ struct ServeOptions {
                          .lenient_image_detail      = options.lenient_image_detail};
 }
 
+// Shared by the server parser and the launcher's profile comparison.
+std::string serve_option_setting(std::string_view flag);
+std::vector<int> parse_device_list(std::string_view value);
+std::vector<std::string> parse_copies(std::string_view value);
+std::vector<std::uint32_t> parse_stage_layers(std::string_view text);
+
 // argv, with its --config files (product::read_command_line).
 ServeOptions parse_serve_options(int argc, char** argv);
 // One run's artifact and option layers: a router's model.
-ServeOptions parse_serve_options(const product::CommandLine& command_line);
+ServeOptions parse_serve_options(const product::CommandLine& command_line,
+                                 std::vector<product::LayeredOption>* selected = nullptr);
 // The options copy `index` of --copies runs with: the server's, parsed again with that copy's
 // device list in place of --copies, so options that need several devices fall away where it has
 // one. Copies after the first keep files of their own (--prefix-cache-file, --disk-kv-path).

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/contract/resources.h"
+#include "runtime/prefix_cache/branch_history.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
 #include "models/qwen3_5/frontend/frontend.h"
@@ -123,6 +124,13 @@ struct PreparedContextCache {
     std::vector<PreparedCacheOpportunity> opportunities;
     // Controls replacement of a named SessionIndex entry, not anonymous source ownership.
     bool update_session_index = true;
+    runtime::prefix_cache::PrefixGrid grid;
+
+    [[nodiscard]] std::string_view live_session() const noexcept {
+        if (!update_session_index || retention != runtime::RetentionClass::LiveSession ||
+            !session_key) { return {}; }
+        return session_key->view();
+    }
 };
 
 struct PrepareStats {
@@ -170,6 +178,8 @@ struct PreparedPromptData {
     // hash per full 64-token block and, with media, one cumulative Vision key per block.
     std::vector<std::uint64_t> block_hashes;
     std::vector<std::uint64_t> block_extras;
+    // The adapter and all media, including items in a final partial block.
+    std::uint64_t trailing_extra = 0;
     std::vector<TokenId> token_ids;
     std::vector<std::uint8_t> token_types;
     std::vector<std::int32_t> positions;
@@ -187,7 +197,7 @@ struct PreparedPromptData {
     std::string graft_name;
     std::uint32_t graft_frontier = 0;
     // The request's scale for each loaded LoRA adapter (frontend/steering.h), zero past them, and
-    // what the scales add to the prompt's cache identity: zero when every scale is zero.
+    // the cache identity of the active adapter (scales, loop mode or direct graft).
     std::array<float, kMaximumLoraAdapters> lora_scales{};
     std::array<std::uint64_t, 2> lora_key{};
     // A chat request with thinking off on a model whose loop adapter contrasts its last pass: it

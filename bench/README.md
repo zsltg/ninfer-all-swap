@@ -101,6 +101,7 @@ ninfer_bench --weights <artifact.ninfer>
           [--expert-dma-share <F|auto>] [--expert-cpu-threads <n>]
           [--spec <mtp|dmtp|dflash|dflash2|dspine> --draft-tokens <n>] [--draft-model <path>]
           [--lm-head-draft|--full-draft-head]
+          [--device-profile <auto|startup|off|calibrate>] [--device-profile-path <file>]
           [--device <id>] [--no-cuda-graph] [--profile-measured]
           [-o, --output <table|json|csv>] [--output-file <path>]
           [--config <file>]...
@@ -108,6 +109,10 @@ ninfer_bench --weights <artifact.ninfer>
 
 `--config` reads options from a [launch configuration file](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#launch-configuration-files);
 the artifact is its `weights` entry, and the command line overrides the file.
+
+Use `--device-profile auto` (default) for startup checks and [idle measurements](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#idle-measurements).
+Use `startup` for startup checks only, `off` for compiled routes only, or `calibrate` for
+a full calibration. Use `--device-profile-path FILE` to select a local cache.
 
 With no `-p`, `-n`, or `-pg`, the matrix is `pp512` and `tg128`.
 
@@ -341,3 +346,31 @@ interpret a local measurement.
 
 Raw reports and profiler captures remain local under `profiles/bench`, `profiles/ncu`, and
 `profiles/nsys`.
+
+## Branching chat replay
+
+Run the same command with each server binary and a fresh output directory. Set the context,
+concurrency and host budget to fit the machine. The replay starts its own local server and
+clears its cache. Use a private port and a fresh disk directory if you add a disk tier.
+
+```sh
+python3.11 bench/branching/replay.py build/apps/ninfer-serve model.ninfer results-a \
+    --max-context 16384 --host-cache-mib 2048 --spec none --lookup-ngram 0
+```
+
+The default trace uses a 400-line tool result, 100 turns with fixed assistant history, 32 retries,
+edits near the end, middle and start, 16 simultaneous clients and 16 unrelated logs interleaved
+with the first one. It disconnects one stream after its first text and checks another request
+after a restart. Use `--no-restart` before the server path for modes without prefix files.
+Adjust `--lines`, `--turns`, `--retries`, `--agents` and `--pressure` there too.
+
+Compare corresponding cases in `samples.jsonl`. Each includes time to first text (including
+reasoning), elapsed time, token counts, a digest of both answer channels and the server's
+occupancy and cumulative transfer counters before and after the case. The agents share one
+pair of counter readings. `transfer_bytes` gives the difference for that interval. Asynchronous
+copies can finish after the request. `peak_rss_bytes` is the server process high-water mark
+since launch on Linux and on Windows with psutil, or null when unavailable. A client disconnect
+alone does not establish server cancellation. A successful file load can still miss a specific
+prefix under pressure. Compare `before-restart`, `restart` and `cold-control`.
+Check the recorded occupancy and reuse to determine whether the working set caused eviction.
+A changed digest calls for a comparison at the same prefill boundaries and batch shape.

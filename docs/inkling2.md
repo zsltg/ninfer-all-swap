@@ -164,7 +164,9 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   multiprocessor: the groups share each tile's loads and decoding, and each computes only the keys
   of its own far field, so a row's bits do not depend on the other group; on Volta a call with
   fewer such blocks than multiprocessors (a 256-row scoring call) runs one group a block, two
-  blocks a multiprocessor. A plane's next tile waits in registers as its stored bits and is decoded
+  blocks a multiprocessor. With three query heads per KV head and two groups per block, a
+  dedicated MXFP8 reader decodes both planes without a format switch. A plane's next tile
+  waits in registers as its stored bits and is decoded
   as it enters shared memory, so its loads overlap the current tile's products. Every visit's
   prompt chunk then reads the nearer keys on tensor cores too (a full visit's rows starting from
   that state, a sliding-window visit's over its window), 32 rows to a block: each query enters the
@@ -221,7 +223,12 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   `--spec dspark`) proposes a block of up to 7 drafts from the target's tapped hidden states: three
   non-causal blocks over the anchor and mask rows, then a recurrent Markov head of rank 256 that
   corrects the target head's logits draft by draft through an output table that llama.cpp's
-  converter folded with the release's BF16 head. The head scores only each row's 16,384 candidates,
+  converter folded with the release's BF16 head. One kernel copies the masks and initializes
+  the Markov state and token. After each attention output or MLP down projection, the next
+  RMS normalization kernel adds the projection to the residual in FP32 before it computes
+  the norm. The last normalization writes the FP32 block for the Markov head and packs only
+  the requested draft rows for the vocabulary projection.
+  The head scores only each row's 16,384 candidates,
   its largest head logits by their BF16 truncation (the lowest ids among those equal to the
   16,384th), as vLLM's top-k Markov sampling does when a drafter's config asks for it; a draft is
   the best candidate (with `--gumbel-sampling`, a sampled request's draw among the candidates under
@@ -579,6 +586,11 @@ gives eight slots a total of 2,106 groups (134,784 positions). Each request stil
 of 131,072 tokens. Window rings, checkpoints, convolution state, execution tables, drafter
 caches and workspace take additional memory. With host or disk experts the fixed pool also
 takes that memory out of the elastic expert cache at startup.
+
+When a second lane restores a stored image, it references whole groups that another lane
+still holds. It loads the partial group, window rings and histories separately. A rewind into
+a shared group copies that group before the first write. The last reader releases the group.
+A file stores no device references, so the first restore after a restart loads all groups.
 
 Before starting a request the engine reserves pages for its prompt, output limit and any
 verification rows up to the context bound. Idle prefixes can move to the host prefix store.

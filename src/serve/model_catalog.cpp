@@ -165,22 +165,17 @@ bool layers_name_disk_kv_path(const std::vector<product::ArgumentLayer>& layers)
 }
 
 bool layers_name_hybrid_only_cache(const std::vector<product::ArgumentLayer>& layers) {
-    bool alt_selected = false;
     for (const product::ArgumentLayer& layer : layers) {
         for (const std::string& argument : layer.arguments) {
-            if (argument == "--use-alt-prefix-caching") {
-                alt_selected = true;
-            } else if (argument == "--use-original-prefix-caching") {
-                alt_selected = false;
-            } else if (argument == "--device-snapshot-slots" ||
-                       argument == "--cache-taps-per-request" ||
-                       argument == "--cache-tap-ladder" ||
-                       argument == "--cache-tap-min-gap") {
+            if (argument == "--device-snapshot-slots" ||
+                argument == "--cache-taps-per-request" ||
+                argument == "--cache-tap-ladder" ||
+                argument == "--cache-tap-min-gap") {
                 return true;
             }
         }
     }
-    return alt_selected;
+    return false;
 }
 
 // The .ninfer files directly in `directory`, in path order.

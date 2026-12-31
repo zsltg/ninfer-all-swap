@@ -991,7 +991,7 @@ AbortResult ProgramImpl::abort(SequenceHandle sequence) noexcept {
              (request.lifecycle == Lifecycle::Prefilling && request.prefill &&
               state.text_kv_valid == request.prefill->cursor)) &&
             !state.state.fork_pending;
-        if (!hybrid_finish_lane(state, request, lane, consistent)) { return out; }
+        if (!hybrid_finish_lane(state, request, lane, consistent, &out)) { return out; }
         invalidate_lane(lane);
         advance_resource_revision();
         out.status = runtime::ConsumeStatus::Consumed;
@@ -1127,13 +1127,21 @@ ProgramImpl::fail_all_cleanup(ProgramCleanup cleanup) noexcept {
         if (cleanup != ProgramCleanup::SuspendedEviction && device.transfer_stream != nullptr) {
             (void)ninfer::wait_for_stream(device.transfer_stream);
         }
+        if (cleanup == ProgramCleanup::Shutdown && disk_kv_write) {
+            try {
+                hybrid_->drain();
+                for (auto ref : hybrid_->index().live_snapshots()) { spill_branch(ref); }
+            } catch (...) {}
+        }
+        for (auto& session : hybrid_sessions_) { session = {}; }
+        hybrid_disk_paused_ = true;
         hybrid_->clear();
+        hybrid_disk_paused_ = false;
     }
     // The orderly stop writes the catalogued continuations still resident to the disk tier before
     // the release below drops their owners without writing them. A failure cleanup may leave state
     // an invariant throw corrupted, and a CRC-valid page would keep it restorable, so only the
     // orderly stop persists.
-    if (cleanup == ProgramCleanup::Shutdown) { flush_disk_tier(); }
     for (std::uint32_t index = 0; index < continuation_capacity; ++index) {
         if (continuation_slots[index].role != ContinuationSlotRole::Free) {
             release_continuation_slot_best_effort(index);

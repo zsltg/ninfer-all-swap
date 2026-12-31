@@ -1,19 +1,5 @@
-# Model artifacts for download-model.sh, download-model.bat, run.sh and run.bat: every model of the
-# README's Supported Models, its n-gram table and the official upstream artifacts.
-#
+# Generated from catalog/models.json by scripts/catalog.py export. Do not edit.
 # key|kind|repository|revision|file|bytes|sha256|needs|config|title
-#
-# revision: main for WaveCut repositories, whose history is squashed to free storage (an old commit
-#   does not stay); a commit for upstream repositories. bytes and sha256 pin the file either way: a
-#   download that does not match them is refused, so a republished file needs a new catalog line.
-# kind: model, table, adapter (a loop adapter overlay) or drafter (a separate drafter artifact).
-# needs: the keys downloaded and passed with it (a model's n-gram table, an adapter's base model),
-#   comma-separated, or - for none.
-# config: the launch configuration in configs/ that run.sh and run.bat start it with, or - for the
-#   server's defaults. A model on the command line wins over the file's own.
-# No field is empty (Windows' for /f merges empty fields); - marks a missing value.
-# Take the file size and LFS sha256 from the Hub API
-# (https://huggingface.co/api/models/<repository>/revision/<revision>?blobs=true).
 qwen38-27b|model|neroued/Qwen3.8-27B-NInfer|1cbd84e7221e51186bd7f093a149912d2489625b|qwen3_8_27b.ninfer|20437521664|81f924d440c27261d820c19a9f8d45794c5aee410f8a68bd358133fa8c0375da|-|-|Qwen3.8-27B, the official artifact (recommended)
 qwen36-35b-a3b|model|neroued/Qwen3.6-35B-A3B-NInfer|ee4495803bc4f8015b8a7e22d4cf9b67de8e27c6|qwen3_6_35b_a3b.ninfer|22790484480|3e33297645dc33557751be1a3c407a74ed7c00f34909b5d4e8cfdce91b3dbe84|-|-|Qwen3.6-35B-A3B, the official artifact
 qwen36-27b|model|neroued/Qwen3.6-27B-NInfer|3e3d9a3951c452c1ca80bd7a2860c7f3bfc5a829|qwen3_6_27b.ninfer|17495538688|9b610a7d051e7c4dbf89adb604bd269d248b643c8f6c7ef75bdb871af92c6f6b|-|-|Qwen3.6-27B, the official artifact
@@ -78,8 +64,8 @@ deepseek-v41-flash-coder-iq2_xxs|model|WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-
 looped-deepseek-v41-flash|adapter|WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-all|main|Looped-DeepSeek-V4.1-Flash-v41-000060-adapter-ninferall-v4.ninfer|126009344|5a87fcb15b41869b28ad7fb54774c2c84c2b4b8ac7ecdc8122eb82b86fa37d50|deepseek-v41-flash-iq1_m|deepseek-v4.1-flash-host.ini|Loop adapter v41-000060 for DeepSeek-V4.1-Flash
 looped-deepseek-v41-flash-1214-0xmagnus|adapter|WaveCut/Looped-DeepSeek-V4.1-Flash-1214-Adapter-NInfer-all|main|Looped-DeepSeek-V4.1-Flash-1214-0xMagnus-adapter-ninfer-v3.ninfer|142049792|09350b6dfb93e0c4aed491fa76929e65e9564f270355f9234ba3e74be613708b|deepseek-v41-flash-1214-gsq-rco-iq2_xxs|deepseek-v4.1-flash-1214-host.ini|0xMagnus's loop adapter for DeepSeek-V4.1-Flash-1214
 looped-deepseek-v41-flash-1214-titus|adapter|WaveCut/Looped-DeepSeek-V4.1-Flash-1214-Adapter-NInfer-all|main|Looped-DeepSeek-V4.1-Flash-1214-adapter-ninfer-v3.ninfer|141558272|607e517263e6a760ca682ee067d4f1e0e23e1258f3400c931462f54450b2148d|deepseek-v41-flash-1214-gsq-rco-iq2_xxs|deepseek-v4.1-flash-1214-host.ini|Jason Titus's loop adapter for DeepSeek-V4.1-Flash-1214
-hy41-flash-orbitquant-stq-2bit|model|WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all|main|Hy4.1-flash-OrbitQuant-STQ-2bit-ninferall-v4.ninfer|45352202240|206aa417f41cadd5b3d13ef75e6d4e75ff1c7501d93de0705943f7c404d4aeb8|hy41-flash-engram|hy4.1-flash-host.ini|Hy4.1-flash OrbitQuant STQ, 2 bits
-hy41-flash-orbitquant-stq-2.4bit|model|WaveCut/Hy4.1-flash-OrbitQuant-STQ-2.4bit-NInfer-all|main|Hy4.1-flash-OrbitQuant-STQ-2.4bit-ninferall-v4.ninfer|49671765120|1106391991caf43cb366a5f666a1d6093d3a1cf472a7a53ef52b6470c572200e|hy41-flash-engram-orbitquant|hy4.1-flash-2.4bit-host.ini|Hy4.1-flash OrbitQuant STQ, 2.4 bits, with DFly2.1 drafts
+hy41-flash-orbitquant-stq-2bit|model|WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all|main|Hy4.1-flash-OrbitQuant-STQ-2bit-ninferall-v4.ninfer|46251370752|afdf6232b2c801bcfd48d91701b6545e878d815bae1297b74b5c3331b7796bf4|hy41-flash-engram|hy4.1-flash-host.ini|Hy4.1-flash OrbitQuant STQ, 2 bits, with Vision and DFly2.1
+hy41-flash-orbitquant-stq-2.4bit|model|WaveCut/Hy4.1-flash-OrbitQuant-STQ-2.4bit-NInfer-all|main|Hy4.1-flash-OrbitQuant-STQ-2.4bit-ninferall-v4.ninfer|49974613248|6f3f81dd5986604f8fea842886154a0aaccced6bc62023ff8ea3b90802a9a067|hy41-flash-engram-orbitquant|hy4.1-flash-2.4bit-host.ini|Hy4.1-flash OrbitQuant STQ, 2.4 bits, with Vision and DFly2.1
 neutrino-2|model|WaveCut/Neutrino-2-NInfer-all|main|Neutrino-2-ninferall-v4.ninfer|5921088000|7f87b81ef348471c55a033166fcf6242f2014acf77c270e0988f799e39a8dcd1|-|neutrino-2.ini|Neutrino-2
 inkling2-mini-ud-iq1_m|model|WaveCut/Inkling-2-Mini-UD-IQ1_M-NInfer-all|main|Inkling-2-Mini-UD-IQ1_M-ninfer-v3.ninfer|9521507584|c5e1087e742cd8d8710d8afbb54ab051917b97b7a4a0553e9a8718a37d0dc951|-|inkling2-mini.ini|Inkling 2 Mini UD-IQ1_M
 inkling2-mini-iq2_s|model|WaveCut/Inkling-2-Mini-GSQ-RCO-IQ2_S-NInfer-all|main|Inkling-2-Mini-GSQ-RCO-IQ2_S-ninfer-v3.ninfer|10472926720|203cbcc8585a511e3c20aae174a57e18315af9ff4a2b6d19098167b8ea19a5a2|-|inkling2-mini.ini|Inkling 2 Mini GSQ-RCO IQ2_S
@@ -111,3 +97,83 @@ deepseek-v41-flash-engram|table|WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer
 deepseek-v41-flash-1214-engram|table|WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all|main|DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer|110940717600|acfc764f4dfd7a56b853c21f7d3868dbd49f13fdda5d5d1e61560bba752bd590|-|-|Engram table for DeepSeek-V4.1-Flash-1214
 hy41-flash-engram|table|WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all|main|Hy4.1-flash-Engram-IQ4_NL-ninferall-v4.ninfer|35640350560|275e361f0e13eb7399af57722c355c304c4ff28e59ad28120ba9083e7d47da05|-|-|Engram table for Hy4.1-flash
 hy41-flash-engram-orbitquant|table|WaveCut/Hy4.1-flash-OrbitQuant-STQ-2.4bit-NInfer-all|main|Hy4.1-flash-Engram-OrbitQuant-ninferall-v4.ninfer|24975967776|bb2a3911ef166ebe4e1dde31482a438af8f795c34574f41fa524e8e36395c384|-|-|Engram table for Hy4.1-flash OrbitQuant STQ, 2.4 bits
+# published 2026-07-19 qwen36-27b Qwen3.6
+# published 2026-07-19 qwen36-35b-a3b Qwen3.6
+# published 2026-08-15 qwen38-27b Qwen3.8-27B
+# published 2026-09-25 bonsai2-27b Ternary Bonsai
+# published 2026-09-25 qwen38-27b-abliterated Qwen3.8-27B
+# published 2026-09-25 qwen38-27b-iq3_s Qwen3.8-27B
+# published 2026-09-26 qwen36-35b-a3b-nvfp4 Qwen3.6
+# published 2026-10-05 flash-next-q2_0 Qwen3.8-Flash-Next
+# published 2026-10-05 flash-next-iq3_s Qwen3.8-Flash-Next
+# published 2026-10-05 flash-next-coder-iq1_m Qwen3.8-Flash-Next
+# published 2026-10-06 qwen38-27b-hauhaucs Qwen3.8-27B
+# published 2026-10-06 qwen38-27b-mxfp8-crack Qwen3.8-27B
+# published 2026-10-11 gemma4-26b-a4b Gemma 4
+# published 2026-10-24 flint Flint
+# published 2026-10-25 deepseek-v41-flash-iq1_m DeepSeek-V4.1-Flash
+# published 2026-11-04 deepseek-v41-flash-coder-iq2_xxs DeepSeek-V4.1-Flash
+# published 2026-11-10 flash-next-ud-iq2_xs Qwen3.8-Flash-Next
+# published 2026-11-10 flash-next-ud-iq3_xxs Qwen3.8-Flash-Next
+# published 2026-11-13 edge0-145b-nvfp4 Edge0
+# published 2026-11-13 edge0-145b-q3k Edge0
+# published 2026-11-13 edge0-120b-nvfp4 Edge0
+# published 2026-11-13 edge0-120b-q3k Edge0
+# published 2026-11-19 gemma4-31b Gemma 4
+# published 2026-11-21 inkling2-mini-ud-iq4_xs Inkling 2
+# published 2026-11-21 inkling2-mini-apex-i Inkling 2
+# published 2026-11-21 inkling2-mini-ud-q3_k_xl Inkling 2
+# published 2026-11-21 inkling2-mini-ud-q2_k_xl Inkling 2
+# published 2026-11-21 inkling2-mini-ud-iq1_m Inkling 2
+# published 2026-11-21 inkling2-mini-ud-q8_k_xl Inkling 2
+# published 2026-11-25 bonsai2.5-27b-ptq1_0 Ternary Bonsai
+# published 2026-11-25 bonsai2.5-27b-pq2_0 Ternary Bonsai
+# published 2026-11-26 inkling2-mini-iq2_s Inkling 2
+# published 2026-11-26 inkling2-mini-iq3_s Inkling 2
+# published 2026-11-27 tess-4.5-nvfp4 Inkling 2
+# published 2026-11-27 gemma4-31b-heretic Gemma 4
+# published 2026-12-04 qwen4-35b-a3b-ud-iq1_s Qwen4-35B-A3B
+# published 2026-12-04 qwen4-35b-a3b-ud-q4_k_m Qwen4-35B-A3B
+# published 2026-12-04 qwen4-35b-a3b-q8_0 Qwen4-35B-A3B
+# published 2026-12-04 qwen4-35b-a3b-ud-iq4_xs Qwen4-35B-A3B
+# published 2026-12-06 qwen4-35b-a3b-iq2_s Qwen4-35B-A3B
+# published 2026-12-06 qwen4-35b-a3b-iq3_s Qwen4-35B-A3B
+# published 2026-12-06 tess-4.5-prime-heretic-nvfp4 Inkling 2
+# published 2026-12-07 qwen4-35b-a3b-nvfp4-abliterated Qwen4-35B-A3B
+# published 2026-12-07 qwen4-35b-a3b-nvfp4-abliterated-hc8 Qwen4-35B-A3B
+# published 2026-12-07 qwen4-35b-a3b-iq3_xxs-uncensored Qwen4-35B-A3B
+# published 2026-12-14 deepseek-v41-flash-1214-gsq-rco-iq2_xxs DeepSeek-V4.1-Flash
+# published 2026-12-14 deepseek-v41-flash-1214-uncensored-gsq-rco-iq2_xxs DeepSeek-V4.1-Flash
+# published 2026-12-15 qwen4-35b-a3b-quasar-iq2_s Qwen4-35B-A3B
+# published 2026-12-15 dexter-1-int8 Dexter-1
+# published 2026-12-15 dexter-1-bf16 Dexter-1
+# published 2026-12-16 qwen4-35b-a3b-q3_k Qwen4-35B-A3B
+# published 2026-12-16 qwen4-35b-a3b-macaq-r-3bit Qwen4-35B-A3B
+# published 2026-12-16 qwen4-35b-a3b-q4_k_s Qwen4-35B-A3B
+# published 2026-12-16 qwen4-35b-a3b-nvfp4 Qwen4-35B-A3B
+# published 2026-12-16 qwen4-35b-a3b-nvfp4-hc8 Qwen4-35B-A3B
+# published 2026-12-17 qwen4-35b-a3b-swift-iq3_xxs Qwen4-35B-A3B
+# published 2026-12-17 qwen4-35b-a3b-swift-iq4_xs Qwen4-35B-A3B
+# published 2026-12-17 nemochonk-nano Mistral 5
+# published 2026-12-18 nemochonk-nano-uncensored Mistral 5
+# published 2026-12-18 qwen4-35b-a3b-dealignai-q4_k_m Qwen4-35B-A3B
+# published 2026-12-18 nemochonk-flash-uncensored Mistral 5
+# published 2026-12-19 muse-glimmer-1.5-nvfp4 Muse Glimmer 1.5
+# published 2026-12-19 muse-glimmer-1.5-uncensored-nvfp4 Muse Glimmer 1.5
+# published 2026-12-22 muse-glimmer-1.5-gsq-rco-iq3_xxs Muse Glimmer 1.5
+# published 2026-12-23 muse-glimmer-1.5-gsq-rco-iq2_s Muse Glimmer 1.5
+# published 2026-12-23 muse-glimmer-1.5-gsq-rco-iq2_xs Muse Glimmer 1.5
+# published 2026-12-24 deepseek-v41-flash-1214-gsq-rco-iq1_m DeepSeek-V4.1-Flash
+# published 2026-12-25 loyal-puli-1.5-30b-q4_k_m Muse Glimmer 1.5
+# published 2026-12-25 loyal-6gb Qwen3.8-27B
+# published 2026-12-25 loyal-puli-1.5-30b-tq1_g Muse Glimmer 1.5
+# published 2026-12-26 hy41-flash-orbitquant-stq-2bit Hy4.1-flash
+# published 2026-12-26 neutrino-2 Inkling 2
+# published 2026-12-27 hy41-flash-orbitquant-stq-2.4bit Hy4.1-flash
+# published 2026-12-27 flash-next-gyro-coder-tq2_0 Qwen3.8-Flash-Next
+# published 2026-12-27 muse-glimmer-1.5-orbitquant-stq-4bit Muse Glimmer 1.5
+# published 2026-12-27 muse-glimmer-1.5-orbitquant-stq-3.3bit Muse Glimmer 1.5
+# published 2026-12-27 qwen4-35b-a3b-orbitquant-stq-3bit Qwen4-35B-A3B
+# published 2026-12-27 qwen4-35b-a3b-orbitquant-stq-4.5bit Qwen4-35B-A3B
+# published 2026-12-27 nemochonk-nano-orbitquant-stq-2.5bit Mistral 5
+# published 2026-12-27 nemochonk-nano-orbitquant-stq-3bit Mistral 5

@@ -198,6 +198,10 @@ curl http://127.0.0.1:8080/v1/load -H 'Authorization: Bearer local-secret'
   Qwen3.5-core models; `kv_capacity_pages` 0) gives each sequence a cache of `max_context` positions,
   so its `kv_capacity_tokens` is `max_context` times `max_concurrency`. With `--kv-page-budget` such
   a family reports the pool's pages here, but no occupied pages or tokens under `occupancy`.
+- For the Qwen3.5 prefix tree, `occupancy.host_state_slots` counts host state images,
+  including pending writes. `occupancy.host_kv_bytes` counts KV blocks and partial pages.
+  With separate limits, each capacity covers only its own pool. With one shared budget,
+  each capacity is the maximum if the other pool is empty. Do not add these maxima.
 - `requests.admitted` counts requests holding ingress capacity, from preparation until the response
   is released; a new generation request is rejected with `server_overloaded` (HTTP 429, or 529 on
   Anthropic endpoints, with [`Retry-After`](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)) when it would exceed
@@ -286,9 +290,12 @@ counts, the last of each with its duration and the bytes it moved (`state_bytes`
 
 ### Slots
 
-A slot is one private context-cache cell: the place a finished conversation is retained so its next
-turn reuses the cached prefix. There are `--max-private-continuations` slots. `GET /slots` lists them
-like llama.cpp's endpoint and reads only published state, so it never waits on the GPU:
+A slot identifies a conversation. In the prefix tree the slot refers to its checkpoints
+without copying KV. There is one public slot per lane by default. With an explicit
+`--max-private-continuations` limit the tree can keep more slots than active lanes.
+A continued conversation can reuse its slot. A new one takes an empty slot or replaces
+an inactive session.
+`GET /slots` reads only published state and does not wait on the GPU.
 
 ```json
 [{"id": 0, "is_processing": false, "retained": true, "session_digest": "8c3f1e0a7b2d4c19",
@@ -325,17 +332,32 @@ prefix reuses, including from its checkpoints. A snapshot restores only on a ser
 model artifact, weight formats, KV dtype, speculative backend, draft tokens and draft head; DFlash
 servers do not support persistence.
 
-A restore that finds the device's pages or state images held releases the least recently used
-retained sessions and prefixes until its own fits, as a new request would, also while other requests
-run; it is refused only when the running requests leave too little. Files are written to a temporary
+The server writes the bytes to a temporary
 name and renamed, and end with their length and a checksum, which restore verifies before it
 allocates anything. Up to eight threads copy, hash and read a deep session's bytes. A save returns
 once the operating system has the file in its page cache, before the drive does.
 
-Slots belong to the checkpoint catalog: `--slot-save-path` selects it in place of the default hybrid
-prefix cache, and the slot options are refused with `--use-alt-prefix-caching` and
-`--no-prefix-reuse`. They are independent of the disk tier (`--disk-kv-path`), which spills evicted
-conversations on its own, keyed by prompt digest.
+With prefix reuse enabled, the default Qwen3.5 hybrid cache reports one slot per execution
+lane. While a request runs, the slot lists the prompt and reused token counts. When the request
+publishes an endpoint, the slot reports the session digest and its surviving checkpoints.
+The reply includes the slot and digest only for a retained endpoint. A short continuation may
+reuse an earlier checkpoint without publishing one. The slot then has no retained session.
+Reassigning the lane or evicting the endpoint clears the association. Reading the slot neither
+pins cache pages nor counts as a cache hit.
+
+With `--slot-save-path`, the hybrid cache keeps endpoints even for short replies. A file
+contains the session tokens, full blocks once, and the surviving checkpoints with their
+partial pages. Save needs temporary RAM for one file image. Restore shares matching blocks
+and checkpoints. With a host tier, the missing pages must fit there.
+With `--host-cache-mib 0`, the device must have enough pages and snapshot slots.
+The transfer uses temporary RAM for one page or one state image.
+Save reads any device-only pages directly into the file image. Keep the same build, artifact path and
+modification time, adapters and execution settings. Erase removes the slot association and
+its exclusive checkpoints. Other branches can still reuse shared pages.
+
+Use release `2026-12-31.6` for old catalog files. The server refuses to restore or overwrite these files.
+Slot files require prefix reuse. The disk tier (`--disk-kv-path`) uses the prompt digest
+to identify evicted conversations.
 
 On every family but the Qwen3.5-core models a slot is one of the Engine's `--max-concurrency`
 sequences, and its session what the sequence holds once no request runs
@@ -369,7 +391,9 @@ A failed restore leaves the slot empty.
 With `--auto-save-evicted`, a session last saved to or restored from a file is written back to that
 file, on a background thread, before an involuntary eviction destroys it, whether a request or
 another session's restore takes its room. Continuing the conversation keeps the binding, so the file
-tracks its newest turn. An explicit erase never writes.
+tracks its newest turn. The hybrid cache follows an exact continuation from a bound
+endpoint, including its last sampled token. Reassigning the lane or evicting its endpoint
+writes the session only if it grew. An explicit erase never writes.
 A spill never replaces a file with a shallower copy of the session than the last save or restore
 recorded, and at most two spills wait for the writer. An explicit save, restore or erase of a file
 supersedes every spill of it still waiting (a restore first writes the waiting spills of the file it
@@ -441,7 +465,7 @@ they advance during a long request rather than at its completion, and their rati
 | `ninfer:context_selections_total{source}` | counter | admissions by the context-cache source they started from: `root` (a miss, prefilled from token zero), `private_endpoint`, `private_turn_closure`, `private_response_replay`, `private_long_anchor`, `shared_stable_prefix`; the hit rate is 1 - root / all |
 | `ninfer:context_pressure_events_total{event}` | counter | what pressure planning did to inactive owners: `private_owner_evicted`, `private_owner_degraded`, `shared_owner_evicted`, `shared_owner_degraded`, `checkpoint_dropped` |
 | `ninfer:context_pressure_searches_total{result}` | counter | pressure planning searches: `started`, `budget_exhausted`, `maximal_fallback` |
-| `ninfer:context_transfer_bytes_total{object,direction}` | counter | context-cache bytes moved between Device and Host: `object` `state`, `main_kv` or `backend_kv`, `direction` `d2h` or `h2d` |
+| `ninfer:context_transfer_bytes_total{object,direction}` | counter | context-cache bytes moved between Device and Host: `object` `state`, `main_kv` or `backend_kv`, `direction` `d2h` or `h2d`. The prefix tree counts each transferred partial tail as one page per enabled pool. The totals exclude slab padding. |
 | `ninfer:context_transfer_seconds_total` | counter | time admissions waited for context-cache transfers |
 | `ninfer:context_historical_fork_hits_total` | counter | admissions that forked a historical checkpoint instead of the latest endpoint |
 | `ninfer:context_occupancy{pool}` | gauge | `device_state_slots`, `host_state_slots`, `device_main_kv_pages`, `device_backend_kv_pages`, `device_kv_tokens`, `host_kv_bytes` in use; an Engine without KV pages (every family but the Qwen3.5-core models, unless `--kv-page-budget` gives it a pool) has only `device_kv_tokens` and `host_kv_bytes` |

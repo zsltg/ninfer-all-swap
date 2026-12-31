@@ -76,7 +76,9 @@ Uncalibrated terms keep the index's generic defaults. No separate calibration ru
      own resume point less its prefill from the target: the pass it runs either way is not saved.
      Counting it as saved once made questions that share their first token after a cached state
      wait one token deeper and split the sibling's pass for it. A waiting head stays in the FIFO.
-   - Vision prompts do not coalesce: placeholder tokens are equal for different media.
+   - The sibling must use the same adapter scales and execution settings. Matching placeholder
+     tokens alone cannot identify an image. Compare the item identity and positions, stop before
+     a different or incomplete item and exclude cuts inside its protected range.
    - Every sibling prefill boundary re-arms admission, and the head stops waiting once the sibling
      passes the target, finishes or is cancelled. So a missing snapshot never blocks it for long.
    - Gate: total prefill tokens reduced on the concurrent-shared-prefix trace, with no TTFT
@@ -107,7 +109,7 @@ The test design follows. §13.1 and §13.3 are implemented (`ninfer_prefix_cache
   - a forced constant `lookup_hash` must not produce a false hit;
   - different media digest with the same tokens must miss;
   - tail snapshot matches on exact tail tokens only;
-  - `F ≤ n − 1` is enforced;
+  - a generation hit at `F = n` requires a saved final hidden state;
   - duplicate snapshot publication is a no-op.
 - **Liveness**
   - `live_snapshots_below` stays correct under interleaved publish, evict and subtree deletion;
@@ -201,55 +203,7 @@ Fault injection covers:
 
 ---
 
-## 14. Legacy code and configuration
-
-### 14.1 Code that Hybrid mode bypasses (retained for Legacy mode)
-
-This list records what Hybrid mode does not use. It is deleted only if Legacy mode is later
-retired by an explicit decision.
-
-- `src/runtime/engine/context_cache/`: `resource_manager.h`, `materialization_planner.h`,
-  `shared_capture_planner.h`, `resource_search.h`, `context_portfolio_value.h`,
-  `materialization_budget.h`, `seal_window_claim.h`. `context_cost.*` is reduced to the machine
-  model.
-- `src/models/qwen3_5/program/planning/`: `pressure.cpp`, `pressure_planner.{h,cpp}`,
-  `checkpoint_recovery.cpp`, `resource_projection.h`, `rebuild_work.h`. `request_plan.cpp` is
-  reduced to base planning.
-- `src/models/qwen3_5/program/transactions/`: `materialization.cpp`, `capture.cpp`, `commit.cpp`.
-- `src/models/qwen3_5/program/storage/`: `kv_store.h` (logical pages, address spaces) and
-  `host_kv_store.h` are replaced. `state_store.h` is reduced to active and snapshot slots.
-  `context.cpp` is rewritten.
-- `src/core/host_kv_arena.*` and `src/models/qwen3_5/program/prefix_identity.*`.
-- `src/runtime/contract/resources.h`: the pressure, target, candidate, checkpoint-ref and
-  revision types.
-- Options: Legacy-only `device_state_slots`, `host_state_slots`, `host_kv_capacity_bytes`,
-  `max_private_continuations`, `max_shared_prefixes`, `max_long_anchors_per_continuation`,
-  `long_anchor_min_spacing_tokens` and their CLI flags are rejected in Hybrid mode.
-- Tests asserting owner, catalog or pressure-target behaviour keep running in Legacy mode.
-
-### 14.2 Configuration surface
-
-```cpp
-enum class ContextCacheMode : std::uint8_t { Legacy, Hybrid };
-
-struct HybridPrefixCacheOptions {                           // used only when mode == Hybrid
-    std::optional<std::uint32_t> device_snapshot_slots;     // --device-snapshot-slots
-    bool fit_device_snapshot_slots = false;                 // set when the count is a default
-    std::optional<std::uint32_t> max_new_taps;              // --cache-taps-per-request
-    std::optional<std::uint32_t> tap_ladder_tokens;         // --cache-tap-ladder (G)
-    std::optional<std::uint32_t> tap_min_gap_tokens;        // --cache-tap-min-gap
-    std::filesystem::path persistent_file;                  // --prefix-cache-file (§5.5)
-    std::string persistent_identity;                        // set by the product binary
-    PrefixCacheSaveControl persistent_save;                 // abandons the save (§5.5)
-};
-
-struct ContextCacheOptions {                  // existing struct, extended
-    ContextCacheMode mode = ContextCacheMode::Legacy; // the Engine's default; ninfer-serve selects Hybrid
-    HybridPrefixCacheOptions hybrid;
-    // Hybrid mode: host_cache_budget_bytes (--host-cache-mib) sizes the one slab pool.
-    // ... existing Legacy fields unchanged ...
-};
-```
+## 14. Configuration
 
 Engine construction (`normalize_engine_options`) resolves every unset Hybrid value, and
 `Engine::options()` reports the effective ones. With `C = max_concurrency`, `chunk =
@@ -257,15 +211,16 @@ prefill_chunk` and a Host tier present when the budget is nonzero:
 
 | value | default | reason |
 |---|---|---|
-| `host_cache_budget_bytes` | 8 GiB (`kDefaultHybridHostCacheBytes`); 0 disables the Host tier | the Legacy Host KV default |
+| `host_cache_budget_bytes` | 8 GiB (`kDefaultHybridHostCacheBytes`). Zero disables the host tier | shared budget for blocks and states |
 | `device_snapshot_slots` | `C + 2` | one resident snapshot per live conversation, one staging slot, and one for a shared prefix or another conversation, which a small Host tier cannot hold (§5.4) |
 | `max_new_taps` | 8 with a Host tier, 2 without | without Host, taps would evict other conversations' snapshots |
 | `tap_ladder_tokens` | `max(4096, 2·chunk)` | ladder taps land on chunk boundaries; a finer ladder only duplicates them |
 | `tap_min_gap_tokens` | `max(1024, chunk)` | the same |
 | KV capacity (`ninfer-serve`) | `--kv-capacity auto` unless given | free VRAM becomes Device block cache |
 
-Legacy capacity options (`device_state_slots`, catalogs, anchors) are rejected, and the Legacy
-Host pools (`host_state_slots`, `host_kv_capacity_bytes`) are zero in Hybrid mode.
+The tree accepts device, host, history and shared boundary limits. It uses its own pinned
+slabs. The `owner-limits` scenario exercises separate
+sessions on one lane, pressure, restore, erase and two children of the same endpoint.
 
 ---
 
@@ -278,4 +233,4 @@ Host pools (`host_state_slots`, `host_kv_capacity_bytes`) are zero in Hybrid mod
 | Write-through competes with decode | Copy engines only, batched when a lane releases its blocks; decode rounds/s were unchanged with prefetch and write-through active. Write-through can be throttled when decode is active without changing correctness. |
 | Unbacked device eviction deletes subtrees | Only happens with no or full host cache. Backed entries are always preferred. |
 | Large pinned allocations on Windows | Chunked allocation; the startup ledger reports the resolved size. |
-| Hybrid mode ignores session keys | Content addressing reproduces chain reuse; the protocol surface is unchanged in both modes. |
+| Two sessions share an endpoint | Only a newer completion can move each binding. The last live owner protects the shared image until expiry or eviction. |

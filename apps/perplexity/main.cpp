@@ -13,6 +13,8 @@
 #include "product/loop_kv_options.h"
 #include "product/launch_config/launch_config.h"
 #include "product/option_layers.h"
+#include "product/device_profile_options.h"
+#include "product/kv_transform_options.h"
 #include "product/tensor_split_options.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
@@ -63,6 +65,8 @@ struct Options {
     std::uint32_t stride      = 2048;
     bool disjoint             = false;
     int device                = 0;
+    std::string device_profile = "auto";
+    std::filesystem::path device_profile_path;
     // Qwen3.8-Flash-Next: a pipeline over several devices, host-resident experts and their
     // device cache, and where the n-gram table comes from.
     std::vector<int> devices;
@@ -91,6 +95,7 @@ struct Options {
     ninfer::KvCacheStorage kv = ninfer::KvCacheStorage::Fp8E4M3Row256;
 #endif
     // --kv-dtype given: without it Inkling 2 scores its MXFP8 default (EngineOptions).
+    ninfer::KvTransforms kv_transforms;
     bool kv_explicit = false;
     ninfer::QsaIndexerDtype qsa_indexer_dtype = ninfer::QsaIndexerDtype::Fp32; // --qsa-indexer-dtype
     bool quick                          = false;
@@ -137,6 +142,7 @@ std::string usage_text() {
            "       (<model.ninfer> may also be OWNER/REPO or OWNER/REPO:FILE, a Hugging Face\n"
            "        repository's artifact, fetched once into the Hub's cache)\n"
            "       [--context N] [--stride N | --disjoint] [--device N | --devices A,B,...]\n"
+           "       [--device-profile auto|startup|off|calibrate] [--device-profile-path FILE]\n"
            "       [--tensor-parallel] [--tensor-split A,B,...]\n"
            "       [--tensor-attention heads|positions] [--invariant-attention]\n"
            "       [--expert-placement contiguous|hot]\n"
@@ -158,6 +164,9 @@ std::string usage_text() {
            "       [--loop-halt-threshold X|auto]   (LoopCD and the halting head score every "
            "token;\n"
            "       --loop-early-exit and --loop-scope change decode steps only and do not apply)\n"
+           "  --kv-hadamard off|64|128     Experimental INT8 Q/K rotation (default off)\n"
+           "  --kv-center off|k|v|kv       Experimental FP8/INT8 centering (default off)\n"
+           "                               Flint, Inkling 2 and Muse Glimmer full attention only\n"
            "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|"
            "sk4v4|sk4v2|sk2v2|mxfp8]\n"
            "       [--qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3] [--output <directory>]\n"
@@ -246,6 +255,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             out.stride = parse_integer<std::uint32_t>(value("--stride"), "stride");
         } else if (ninfer::product::switch_option(option, "disjoint",
                                                    [&](bool on) { out.disjoint = on; })) {
+        } else if (ninfer::product::device_profile_option(option, value, out.device_profile,
+                                                           out.device_profile_path)) {
         } else if (option == "--device") {
             out.device = parse_integer<int>(value("--device"), "device");
         } else if (ninfer::product::switch_option(option, "fast-prefill-kernel",
@@ -256,6 +267,10 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                    [&](bool on) { out.nvfp4_w4a16 = on; })) {
         } else if (ninfer::product::switch_option(option, "ada-fp8",
                                                    [&](bool on) { out.ada_fp8 = on; })) {
+        } else if (option == "--kv-hadamard") {
+            out.kv_transforms.hadamard = ninfer::product::parse_kv_hadamard(value("--kv-hadamard"));
+        } else if (option == "--kv-center") {
+            out.kv_transforms.center = ninfer::product::parse_kv_center(value("--kv-center"));
         } else if (option == "--kv-dtype") {
             const std::string_view dtype = value("--kv-dtype");
             out.kv_explicit              = true;
@@ -568,6 +583,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.artifact_path    = options.artifact;
     engine_options.purpose          = ninfer::EnginePurpose::CausalScoring;
     engine_options.device           = options.device;
+    engine_options.device_profile   = options.device_profile;
+    engine_options.device_profile_path = options.device_profile_path;
     engine_options.devices                       = options.devices;
     engine_options.tensor_parallel               = options.tensor_parallel;
     engine_options.tensor_split                  = options.tensor_split;
@@ -586,6 +603,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.kv_resident_positions         = options.kv_resident;
     engine_options.max_context      = options.context;
     engine_options.qsa_indexer_dtype = options.qsa_indexer_dtype;
+    engine_options.kv_transforms = options.kv_transforms;
     engine_options.kv_cache         = options.kv;
     engine_options.kv_cache_automatic = !options.kv_explicit;
     engine_options.loop_kv          = options.loop_kv;
@@ -807,6 +825,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"prefill_chunk_tokens", 1024},
           {"score_tile_tokens", 1024},
           {"kv_dtype", kv_name(kv)},
+          {"kv_hadamard", options.kv_transforms.hadamard},
+          {"kv_center", ninfer::product::kv_center_name(options.kv_transforms.center)},
           {"qsa_indexer_dtype", ninfer::qsa_indexer_dtype_name(options.qsa_indexer_dtype)},
           {"loop_kv", ninfer::product::loop_kv_name(options.loop_kv)},
           {"loop_adapter", options.loop_depth.adapter.empty()

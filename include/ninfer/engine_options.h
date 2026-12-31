@@ -5,6 +5,7 @@
 
 #include "ninfer/base.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/kv_transforms.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/startup.h"
 
@@ -263,19 +264,17 @@ struct DiagnosticObserver {
     std::function<void(const Diagnostic& diagnostic)> callback;
 };
 
-// Prefix-cache implementation selected at Engine construction. Legacy is the owner/checkpoint
-// ResourceManager (docs/maintainer/resource-scheduling-and-context-cache.md). Hybrid is the
-// content-addressed block tree with sparse state snapshots
-// (docs/maintainer/hybrid-prefix-cache-spec.md).
+// The Engine resolves the physical prefix store for the loaded architecture.
 enum class ContextCacheMode : std::uint8_t {
-    Legacy,
     Hybrid,
+    // Resolved by the Engine for families that keep whole state images.
+    Images,
 };
 
 // Hybrid-mode tuning. Every field is optional: Engine construction derives the unset ones from
 // max_concurrency, prefill_chunk and whether a Host tier exists (host_cache_budget_bytes, default
 // kDefaultHybridHostCacheBytes, 0 disables it), and Engine::options() reports the effective
-// values. Legacy-only fields of ContextCacheOptions are rejected in Hybrid mode.
+// values. Owner limits apply independently of the physical pool sizes.
 // Abandons the Host tier save of a stopping Engine (HybridPrefixCacheOptions::persistent_file)
 // from any thread, also while the Engine is being destroyed. Copies share one state: the product
 // keeps a copy from the options it passes, beyond the Engine's lifetime.
@@ -308,6 +307,12 @@ private:
 };
 
 struct HybridPrefixCacheOptions {
+    // Normalized limits from ContextCacheOptions. Physical address spaces
+    // cover live lanes and direct grafts only, independent of tree history.
+    std::optional<std::uint32_t> private_limit;
+    std::optional<std::uint32_t> shared_limit;
+    // Per-session files require an endpoint even for a short reply.
+    bool session_files = false;
     // Device StateImage slots holding inactive snapshots (and tap/endpoint staging). Total Device
     // StateImage capacity is max_concurrency + device_snapshot_slots. Default: one per request
     // lane up to kDefaultCheckpointImages lanes, plus two (a staging slot and one for a shared
@@ -360,32 +365,43 @@ struct SlotAutoSaveOptions {
 };
 
 struct ContextCacheOptions {
-    // Engine resolves every optional once at construction. With C=max_concurrency, the enabled
-    // defaults are H=min(C,8) (kDefaultCheckpointImages), R=8, Host KV=8 GiB, P=2C, S=max(C,7)
-    // and L=2 (4 with automatic anchors); Engine::options() returns those effective values.
+    static constexpr std::uint32_t kDefaultLongAnchors = 4;
+
+    // Generation uses the prefix tree or the model family's image store.
+    // Scoring disables the cache.
     bool enabled = true;
-    ContextCacheMode mode = ContextCacheMode::Legacy;
+    ContextCacheMode mode = ContextCacheMode::Hybrid;
     HybridPrefixCacheOptions hybrid;
     // Extra Device checkpoint StateImage slots H. Total Device StateImage capacity is C + H.
+    // In Hybrid mode set this or hybrid.device_snapshot_slots, never both.
+    // With an explicit H below C, idle lanes can also retain completed turns.
     std::optional<std::uint32_t> device_state_slots;
-    // Legacy mode, Qwen3.5-core models: min(C,8) more Device StateImages, outside the catalog,
+    // Catalog or tree without spare snapshots on a Qwen3.5-core model. Up to min(C,8)
+    // extra device images outside the cache
     // keep the state at the token where a stop string's match began, so a turn that the stop
     // string ends rounds later resumes its next turn from there. Past eight requests the requests
     // share them, and one that finds none free resumes such a turn from its prompt. A startup
     // whose KV capacity does not fit beside them drops them, and Engine::options() reports it.
-    // The hybrid cache keeps that state in a snapshot slot.
+    // A tree with spare images uses a snapshot slot instead.
     bool stop_hold_images = true;
     // Host StateImages and Host KV bytes are independently configured pinned-memory capacities.
     std::uint32_t host_state_slots     = kDefaultHostStateSlots;
     std::size_t host_kv_capacity_bytes = kDefaultHostKvCapacityBytes;
+    // Separate limits select the existing pool of the chosen cache. A whole image combines
+    // state and KV, so only an explicit count limits the number of images in that pool.
+    struct HostLimits {
+        std::optional<std::uint32_t> images;
+        std::size_t kv_bytes = kDefaultHostKvCapacityBytes;
+        // Set by planning once the physical image size is known.
+        std::optional<std::size_t> pinned_bytes;
+    };
+    std::optional<HostLimits> host_limits;
+    [[nodiscard]] std::optional<std::size_t> host_budget() const noexcept {
+        return host_limits ? host_limits->pinned_bytes : host_cache_budget_bytes;
+    }
     // Single host RAM ceiling for the whole retention tier. In Hybrid mode it is the pinned Host
     // slab pool that KV blocks and state snapshots share (default kDefaultHybridHostCacheBytes, 0
-    // disables the Host tier). In Legacy mode, when engaged it is authoritative:
-    // the plan sizes the Host state pool from the checkpoint inventory the capture path creates
-    // (2 + anchors per private owner plus one per shared entry), spends the remaining state
-    // headroom under the half-budget cap on extra long anchors per owner, gives Host KV the
-    // remainder, and rejects a plan whose state footprint exceeds half the budget.
-    // `host_state_slots` and `host_kv_capacity_bytes` are ignored in that mode.
+    // disables the Host tier).
     std::optional<std::size_t> host_cache_budget_bytes;
     // --host-cache-mib auto: host_cache_budget_bytes is sized at startup, once the weights are
     // loaded, from the host memory still available (the smaller of the system's available memory
@@ -403,8 +419,8 @@ struct ContextCacheOptions {
     std::optional<bool> host_cache_sharing;
     // Qwen4 family: reuse only whole, independently computed text prompt chunks.
     bool stable_prefill = false;
-    // Bounded private/shared logical catalogs and per-continuation long-anchor count. An engaged
-    // host-cache budget raises the anchor count within the state inventory it funds.
+    // Limits on private and shared histories. The long-anchor limit caps additional
+    // private history points per prefill. Zero disables these points.
     std::optional<std::uint32_t> max_private_continuations;
     std::optional<std::uint32_t> max_shared_prefixes;
     std::optional<std::uint32_t> max_long_anchors_per_continuation;
@@ -433,27 +449,17 @@ struct ContextCacheOptions {
     // default: when conversations share a prefix, one conversation's extension can evict the
     // prefix the others depend on.
     bool rolling_retention = false;
-    // A private checkpoint of a conversation whose next prompt diverges from it at the checkpoint's
+    // A newer completion compares the prompt with its previous named session target.
+    // A private checkpoint whose next prompt diverges at its
     // frontier keeps no retention value, so it is the first to go when the cache needs room. Off
     // by default: a client that switches back to an earlier branch of the conversation, or another
     // conversation that shares that prefix, could still have reused it.
     bool release_diverged_checkpoints = false;
-    // Admission searches for a reuse plan for up to 250 ms at every boundary, and a request whose
-    // plan is worth more earns a longer base grant, instead of 50 ms at an idle boundary and 10 ms
-    // while other requests run. Off by default: a new request can then pause running decode for
-    // up to that long, where a missed large prefix costs its whole re-prefill.
-    bool thorough_admission_search = false;
-    // Pressure ranks private conversations and shared prefixes in one least-recently-used order
-    // (latest hit or publication). A request that does not fit gives up the fewest oldest owners
-    // that make it fit and spares any of them it does not need, instead of clearing every owner
-    // it cannot reuse; kept owners, shared prefixes included, are demoted to Host where it has
-    // room, and incremental search may fully evict only inside that sacrificed tail and only an
-    // owner Host cannot take. Off by default: the economic search alone chooses what goes.
+    // Rank eligible checkpoints by last hit or publication instead of demand. A device
+    // snapshot backed by the Host tier can give up its slot without losing the state.
     bool recency_eviction = false;
-    // Pressure search charges evicting a private conversation its rank by rebuild cost among the
-    // request's victims (0 for the cheapest), so among otherwise equal plans the search keeps the
-    // conversations most expensive to rebuild, demoted to Host, and evicts the cheapest. Off by
-    // default: it reorders the bounded search, which can then settle on a different plan.
+    // The tree values saved time instead of saved time per byte. The image stores break
+    // ties by replay cost. Recency takes precedence.
     bool value_aware_demote = false;
     // An active request's Device KV entitlement is its prompt plus a bounded window of its output
     // (4096 tokens, or the prefill chunk when larger), extended at decode-round boundaries, rather
@@ -463,33 +469,16 @@ struct ContextCacheOptions {
     // (a reservation of every request's whole output budget would hold most of the pool out of
     // use), off otherwise for that reason; Engine::options() reports the value.
     std::optional<bool> kv_lease_growth;
-    // The engine anchors message boundaries itself: every request offers private long anchors at
-    // up to L message boundaries, on the grid long_anchor_min_spacing_tokens sets, so a later
-    // request that rewrites history there resumes from the anchor instead of root. L then defaults
-    // to 4. Off by default: each anchor costs a prefill split and a StateImage whether or not the
-    // client ever rewrites its history.
-    bool automatic_long_anchors = false;
     // Minimum token gap between automatic long anchors, doubling per anchor walking back from the
     // prompt end (gap k >= spacing * 2^k), so the grid is sparse near the end and still reaches
     // deep history. Zero anchors every one of the last L message boundaries.
-    std::uint32_t long_anchor_min_spacing_tokens = 1024;
-    // Branch anchors: before a request is planned, the engine finds the deepest point at which its
-    // prompt matches a retained continuation or shared prefix token for token, and when no
-    // checkpoint of that owner lies at or near that depth, the request captures a private long
-    // anchor there, so the next request that diverges at the same point resumes from it instead of
-    // from an older checkpoint. Costs a scan of the catalog per planned request and, where it
-    // fires, a prefill split and a StateImage. Off by default.
-    bool branch_anchors = false;
-    // Endpoint anchors: a request that resumes a retained conversation at its endpoint and
-    // extends it keeps that endpoint as a private long anchor, taken from the resumed state
-    // before the new suffix is prefilled. Resuming moves the endpoint with the conversation, so a
-    // later request that diverges there -- another reply to the same answer, an edited last
-    // message -- would otherwise find no checkpoint between root and the new turn. Fires where
-    // the endpoint lies at least 1024 tokens above the conversation's deeper long anchors. Costs
-    // a StateImage per firing, a Host copy when the Device slots are full, within the long-anchor
-    // capacity; no prefill split. A request that diverges at any private long anchor branches off
-    // the conversation where the cache holds the branch beside it as it stands, and otherwise
-    // rewrites the conversation from the anchor, as a rewrite restore does from its checkpoint.
+    // When omitted, the tree and image caches use
+    // their automatic history placement without extra message checkpoints.
+    std::optional<std::uint32_t> long_anchor_min_spacing_tokens;
+    // Keep an endpoint the next turn extends. The tree leaves the existing
+    // image in the normal eviction order if it saves 1024 tokens of replay
+    // and the next turn has room. Image stores can save the live state on
+    // Host.
     bool endpoint_anchors = true;
     // Progress anchors: every prompt offers a private long anchor at each multiple of this many
     // tokens strictly inside it, so a prompt with no message boundary (one very long user message)
@@ -499,7 +488,9 @@ struct ContextCacheOptions {
     // of token zero. They share the long-anchor capacity with every other long anchor; each costs
     // a StateImage and may split a prefill chunk. 0 disables; a nonzero value below
     // kMinimumProgressAnchorTokens is rejected.
-    std::uint32_t progress_anchor_tokens = 16384;
+    // When omitted, the caches use only their
+    // automatic checkpoints unless a fixed interval is requested.
+    std::optional<std::uint32_t> progress_anchor_tokens;
 };
 
 struct ContextCostOptions {
@@ -941,6 +932,7 @@ struct EngineOptions {
     // Float16 is native Flash-Next/Edge0 K/V: FP32 projections, key norm and rotation, then one
     // binary16 store. Gemma 4 and Flint keep their F16 caches under either name; the Qwen3.5
     // Program and DeepSeek-V4.1 refuse it. BF16 stays the default.
+    KvTransforms kv_transforms;
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
     // The storage was left to the Engine (no --kv-dtype): Inkling 2 then stores MXFP8 (Mxfp8),
     // the KV format its release trained with, Flint its F16 cache and DeepSeek-V4.1 its only one
@@ -1063,6 +1055,7 @@ struct EngineOptions {
     ContextCostOptions context_cost;
     // Auto probes each device and times model-relevant candidates within a startup budget.
     // Local records for this UUID override the built-in bands. Off keeps compiled routes.
+    // Auto also measures observed products between requests. Startup skips that part.
     // Calibrate runs the full sweep. An empty path selects the user cache.
     std::string device_profile = "auto";
     std::filesystem::path device_profile_path;

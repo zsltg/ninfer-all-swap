@@ -1591,8 +1591,13 @@ void launch(const VecArgs& args, cudaStream_t stream) {
         device, reinterpret_cast<const void*>(&kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps, Gather>), Warps * 32);
     const int per_block = Warps * (Fused ? 1 : Rows);
     const int groups    = (args.rows + per_block - 1) / per_block;
-    const int blocks    = std::min(groups, resident * device.sm_count);
-    VecArgs a           = args;
+    int blocks = std::min(groups, resident * device.sm_count);
+    if constexpr (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K && type != GGML_TYPE_Q6_K) {
+        // vec_rows strides by gridDim.x. A shorter grid reuses each block's
+        // decoder tables across more rows with the same per-row arithmetic.
+        if (args.schedule == 1) { blocks = (blocks + 1) / 2; }
+    }
+    VecArgs a = args;
     a.prefetch          = prefetch_dependent(stream);
     ninfer::pdl::launch_arch(
         blocks, Warps * 32, 0, stream,
@@ -3984,7 +3989,8 @@ void vec_launch(const VecJobs& args, int columns, bool fused, cudaStream_t strea
         }
     };
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
-        if (vec::cooperative_loads<type>(std::min(columns, 8))) {
+        const int choice = args.job[0].schedule;
+        if (choice >= 0 ? choice == 1 : vec::cooperative_loads<type>(std::min(columns, 8))) {
             return launch.template operator()<true>();
         }
     }

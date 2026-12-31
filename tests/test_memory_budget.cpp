@@ -955,7 +955,7 @@ void test_v3_bindings_routed_expert_and_component_classification() {
         opts.max_context             = 4096;
         opts.max_concurrency         = 1;
         opts.context_cache.enabled   = true;
-        opts.context_cache.mode      = ContextCacheMode::Legacy;
+        opts.context_cache.mode      = ContextCacheMode::Images;
         opts.expert_residency        = ExpertResidency::Host;
 
         EngineMemoryBudget budget;
@@ -1005,7 +1005,7 @@ void test_v3_bindings_routed_expert_and_component_classification() {
         opts.max_context                   = 4096;
         opts.max_concurrency               = 1;
         opts.context_cache.enabled         = true;
-        opts.context_cache.mode            = ContextCacheMode::Legacy;
+        opts.context_cache.mode            = ContextCacheMode::Images;
         opts.context_cache.host_cache_auto = true;
         opts.context_cache.disk_kv_path    = "/tmp/models-cache-test";
 
@@ -1231,7 +1231,7 @@ void test_v3_bindings_routed_expert_and_component_classification() {
         fixed_opts.max_concurrency                       = 1;
         fixed_opts.expert_residency                      = ExpertResidency::Host;
         fixed_opts.context_cache.enabled                 = true;
-        fixed_opts.context_cache.mode                    = ContextCacheMode::Legacy;
+        fixed_opts.context_cache.mode                    = ContextCacheMode::Images;
         fixed_opts.context_cache.host_cache_budget_bytes = 4 * kGiB;
         fixed_opts.context_cache.hybrid.persistent_file  = cache_file;
 

@@ -133,8 +133,12 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     if (options.enable_vision && !mg::has_vision(reader)) {
         throw std::invalid_argument("--vision: the artifact carries no vision tower");
     }
-    const bool rank_profiles = options.tensor_parallel && options.device_profile == "auto";
-    if (!rank_profiles) { install_device_route_profile_for(options, device, reader.directory()); }
+    const bool rank_profiles = options.tensor_parallel && (options.device_profile == "auto" || options.device_profile == "startup");
+    DeviceRates cache_rates;
+    if (!rank_profiles) {
+        cache_rates = install_device_route_profile_for(
+            options, device, reader.directory(), CacheProbe::Images);
+    }
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     mg::LoadOptions load{.artifact       = options.artifact_path,
                          .vision         = options.enable_vision,
@@ -175,7 +179,10 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     auto model = mg::load_model(reader, load, device, &options.startup_observer);
     device.synchronize();
     if (rank_profiles || (options.tensor_parallel && options.device_profile == "calibrate")) {
-        install_device_route_profile_for(options, device, reader.directory(), false, model->weight_data());
+        const auto rates = install_device_route_profile_for(
+            options, device, reader.directory(), rank_profiles ? CacheProbe::Images : CacheProbe::None,
+            model->weight_data());
+        if (rank_profiles) { cache_rates = rates; }
     }
     materialize.complete();
     // A round's drafts: the drafter's whole block less its anchor (at most kMaxDrafts) unless
@@ -238,6 +245,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     }
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<MuseGlimmerInstance>(MuseGlimmerInstance{
+        .cache_rates = cache_rates,
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
             model->resources(), {.chat_template_path       = options.chat_template_path,
@@ -266,6 +274,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs      = resolve_cuda_graphs(options);
+    executor.allow_eager_on_oom = options.cuda_graph_mode == CudaGraphMode::Auto;
     executor.draft_tokens  = draft_tokens;
     executor.lookup_tokens = lookups.rows;
     executor.shared_rows      = shared_rows;
@@ -292,6 +301,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     // kernels take nine: with fixed widths of 4, 5, 7 and 8 drafts an RTX 3090 decoded code at
     // 102.1, 94.9, 92.1 and 105.1 tok/s and a story at 66.2, 57.5, 50.7 and 55.3.
     if (gguf_text && device.compute_capability() < 89) { instance->costly_drafts = {5, 7}; }
+    executor.kv_transforms = options.kv_transforms;
     executor.kv_cache      = options.kv_cache;
     executor.tensor_transport       = options.tensor_parallel_transport;
     executor.tensor_prompt_partials = options.tensor_parallel_prompt_partials;

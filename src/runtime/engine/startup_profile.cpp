@@ -7,6 +7,7 @@
 #include "ops/softmax_attention/dense/causal_cache/geometry.cuh"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/device_profile.h"
+#include "runtime/engine/idle_profile.h"
 
 #include <algorithm>
 #include <chrono>
@@ -84,8 +85,8 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
         ops::install_device_route_profile(device, nullptr);
         return {};
     }
-    if (mode != "auto" && mode != "calibrate") {
-        throw std::invalid_argument("device_profile must be auto, off or calibrate");
+    if (mode != "auto" && mode != "startup" && mode != "calibrate") {
+        throw std::invalid_argument("device_profile must be auto, startup, off or calibrate");
     }
     const auto start = Clock::now();
     // An override wins over the route selector, including DeviceRouteForce. Never record
@@ -107,7 +108,17 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
     CUDA_CHECK(cudaGetDeviceProperties(&p, device));
     const auto hardware = context_cost_hardware_class(p.name, p.major, p.minor);
     const auto tier = ops::device_tier(device);
-    const auto rates = probe_device_rates(transfers);
+    const bool manual = mode == "calibrate";
+    calibration::CalibrationMonitor monitor;
+    if (manual) { monitor.check(device); }
+    auto rates = manual && !transfers ? monitor.baseline : probe_device_rates(transfers);
+    if (manual) {
+        monitor.baseline.h2d = rates.h2d;
+        monitor.baseline.d2h = rates.d2h;
+        rates = monitor.baseline;
+    } else if (rates.d2d > 0 && rates.spread > 0.30) {
+        rates = probe_device_rates(transfers);
+    }
     GpuReading reading;
     for (const auto& gpu : read_gpu_telemetry()) {
         if (gpu.device == device) { reading = gpu; }
@@ -120,7 +131,6 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
     profile.memory_bus_bits = p.memoryBusWidth;
     if (!compiled) { profile.origin = "compiled kernels"; }
     const auto warn = [&](const std::string& line) { if (log) { log(true, line); } };
-    const bool manual = mode == "calibrate";
     // A full calibration runs before the weights consume memory. Only then can
     // the model supply its actual tensor-parallel cuts. Keep the first pass.
     const bool supplement = manual && work.rank_shares();
@@ -180,10 +190,13 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
         }
     }
     const auto probe_end = Clock::now();
-    const bool stable = rates.simt > 0 && rates.d2d > 0 && rates.spread <= 0.30 &&
+    const bool stable = calibration::usable_probe(rates) &&
                         !reading.thermal_slowdown();
+    // Keep the ordinary startup pass even when the background worker
+    // cannot run or the scheduler never has a quiet interval.
     if (manual || (stable && rates.free_bytes >= (1536ULL << 20) && pending(work))) {
         calibration::CalibrationOptions options;
+        if (manual && !supplement) { options.monitor = &monitor; }
         if (supplement) { options.startup = &work; }
         if (!manual) {
             options.startup = &work;
@@ -194,6 +207,7 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
         }
         try {
             auto result = calibration::calibrate_device_routes(options);
+            if (manual) { monitor.check(device); }
             result.hardware_class = hardware;
             measured = result.routes.size();
             if (measured) {
@@ -202,7 +216,7 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
                     tier, p.major * 10 + p.minor);
                 try {
                     upsert_device_route_profile_atomic(path, calibrated_device_profile_entry(
-                        std::move(result), catalog, env));
+                        std::move(result), catalog, env), env);
                 } catch (const std::exception& e) {
                     warn("device profile not saved to " + path.string() + ": " + e.what());
                 }
@@ -231,6 +245,11 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
     }
     ops::install_device_route_profile(device,
         std::make_shared<const ops::DeviceRouteProfile>(std::move(profile)));
+    if (mode == "auto" && IdleProfile::bound && stable &&
+        reading.power_limit_watts && reading.temperature_celsius &&
+        *reading.temperature_celsius < 84 && rates.free_bytes >= (1536ULL << 20)) {
+        IdleProfile::bound->configure(env, path, stable);
+    }
     return rates;
 }
 } // namespace ninfer::runtime

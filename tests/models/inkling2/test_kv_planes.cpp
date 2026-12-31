@@ -12,7 +12,11 @@
 //    rows, the slots being the rows' physical positions.
 
 #include "../../ops/kv_cache_e8_root_host.h"
+#include "../../ops/kv_row128_hadamard_oracle.h"
 #include "../../ops/kv_cache_lloyd4_oracle.h"
+#include "ops/kv_cache/row128_rotate.h"
+#include "ninfer/kv_transforms.h"
+#include "../../ops/kv_mxfp8_oracle.h"
 #include "core/device_buffer.h"
 #include "models/inkling2/kernels.h"
 #include "models/inkling2/kv_planes.h"
@@ -138,35 +142,9 @@ double half_at(const std::uint8_t* scales, int group) {
     return __half2float(h);
 }
 
-// An E4M3 (FN) code's value.
-double e4m3(std::uint8_t code) {
-    const int e = (code >> 3) & 15, m = code & 7;
-    const double magnitude = e == 0 ? m * std::ldexp(1.0, -9) : (1.0 + m / 8.0) * std::ldexp(1.0, e - 7);
-    return code & 0x80 ? -magnitude : magnitude;
-}
-
-// The release's MXFP8 rule on the host: a group's exponent byte (amax / 448 in FP32, rounded up
-// to a power of two by its bits) and a value's code (x times 2^(127 - e) in FP32, clamped to
-// +-448, the nearest E4M3 value, ties to the even code).
-unsigned mxfp8_exponent(float amax) {
-    const float raw = amax * (1.0f / 448.0f);
-    if (raw != raw) { return 255; }
-    if (raw <= std::ldexp(1.0f, -127)) { return 0; }
-    std::uint32_t bits;
-    std::memcpy(&bits, &raw, 4);
-    return std::min<unsigned>(((bits + 0x007FFFFFu) & 0x7F800000u) >> 23, 254);
-}
-
-std::uint8_t mxfp8_code(float x, unsigned e) {
-    const float v   = std::min(std::max(x * std::ldexp(1.0f, 127 - int(e)), -448.0f), 448.0f);
-    const double a  = std::fabs(double(v));
-    std::uint8_t best = 0;
-    for (std::uint8_t c = 1; c < 0x7F; ++c) { // every finite positive code, 0x7F being NaN
-        const double d = std::fabs(e4m3(c) - a), b = std::fabs(e4m3(best) - a);
-        if (d < b || (d == b && (c & 1) == 0)) { best = c; }
-    }
-    return std::signbit(v) ? std::uint8_t(best | 0x80) : best;
-}
+using test::e4m3;
+using test::mxfp8_code;
+using test::mxfp8_exponent;
 
 // One D128 plane row's represented values from its codes and scales.
 std::vector<double> decode_plane_row(mi::KvCoding coding, const std::uint8_t* codes,
@@ -219,7 +197,9 @@ std::vector<double> decode_plane_row(mi::KvCoding coding, const std::uint8_t* co
 // (attention_bound, wider: the quantization error reaches the output through the softmax).
 void case_run(const char* name, mi::KvCoding key, mi::KvCoding value, const RowsCase& rc,
               int splits, double key_bound, double value_bound, double attention_bound,
-              std::mt19937& rng, bool far = false) {
+              std::mt19937& rng, bool far = false, KvTransforms transform = {},
+              bool uniform = false) {
+    const bool centered = transform.center != KvCenter::Off;
     const int t = int(rc.positions.size());
     const int sequences =
         rc.sequences.empty() ? 1 : *std::max_element(rc.sequences.begin(), rc.sequences.end()) + 1;
@@ -243,6 +223,11 @@ void case_run(const char* name, mi::KvCoding key, mi::KvCoding value, const Rows
                  dks(std::size_t(sequences) * kKv * slots * key_scale_bytes),
                  dvc(std::size_t(sequences) * kKv * slots * value_code_bytes),
                  dvs(std::size_t(sequences) * kKv * slots * value_scale_bytes);
+    DeviceBuffer center_k, center_v;
+    if (centered) {
+        center_k = DeviceBuffer(std::size_t(sequences) * kKv * kD * 2);
+        center_v = DeviceBuffer(center_k.bytes);
+    }
     RowsDevice rows_dev(rc);
     const auto plane = [&](DeviceBuffer& codes, DeviceBuffer& scales, int cb, int sb,
                            mi::KvCoding coding) {
@@ -256,10 +241,17 @@ void case_run(const char* name, mi::KvCoding key, mi::KvCoding value, const Rows
         view.code_seq   = view.code_head * kKv;
         view.scale_seq  = view.scale_head * kKv;
         view.coding     = coding;
+        if (&codes == &dkc) { view.hadamard = transform.hadamard; }
+        if (&codes == &dkc ? transform.keys() : transform.values()) {
+            view.center    = (&codes == &dkc ? center_k : center_v).p;
+            view.prefix    = &codes == &dkc ? 32 : 64;
+            view.heads     = kKv;
+            view.sequences = sequences;
+        }
         return view;
     };
-    const auto store = [&](const __half* src, DeviceBuffer& codes, DeviceBuffer& scales, int cb,
-                           int sb, mi::KvCoding coding) {
+    const auto store_args = [&](const __half* src, DeviceBuffer& codes, DeviceBuffer& scales,
+                                int cb, int sb, mi::KvCoding coding) {
         k::KvStoreArgs args;
         args.rows            = rows_dev.rows;
         args.src             = src;
@@ -267,13 +259,45 @@ void case_run(const char* name, mi::KvCoding key, mi::KvCoding value, const Rows
         args.rows_count      = t;
         args.heads           = kKv;
         args.dst             = plane(codes, scales, cb, sb, coding);
-        k::kv_store(args, nullptr);
+        return args;
     };
     // Zero planes: the attention below reads the slots no row stores as zero rows.
     for (DeviceBuffer* b : {&dkc, &dks, &dvc, &dvs}) { b->fill(0); }
-    store(as<__half>(dk), dkc, dks, key_code_bytes, key_scale_bytes, key);
-    store(as<__half>(dv), dvc, dvs, value_code_bytes, value_scale_bytes, value);
-    {
+    const auto fill_history = [&] {
+        // The positions before the chunk hold stored rows too, for the far field to read.
+        RowsCase before;
+        for (int p = 0; p < rc.first; ++p) { before.positions.push_back(p); }
+        std::vector<__half> pk(std::size_t(kKv) * rc.first * kD), pv(pk.size());
+        std::normal_distribution<float> n(0.0f, 1.0f);
+        for (auto& v : pk) { v = __float2half(1.5f * n(rng)); }
+        for (auto& v : pv) { v = __float2half(n(rng)); }
+        DeviceBuffer dpk = upload(pk), dpv = upload(pv);
+        RowsDevice before_dev(before);
+        for (const auto& [src, codes, scales, cb, sb, coding] :
+             {std::tuple{&dpk, &dkc, &dks, key_code_bytes, key_scale_bytes, key},
+              std::tuple{&dpv, &dvc, &dvs, value_code_bytes, value_scale_bytes, value}}) {
+            k::KvStoreArgs args;
+            args.rows            = before_dev.rows;
+            args.src             = as<__half>(*src);
+            args.src_head_stride = std::int64_t(rc.first) * kD;
+            args.rows_count      = rc.first;
+            args.heads           = kKv;
+            args.dst             = plane(*codes, *scales, cb, sb, coding);
+            k::kv_store(args, nullptr);
+        }
+        check(cudaDeviceSynchronize(), "kv_store before the chunk");
+    };
+    if (centered && rc.first) { fill_history(); }
+    const auto keys = store_args(as<__half>(dk), dkc, dks, key_code_bytes, key_scale_bytes, key);
+    const auto values =
+        store_args(as<__half>(dv), dvc, dvs, value_code_bytes, value_scale_bytes, value);
+    if (centered) {
+        k::kv_store_pair(keys, values, nullptr);
+    } else {
+        k::kv_store(keys, nullptr);
+        k::kv_store(values, nullptr);
+    }
+    if (!centered) {
         // kv_store_pair, the visit's store, writes the planes kv_store writes byte for byte,
         // untouched slots included.
         DeviceBuffer pkc(dkc.bytes), pks(dks.bytes), pvc(dvc.bytes), pvs(dvs.bytes);
@@ -300,34 +324,11 @@ void case_run(const char* name, mi::KvCoding key, mi::KvCoding value, const Rows
         report(same, std::string(name) + " kv_store_pair planes equal kv_store's (" +
                          std::to_string(t) + " rows)");
     }
-    if (far) {
-        // The positions before the chunk hold stored rows too, for the far field to read.
-        RowsCase before;
-        for (int p = 0; p < rc.first; ++p) { before.positions.push_back(p); }
-        std::vector<__half> pk(std::size_t(kKv) * rc.first * kD), pv(pk.size());
-        std::normal_distribution<float> n(0.0f, 1.0f);
-        for (auto& v : pk) { v = __float2half(1.5f * n(rng)); }
-        for (auto& v : pv) { v = __float2half(n(rng)); }
-        DeviceBuffer dpk = upload(pk), dpv = upload(pv);
-        RowsDevice before_dev(before);
-        for (const auto& [src, codes, scales, cb, sb, coding] :
-             {std::tuple{&dpk, &dkc, &dks, key_code_bytes, key_scale_bytes, key},
-              std::tuple{&dpv, &dvc, &dvs, value_code_bytes, value_scale_bytes, value}}) {
-            k::KvStoreArgs args;
-            args.rows            = before_dev.rows;
-            args.src             = as<__half>(*src);
-            args.src_head_stride = std::int64_t(rc.first) * kD;
-            args.rows_count      = rc.first;
-            args.heads           = kKv;
-            args.dst             = plane(*codes, *scales, cb, sb, coding);
-            k::kv_store(args, nullptr);
-        }
-        check(cudaDeviceSynchronize(), "kv_store before the chunk");
-    }
+    if (!centered && far) { fill_history(); }
     check(cudaDeviceSynchronize(), "kv_store");
 
     // The attention's other inputs, as test_kernels.cpp's attention cases take them.
-    const auto q     = normal(std::size_t(t) * kHeads * kD, 0.6f, rng);
+    auto q                         = normal(std::size_t(t) * kHeads * kD, 0.6f, rng);
     const auto r     = normal(std::size_t(t) * kHeads * kRel, 1.0f, rng);
     const auto table = normal(std::size_t(kExtent) * kRel, 1.0f, rng);
     const std::int64_t gate_stride = kHeads * kD + 32, sink_stride = kHeads + 3;
@@ -360,6 +361,12 @@ void case_run(const char* name, mi::KvCoding key, mi::KvCoding value, const Rows
         a.gate           = as<float>(dg);
         a.gate_stride    = gate_stride;
         a.out            = as<bf16>(out);
+        a.uniform        = uniform;
+        if (transform.hadamard) {
+            ops::kv128::rotate_queries(static_cast<float*>(dq.p), std::int64_t(t) * kHeads, nullptr,
+                                       transform.hadamard);
+            test::signed_queries(q, transform.hadamard);
+        }
         k::attention(a, nullptr);
         check(cudaDeviceSynchronize(), "quantized attention");
     }
@@ -373,7 +380,7 @@ void case_run(const char* name, mi::KvCoding key, mi::KvCoding value, const Rows
     const auto row_at = [&](int s, int head, int slot) {
         return (std::size_t(s) * kKv + std::size_t(head)) * std::size_t(slots) + std::size_t(slot);
     };
-    const auto decode = [&](bool is_key, int s, int head, int slot) {
+    const auto raw = [&](bool is_key, int s, int head, int slot) {
         const std::size_t base = row_at(s, head, slot);
         if (is_key) {
             return decode_plane_row(key, k_codes.data() + base * key_code_bytes,
@@ -383,6 +390,29 @@ void case_run(const char* name, mi::KvCoding key, mi::KvCoding value, const Rows
                                 v_scales.data() + base * value_scale_bytes);
     };
 
+    std::vector<double> restored[2];
+    if (centered) {
+        for (int plane = 0; plane < 2; ++plane) {
+            auto& values = restored[plane];
+            for (int seq = 0; seq < sequences; ++seq) {
+                for (int h = 0; h < kKv; ++h) {
+                    for (int slot = 0; slot < slots; ++slot) {
+                        const auto x = raw(plane == 0, seq, h, slot);
+                        values.insert(values.end(), x.begin(), x.end());
+                    }
+                }
+            }
+            if (plane == 0 ? transform.keys() : transform.values()) {
+                test::restore_prefix_mean(values, slots, plane == 0 ? 32 : 64);
+            }
+        }
+    }
+    const auto decode = [&](bool is_key, int s, int head, int slot) {
+        if (!centered) { return raw(is_key, s, head, slot); }
+        const auto first = restored[is_key ? 0 : 1].begin() + row_at(s, head, slot) * kD;
+        return std::vector<double>(first, first + kD);
+    };
+
     // The store: each stored row's decoded values against the staging halves it encoded.
     Error ek, ev;
     for (int r = 0; r < t; ++r) {
@@ -390,8 +420,14 @@ void case_run(const char* name, mi::KvCoding key, mi::KvCoding value, const Rows
         for (int h = 0; h < kKv; ++h) {
             const auto kd = decode(true, s, h, slot), vd = decode(false, s, h, slot);
             const std::size_t stage_at = std::size_t(h) * t * kD + std::size_t(r) * kD;
+            std::vector<double> want(kD);
+            for (int d = 0; d < kD; ++d) { want[d] = __half2float(ks[stage_at + std::size_t(d)]); }
+            if (transform.hadamard) {
+                want = test::signed_hadamard(want.data(), transform.hadamard);
+                for (auto& x : want) { x *= 0.125; }
+            }
             for (int d = 0; d < kD; ++d) {
-                ek.add(kd[d], __half2float(ks[stage_at + std::size_t(d)]));
+                ek.add(kd[d], want[d]);
                 ev.add(vd[d], __half2float(vs[stage_at + std::size_t(d)]));
             }
         }
@@ -451,7 +487,9 @@ void case_run(const char* name, mi::KvCoding key, mi::KvCoding value, const Rows
         // The keys the row sees: (physical position, logical position).
         std::vector<std::pair<int, int>> keys;
         if (!rc.chunk) {
-            for (int j = 0; j <= p; ++j) { keys.emplace_back(j, j); }
+            for (int j = 0; j <= (uniform ? rc.positions.back() : p); ++j) {
+                keys.emplace_back(j, j);
+            }
         } else {
             for (int j = 0; j < rc.first; ++j) { keys.emplace_back(j, j); }
             for (int o = 0; o <= row; ++o) {
@@ -471,11 +509,11 @@ void case_run(const char* name, mi::KvCoding key, mi::KvCoding value, const Rows
             double m = sink;
             for (const auto& [phys, logical] : keys) {
                 const int distance = p - logical;
-                if (distance < 0) { continue; }
+                if (!uniform && distance < 0) { continue; }
                 const auto kd = decode(true, s, kv, phys);
                 double d = 0;
                 for (int i = 0; i < kD; ++i) { d += double(qh[i]) * scale * kd[i]; }
-                if (distance < kExtent) {
+                if (!uniform && distance < kExtent) {
                     for (int i = 0; i < kRel; ++i) {
                         d += double(rh[i]) * table[std::size_t(distance) * kRel + i];
                     }
@@ -544,6 +582,43 @@ int main() {
             case_run(name, key, value, chunk, 1, key_bound, value_bound, attention_bound, rng);
             case_run(name, key, value, branches, 1, key_bound, value_bound, attention_bound, rng);
             case_run(name, key, value, far_chunk, 1, key_bound, value_bound, attention_bound, rng, true);
+        }
+        // A full block and a tail shorter than one group. The last block must not
+        // read a second group's positions. Keep the two blocks' far ends distinct.
+        RowsCase tail = far_chunk;
+        for (int i = 40; i < 73; ++i) { tail.positions.push_back(1600 + i); }
+        std::mt19937 tail_rng(128);
+        case_run("mxfp8 tail", C::Mxfp8, C::Mxfp8, tail, 1, 4.0e-2, 4.0e-2, 2.5e-2, tail_rng,
+                 true);
+        RowsCase prompt;
+        prompt.chunk = true;
+        for (int i = 0; i < 96; ++i) { prompt.positions.push_back(i); }
+        for (const auto& rc : {prompt, far_chunk}) {
+            case_run("centered", C::Fp8Row, C::Fp8Row, rc, 1, 0.06, 0.06, 0.04, rng, rc.first != 0,
+                     {0, KvCenter::Both});
+            case_run("INT8 centered", C::Int8G64, C::Int8G64, rc, 1, 8.0e-3, 8.0e-3, 2.5e-2, rng,
+                     rc.first != 0, {0, KvCenter::Both});
+        }
+        RowsCase batch;
+        for (int i = 0; i < 96; ++i) {
+            batch.positions.push_back(i);
+            batch.sequences.push_back(0);
+        }
+        case_run("centered", C::Fp8Row, C::Fp8Row, batch, 1, 0.06, 0.06, 0.04, rng, false,
+                 {0, KvCenter::Both});
+        case_run("INT8 centered", C::Int8G64, C::Int8G64, batch, 1, 8.0e-3, 8.0e-3, 2.5e-2, rng,
+                 false, {0, KvCenter::Both});
+        RowsCase block{{128, 129, 130, 131}, {0, 0, 0, 0}};
+        block.first = 128;
+        for (const auto mode :
+             {KvTransforms{64, KvCenter::Keys}, KvTransforms{128, KvCenter::Values},
+              KvTransforms{128, KvCenter::Both}}) {
+            for (const auto& rc : {prompt, far_chunk, batch}) {
+                case_run("signed centered INT8", C::Int8G64, C::Int8G64, rc, rc.chunk ? 1 : 4,
+                         8.0e-3, 8.0e-3, 2.5e-2, rng, rc.first != 0, mode);
+            }
+            case_run("signed centered INT8 uniform", C::Int8G64, C::Int8G64, block, 4, 8.0e-3,
+                     8.0e-3, 2.5e-2, rng, false, mode, true);
         }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " Inkling 2 KV planes\n";
         return failures == 0 ? 0 : 1;

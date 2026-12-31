@@ -35,6 +35,36 @@ int check(bool condition, const char* message) {
 int main() {
     int failures = 0;
 
+    {
+        constexpr std::size_t mib = 1U << 20;
+        ninfer::MemorySummary plan;
+        plan.weights.capacity_bytes    = 600 * mib;
+        plan.sequence.capacity_bytes   = 300 * mib;
+        plan.workspace.capacity_bytes  = 100 * mib;
+        plan.expert_cache_bytes        = 88 * mib;
+        plan.kv_host_tier_bytes        = 64 * mib;
+        plan.kv_payload_bytes          = 160 * mib;
+        plan.runtime_reservation_bytes = 512 * mib;
+        plan.host_kv_capacity_bytes    = 2048ULL * mib;
+        failures += check(render_memory_plan_buffers(plan) ==
+                              "buffers | VRAM 1.00 GiB | KV payload 160.0 MiB",
+                          "host pages, KV or runtime counted twice in the plan");
+        plan.kv_host_tier_bytes = 0;
+        plan.devices            = {{.device             = 3,
+                                    .weights            = plan.weights,
+                                    .sequence           = plan.sequence,
+                                    .workspace          = plan.workspace,
+                                    .expert_cache_bytes = 24 * mib},
+                                   {.device             = 1,
+                                    .weights            = {768 * mib},
+                                    .sequence           = {128 * mib},
+                                    .workspace          = {64 * mib},
+                                    .expert_cache_bytes = 64 * mib}};
+        failures += check(render_memory_plan_buffers(plan) ==
+                              "buffers | VRAM 2.00 GiB | KV payload 160.0 MiB",
+                          "the plan must count each rank and its expert cache exactly once");
+    }
+
     bool protected_artifact_rejected = false;
     try {
         JsonlRequestLog unsafe("same-path.ninfer", "same-path.ninfer");
@@ -69,6 +99,7 @@ int main() {
     options.effective_arguments = {"--api-key", "<redacted>", "--max-context", "8192"};
 
     ninfer::EngineOptions engine_options;
+    engine_options.context_cache.mode = ninfer::ContextCacheMode::Images;
     engine_options.artifact_path                                   = options.artifact_path;
     engine_options.device                                          = options.device;
     engine_options.max_context                                     = options.max_context;
@@ -234,9 +265,38 @@ int main() {
             server.at("engine").at("context_cache").at("host_kv_capacity_bytes") == (64ULL << 20) &&
             server.at("engine").at("context_cache").at("max_private_continuations") == 4 &&
             server.at("engine").at("context_cache").at("max_shared_prefixes") == 2 &&
-            server.at("engine").at("context_cache").at("mode") == "legacy" &&
+            server.at("engine").at("context_cache").at("mode") == "images" &&
             server.at("engine").at("context_cache").at("hybrid").is_null(),
         "resolved context-cache configuration missing");
+    {
+        auto tree = engine_options;
+        tree.context_cache.mode = ninfer::ContextCacheMode::Hybrid;
+        tree.context_cache.hybrid.private_limit = 7;
+        tree.context_cache.hybrid.shared_limit = 0;
+        const auto record = Json::parse(format_server_start_json(
+            "serve-test", 1000, options, tree, sampling_defaults, "deployment-alias", load,
+            memory, environment, std::uint64_t{123456}));
+        const auto& cache = record.at("engine").at("context_cache");
+        failures += check(cache.at("max_private_continuations") == 7 &&
+                              cache.at("max_shared_prefixes") == 0,
+                          "tree owner limits must be independent of lane and graft counts");
+    }
+    {
+        auto image_options = engine_options;
+        image_options.context_cache.mode = ninfer::ContextCacheMode::Images;
+        image_options.context_cache.max_long_anchors_per_continuation.reset();
+        image_options.context_cache.host_limits =
+            ninfer::ContextCacheOptions::HostLimits{std::nullopt, 71U << 20};
+        const auto record = Json::parse(format_server_start_json(
+            "serve-test", 1000, options, image_options, sampling_defaults, "deployment-alias", load,
+            memory, environment, std::uint64_t{123456}));
+        const auto& cache = record.at("engine").at("context_cache");
+        failures += check(cache.at("mode") == "images" &&
+                              cache.at("host_state_slots").is_null() &&
+                              cache.at("host_kv_capacity_bytes") == (71U << 20) &&
+                              cache.at("max_long_anchors_per_continuation").is_null(),
+                          "image caches must report an automatic history budget without a catalog");
+    }
     failures += check(server.at("server").at("default_preserve_thinking") == true,
                       "server preserve-thinking default missing");
     failures +=

@@ -4,6 +4,8 @@
 #include "product/loop_depth_options.h"
 #include "product/loop_kv_options.h"
 #include "product/option_layers.h"
+#include "product/device_profile_options.h"
+#include "product/kv_transform_options.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
 #include "product/model_io_options.h"
@@ -188,15 +190,14 @@ constexpr product::SettingAlias kSettingAliases[] = {
     {"vision-cpu", "vision-residency"},
     {"lora-scaled", "lora"},
     {"control-vector-scaled", "control-vector"},
-    {"use-original-prefix-caching", "use-alt-prefix-caching"},
 };
 
 // The options that size or shape the context cache, which --no-prefix-reuse removes.
 constexpr std::string_view kContextCapacitySettings[] = {
     "device-state-slots", "host-state-slots", "host-kv-mib", "host-cache-mib",
-    "context-cache-policy", "release-diverged-checkpoints", "thorough-admission-search",
+    "context-cache-policy", "release-diverged-checkpoints",
     "recency-eviction", "value-aware-demote", "kv-lease-growth", "max-private-continuations",
-    "max-shared-prefixes", "max-long-anchors-per-continuation", "auto-long-anchors",
+    "max-shared-prefixes", "max-long-anchors-per-continuation", "long-anchor-spacing",
     "max-cache-markers-per-request"};
 
 // Options of the router itself; every other option of a router's layers is each model's.
@@ -213,6 +214,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                    std::vector<product::OptionSpan>* spans);
 
 } // namespace
+
+std::string serve_option_setting(std::string_view flag) {
+    return product::option_setting(flag, kSettingAliases);
+}
 
 std::string serve_usage_text(const char* argv0) {
     return std::string("usage: ") + argv0 +
@@ -297,9 +302,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                Disk slots must hold one full layer call\n" +
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
-           "  --no-cuda-graph               decode without CUDA Graphs (on by default)\n"
-           "  --cuda-graph                  decode in CUDA Graphs again after a configuration\n"
-           "                                file's cuda-graph = false\n"
+           "  --no-cuda-graph               decode without CUDA Graphs (default auto)\n"
+           "  --cuda-graph                  enable graphs and report allocation failures\n"
+           "                                (auto can fall back to eager before launch)\n"
            "  --cuda-graph-allowance-mib N  CUDA Graph driver-state allowance taken from the\n"
            "                                KV sizing budget (default 0: computed per\n"
            "                                profile)\n"
@@ -307,13 +312,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                and the host, without reading the weights, and exit\n"
            "  --gpu-clock-floor MHZ         hold the GPUs' graphics clock at MHZ or more while\n"
            "                                requests run, so pipeline stages do not wait at\n"
-           "                                idle clocks (needs administrator or root rights)\n"
-           "  --device-profile auto|off|calibrate\n"
-           "                                auto checks the GPU and measures missing routes\n"
-           "                                for this model within a time budget (default)\n"
-           "                                off keeps compiled routes, calibrate runs the\n"
-           "                                full sweep\n"
-           "  --device-profile-path FILE    profile file instead of the user cache\n"
+           "                                idle clocks (needs administrator or root rights)\n" +
+           std::string(ninfer::product::kDeviceProfileHelp) +
            "  --context-cost-presets FILE   runtime context-cost presets over the\n"
            "                                compiled-in values\n"
            "\n"
@@ -456,10 +456,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                Qwen4/Flash-Next: the indexer's pooled keys'\n"
            "                                format (bf16 halves their device memory, int8\n"
            "                                and fp8_e4m3 take a quarter; default fp32)\n"
-           "  --kv-capacity N|auto          shared KV capacity in tokens (default auto with\n"
-           "                                the hybrid prefix cache, --max-context with the\n"
-           "                                checkpoint catalog up to 8 requests, auto past\n"
-           "                                them); auto sizes the pool from free memory\n"
+           "  --kv-capacity N|auto          shared KV tokens (auto with prefix reuse or\n"
+           "                                more than 8 requests, else --max-context)\n"
            "  --kv-headroom-mib N           memory --kv-capacity auto leaves free (default\n"
            "                                " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
@@ -474,6 +472,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                of its KV cache and the N older ones nearest to\n"
            "                                the step's queries; prompts read all of it. Lossy\n"
            "                                (default 0, off)\n"
+           "  --kv-hadamard off|64|128     Experimental INT8 Q/K rotation (default off)\n"
+           "  --kv-center off|k|v|kv       Experimental FP8/INT8 centering (default off)\n"
+           "                               Flint, Inkling 2 and Muse Glimmer full attention only\n"
            "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
            "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
            "                                sk4v4, sk4v2 or sk2v2;\n"
@@ -484,24 +485,16 @@ std::string serve_usage_text(const char* argv0) {
            std::string(product::kLoopDepthHelp) +
            "\n"
            "CONTEXT CACHE\n"
-           "  The hybrid prefix cache is the default. Pipeline --devices, --no-prefix-reuse,\n"
-           "  --graft and each checkpoint catalog option below (state slots, host KV,\n"
-           "  catalogs, anchors, prefix grid, session keys, cache policies, disk tier, slot\n"
-           "  files) select the checkpoint catalog instead; --use-alt-prefix-caching keeps\n"
-           "  the hybrid cache over several --devices.\n"
+           "  Qwen3.5 uses the prefix tree. Other families use sequence images.\n"
            "  --no-prefix-reuse             disable compatible-prefix caching (on by\n"
            "                                default); excludes the options below\n"
            "  --device-state-slots N        checkpoint states on the device beyond the\n"
-           "                                active lanes (default min(max-concurrency,8))\n"
-           "  --host-state-slots N          pinned host checkpoint states (default 8)\n"
+           "                                active lanes (zero lends idle lanes only)\n"
+           "  --host-state-slots N          host checkpoint limit (tree split default 8)\n"
            "  --host-kv-mib N               pinned host KV in MiB (default 8192)\n"
-           "  --host-cache-mib N            one pinned host RAM ceiling instead of the two\n"
-           "                                above: host states for every checkpoint the\n"
-           "                                capture path creates (at most half), more\n"
-           "                                automatic anchors with the headroom, host KV the\n"
-           "                                rest; with the hybrid prefix cache the pool KV\n"
-           "                                blocks and state snapshots share (default 8192,\n"
-           "                                0 keeps the cache on the device); auto: the\n"
+           "  --host-cache-mib N|auto       one pinned host budget for KV and state instead\n"
+           "                                of the separate limits above (default 8192 MiB,\n"
+           "                                0 keeps the cache on the device). Auto uses the\n"
            "                                host memory free once the model is loaded, less\n"
            "                                --host-cache-reserve-mib (default 3072), at most\n"
            "                                --host-cache-max-mib and --host-cache-percent of\n"
@@ -517,41 +510,28 @@ std::string serve_usage_text(const char* argv0) {
            "                                later host images take the pages an earlier one\n"
            "                                saved and copy only the rest (default on;\n"
            "                                --no-host-cache-sharing keeps whole copies)\n"
-           "  --max-private-continuations N private continuation catalog (default 2x\n"
-           "                                max-concurrency)\n"
-           "  --max-shared-prefixes N       shared stable-prefix catalog (default\n"
-           "                                max(max-concurrency,7))\n"
+           "  --max-private-continuations N limit live and retained histories\n"
+           "  --max-shared-prefixes N       limit shared boundaries\n"
            "  --max-long-anchors-per-continuation N\n"
-           "                                long anchors kept per continuation (default 2, 4\n"
-           "                                with --auto-long-anchors)\n"
-           "  --auto-long-anchors           anchor up to that many message boundaries of\n"
-           "                                every request, so a request that rewrites\n"
-           "                                earlier history resumes from the nearest anchor\n"
-           "                                instead of root (off)\n"
-           "  --branch-anchors              anchor a request where its prompt stops matching\n"
-           "                                a retained conversation, when no checkpoint lies\n"
-           "                                near that depth, so the next request diverging\n"
-           "                                there resumes from it (off)\n"
-           "  --no-endpoint-anchors         do not keep the endpoint a request resumes and\n"
-           "                                extends as a long anchor; a later request that\n"
-           "                                diverges there (another reply, an edited last\n"
-           "                                message) then re-prefills the conversation (kept)\n"
-           "  --long-anchor-spacing N       with --auto-long-anchors, minimum tokens between\n"
+           "                                extra private history checkpoints per prompt\n"
+           "                                (automatic, 0 to disable)\n"
+           "  --no-endpoint-anchors         skip optional retention of the endpoint a\n"
+           "                                request extends (kept by default). Existing\n"
+           "                                shared branches stay reusable.\n"
+           "  --long-anchor-spacing N       minimum tokens between\n"
            "                                anchors, doubling per anchor back from the\n"
-           "                                prompt end (default 1024; 0 anchors every\n"
-           "                                boundary)\n"
-           "  --progress-anchor-tokens N    anchor every prompt at each multiple of N tokens,\n"
-           "                                so a client that cancels a long prefill and\n"
-           "                                retries resumes from the deepest anchor instead\n"
-           "                                of token zero (default 16384; 0 disables;\n"
-           "                                otherwise at least 256)\n"
+           "                                prompt end (0 for every boundary). Default\n"
+           "                                placement is automatic.\n"
+           "  --progress-anchor-tokens N    offer a checkpoint every N prompt tokens for\n"
+           "                                retries after cancellation (0 or at least 256).\n"
+           "                                Default 0.\n"
            "  --max-cache-markers-per-request N\n"
            "                                client cache markers one request may carry\n"
            "                                (default 4)\n"
            "  --auto-prefix-grid            offer shared candidates on a token grid, so\n"
            "                                callers whose prompts start alike share a prefix\n"
-           "                                without a client hint; a grid frontier is\n"
-           "                                published once two callers ask for it\n"
+           "                                without a client hint. Two independent requests\n"
+           "                                must agree. Keeps the selected cache.\n"
            "  --derive-session-keys         give a request without a session key one derived\n"
            "                                from its instructions and first user message,\n"
            "                                so the conversation keeps a session lineage\n"
@@ -564,13 +544,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                a conversation's private checkpoint that its\n"
            "                                next prompt diverges from keeps no value and\n"
            "                                goes first\n"
-           "  --thorough-admission-search   search up to 250 ms for a new request's reuse\n"
-           "                                plan even while others decode (otherwise 10 ms),\n"
-           "                                longer for a costly request, exploring every\n"
-           "                                eligible option\n"
            "  --recency-eviction            under pressure give up the least recently used\n"
-           "                                owners first, only as many as needed, and demote\n"
-           "                                kept ones to Host\n"
+           "                                eligible entries first in the selected cache\n"
            "  --value-aware-demote          under pressure prefer evicting the conversations\n"
            "                                cheapest to rebuild and demoting the costliest\n"
            "  --kv-lease-growth             reserve a 4096-token output window and extend it\n"
@@ -598,13 +573,6 @@ std::string serve_usage_text(const char* argv0) {
            "                                was last saved to or restored from before an\n"
            "                                involuntary eviction destroys it (needs\n"
            "                                --slot-save-path)\n"
-           "  --use-alt-prefix-caching      the hybrid prefix cache, the default:\n"
-           "                                content-addressed KV blocks and sparse state\n"
-           "                                snapshots; free VRAM becomes block cache and\n"
-           "                                --host-cache-mib sizes the Host tier; named, it\n"
-           "                                rejects a catalog option instead of yielding\n"
-           "  --use-original-prefix-caching the checkpoint catalog instead of the hybrid\n"
-           "                                prefix cache\n"
            "  --device-snapshot-slots N     hybrid: device state snapshot slots (default\n"
            "                                min(concurrency,8) + 2, lowered as far as one\n"
            "                                when the KV capacity would not fit beside them;\n"
@@ -620,9 +588,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                startup when this binary wrote it for the same\n"
            "                                artifact and KV format, and save it there when\n"
            "                                the server stops (Ctrl+C twice) (default off);\n"
-           "                                Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and\n"
-           "                                Flash-Next save their own context caches, also\n"
-           "                                beside the checkpoint catalog's options\n"
+           "                                other families save their image caches\n"
            "\n"
            "SPECULATIVE DECODING\n"
            "  --spec none|mtp|dmtp|dflash|dflash2|dspark|dspine|dfly2|eagle3\n"
@@ -937,10 +903,7 @@ std::string serve_usage_text(const char* argv0) {
            "\n"
            "NOTES\n"
            "  Sampler defaults come from the loaded model and the resolved thinking mode;\n"
-           "  server flags and request fields override individual values.\n"
-           "  context cache defaults: device-state=min(max-concurrency,8), private=2x\n"
-           "  concurrency, shared=max(max-concurrency,7), anchors=2 (4 with\n"
-           "  --auto-long-anchors), Host state=8 slots, Host KV=8192 MiB.\n";
+           "  server flags and request fields override individual values.\n";
 }
 
 // "1,2,3" selects the ordered devices the model's pipeline stages run on; the first also holds the
@@ -1030,7 +993,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     bool host_kv_mib_explicit         = false;
     bool host_cache_budget_explicit   = false;
     bool host_cache_reserve_explicit  = false;
-    bool long_anchor_spacing_explicit = false;
     bool ngram_width_explicit         = false;
     bool draft_width_explicit = false;
     bool spec_explicit                = false;
@@ -1038,11 +1000,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     bool vision_max_merged_explicit   = false;
     bool models_load_concurrency_explicit = false;
     std::optional<std::size_t> kv_headroom_mib;
-    // Last flag seen that belongs to only one prefix-cache mode, for the cross-mode error.
-    const char* legacy_cache_flag  = nullptr;
+    // Remember the explicit tree option for family and prefix-reuse checks.
     const char* hybrid_option_flag = nullptr;
-    bool original_cache_selected   = false;
-    bool hybrid_cache_selected     = false;
     product::OptionSpanRecorder recorder(spans);
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         recorder.begin(i);
@@ -1197,19 +1156,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                    [&](bool on) { options.fast_prefill_kernel = on; })) {
             continue;
         }
-        if (arg == "--device-profile") {
-            options.device_profile = require_value("--device-profile");
-            if (options.device_profile != "auto" && options.device_profile != "off" &&
-                options.device_profile != "calibrate") {
-                throw std::invalid_argument("--device-profile must be auto, off or calibrate");
-            }
-            continue;
-        }
-        if (arg == "--device-profile-path") {
-            options.device_profile_path = require_value("--device-profile-path");
-            if (options.device_profile_path.empty()) {
-                throw std::invalid_argument("--device-profile-path must not be empty");
-            }
+        if (product::device_profile_option(arg, require_value, options.device_profile,
+                                           options.device_profile_path)) {
             continue;
         }
         if (arg == "--context-cost-presets") {
@@ -1292,12 +1240,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.media_preprocess_threads = static_cast<std::uint32_t>(threads);
             continue;
         }
-        if (product::switch_option(arg, "use-alt-prefix-caching",
-                                   [&](bool on) { hybrid_cache_selected = on; }) ||
-            product::switch_option(arg, "use-original-prefix-caching",
-                                   [&](bool on) { original_cache_selected = on; })) {
-            continue;
-        }
         if (arg == "--device-snapshot-slots") {
             options.context_cache.hybrid.device_snapshot_slots =
                 static_cast<std::uint32_t>(parse_nonnegative_int(
@@ -1335,14 +1277,12 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--device-state-slots") {
-            legacy_cache_flag                        = "--device-state-slots";
             options.context_cache.device_state_slots = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--device-state-slots"), "device-state-slots"));
             context_capacity_explicit = true;
             continue;
         }
         if (arg == "--host-state-slots") {
-            legacy_cache_flag                      = "--host-state-slots";
             options.context_cache.host_state_slots = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--host-state-slots"), "host-state-slots"));
             context_capacity_explicit = true;
@@ -1350,7 +1290,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--host-kv-mib") {
-            legacy_cache_flag       = "--host-kv-mib";
             const std::uint64_t mib = parse_u64(require_value("--host-kv-mib"), "host-kv-mib");
             if (mib > std::numeric_limits<std::size_t>::max() / (1ULL << 20)) {
                 throw std::invalid_argument("--host-kv-mib is out of range");
@@ -1412,7 +1351,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--disk-kv-path") {
-            legacy_cache_flag                  = "--disk-kv-path";
             options.context_cache.disk_kv_path = require_value("--disk-kv-path");
             if (options.context_cache.disk_kv_path.empty()) {
                 throw std::invalid_argument("--disk-kv-path must not be empty");
@@ -1438,7 +1376,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--context-cache-policy") {
-            legacy_cache_flag        = "--context-cache-policy";
             const std::string policy = require_value("--context-cache-policy");
             if (policy != "default" && policy != "rolling") {
                 throw std::invalid_argument("--context-cache-policy must be default or rolling");
@@ -1449,10 +1386,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "release-diverged-checkpoints", [&](bool on) {
                 options.context_cache.release_diverged_checkpoints = on;
-                if (on) {
-                    legacy_cache_flag         = "--release-diverged-checkpoints";
-                    context_capacity_explicit = true;
-                }
+                if (on) { context_capacity_explicit = true; }
             })) {
             continue;
         }
@@ -1462,30 +1396,15 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "recover-invariant-failures", [&](bool on) { options.recover_invariant_failures = on; })) {
             continue;
         }
-        if (product::switch_option(arg, "thorough-admission-search", [&](bool on) {
-                options.context_cache.thorough_admission_search = on;
-                if (on) {
-                    legacy_cache_flag         = "--thorough-admission-search";
-                    context_capacity_explicit = true;
-                }
-            })) {
-            continue;
-        }
         if (product::switch_option(arg, "recency-eviction", [&](bool on) {
                 options.context_cache.recency_eviction = on;
-                if (on) {
-                    legacy_cache_flag         = "--recency-eviction";
-                    context_capacity_explicit = true;
-                }
+                if (on) { context_capacity_explicit = true; }
             })) {
             continue;
         }
         if (product::switch_option(arg, "value-aware-demote", [&](bool on) {
                 options.context_cache.value_aware_demote = on;
-                if (on) {
-                    legacy_cache_flag         = "--value-aware-demote";
-                    context_capacity_explicit = true;
-                }
+                if (on) { context_capacity_explicit = true; }
             })) {
             continue;
         }
@@ -1496,7 +1415,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--max-private-continuations") {
-            legacy_cache_flag = "--max-private-continuations";
             options.context_cache.max_private_continuations =
                 static_cast<std::uint32_t>(parse_nonnegative_int(
                     require_value("--max-private-continuations"), "max-private-continuations"));
@@ -1504,7 +1422,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--max-shared-prefixes") {
-            legacy_cache_flag = "--max-shared-prefixes";
             options.context_cache.max_shared_prefixes =
                 static_cast<std::uint32_t>(parse_nonnegative_int(
                     require_value("--max-shared-prefixes"), "max-shared-prefixes"));
@@ -1512,44 +1429,25 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--max-long-anchors-per-continuation") {
-            legacy_cache_flag = "--max-long-anchors-per-continuation";
             options.context_cache.max_long_anchors_per_continuation = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--max-long-anchors-per-continuation"),
                                       "max-long-anchors-per-continuation"));
             context_capacity_explicit = true;
             continue;
         }
-        if (product::switch_option(arg, "auto-long-anchors", [&](bool on) {
-                options.context_cache.automatic_long_anchors = on;
-                if (on) {
-                    legacy_cache_flag         = "--auto-long-anchors";
-                    context_capacity_explicit = true;
-                }
-            })) {
-            continue;
-        }
-        if (product::switch_option(arg, "branch-anchors", [&](bool on) {
-                options.context_cache.branch_anchors = on;
-                if (on) { legacy_cache_flag = "--branch-anchors"; }
-            })) {
-            continue;
-        }
         if (product::switch_option(arg, "endpoint-anchors", [&](bool on) {
                 options.context_cache.endpoint_anchors = on;
-                if (!on) { legacy_cache_flag = "--no-endpoint-anchors"; }
             })) {
             continue;
         }
         if (arg == "--long-anchor-spacing") {
-            legacy_cache_flag                                    = "--long-anchor-spacing";
             options.context_cache.long_anchor_min_spacing_tokens = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--long-anchor-spacing"),
                                       "long-anchor-spacing"));
-            long_anchor_spacing_explicit = true;
+            context_capacity_explicit = true;
             continue;
         }
         if (arg == "--progress-anchor-tokens") {
-            legacy_cache_flag = "--progress-anchor-tokens";
             const int tokens  = parse_nonnegative_int(require_value("--progress-anchor-tokens"),
                                                       "progress-anchor-tokens");
             if (tokens != 0 && static_cast<std::uint32_t>(tokens) < kMinimumProgressAnchorTokens) {
@@ -1689,6 +1587,14 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "invariant-attention", [&](bool on) { options.invariant_attention = on; })) {
+            continue;
+        }
+        if (arg == "--kv-hadamard") {
+            options.kv_transforms.hadamard = ninfer::product::parse_kv_hadamard(require_value("--kv-hadamard"));
+            continue;
+        }
+        if (arg == "--kv-center") {
+            options.kv_transforms.center = ninfer::product::parse_kv_center(require_value("--kv-center"));
             continue;
         }
         if (arg == "--kv-dtype") {
@@ -1925,13 +1831,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "derive-session-keys", [&](bool on) {
                 options.derive_session_keys = on;
-                if (on) { legacy_cache_flag = "--derive-session-keys"; }
             })) {
             continue;
         }
         if (arg == "--slot-save-path") {
-            // Slots are the checkpoint catalog's private continuation cells.
-            legacy_cache_flag      = "--slot-save-path";
             options.slot_save_path = require_value("--slot-save-path");
             if (options.slot_save_path.empty()) {
                 throw std::invalid_argument("--slot-save-path must not be empty");
@@ -1940,13 +1843,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "auto-save-evicted", [&](bool on) {
                 options.auto_save_evicted = on;
-                if (on) { legacy_cache_flag = "--auto-save-evicted"; }
             })) {
             continue;
         }
         if (product::switch_option(arg, "auto-prefix-grid", [&](bool on) {
                 options.auto_prefix_grid = on;
-                if (on) { legacy_cache_flag = "--auto-prefix-grid"; }
             })) {
             continue;
         }
@@ -2417,66 +2318,29 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                       "--default-graft '" + options.default_graft +
                                           "' does not name a --graft");
     }
-    if (original_cache_selected && hybrid_cache_selected) {
-        throw std::invalid_argument(
-            "--use-original-prefix-caching and --use-alt-prefix-caching select different prefix "
-            "caching systems");
+    if (host_state_slots_explicit || host_kv_mib_explicit) {
+        auto& cache = options.context_cache;
+        cache.host_limits = ContextCacheOptions::HostLimits{
+            host_state_slots_explicit ? std::optional{cache.host_state_slots} : std::nullopt,
+            cache.host_kv_capacity_bytes};
     }
-    // The hybrid prefix cache is the default. What only the checkpoint catalog serves selects the
-    // catalog instead: one of its options, several devices, disabled prefix reuse (the hybrid
-    // cache cannot be off) or a graft (a direct graft lives in a catalog shared-prefix slot).
-    // A named --use-alt-prefix-caching keeps the hybrid cache, also over several devices, and
-    // rejects the others below.
-    const char* catalog_option = legacy_cache_flag;
-    if (catalog_option == nullptr && options.devices.size() > 1) { catalog_option = "--devices"; }
-    if (catalog_option == nullptr && !options.allow_prefix_reuse) {
-        catalog_option = "--no-prefix-reuse";
-    }
-    if (catalog_option == nullptr && !options.grafts.empty()) { catalog_option = "--graft"; }
-    options.context_cache.mode =
-        hybrid_cache_selected || (!original_cache_selected && catalog_option == nullptr)
-            ? ContextCacheMode::Hybrid
-            : ContextCacheMode::Legacy;
+    options.context_cache.hybrid.session_files = !options.slot_save_path.empty();
     if (!kv_capacity_explicit) {
-        // The hybrid cache turns every Device page no active request holds into block cache, so
-        // it sizes the KV pool to free VRAM unless a capacity is given. The checkpoint catalog
-        // shares one --max-context window among up to eight requests; past eight that window
-        // holds too few pages to give each request one (2048 tokens are 32 pages of 64), so the
-        // pool takes free VRAM too, up to a window per request.
-        options.kv_capacity = options.context_cache.mode == ContextCacheMode::Hybrid ||
-                                      options.max_concurrency > kMaximumSpeculativeRows
+        options.kv_capacity = options.allow_prefix_reuse || options.max_concurrency > kMaximumSpeculativeRows
                                   ? KvCapacityPolicy::automatic()
                                   : KvCapacityPolicy::explicit_capacity(options.max_context);
     }
-    if (options.context_cache.mode == ContextCacheMode::Hybrid) {
-        if (legacy_cache_flag != nullptr) {
-            throw std::invalid_argument(std::string(legacy_cache_flag) +
-                                        " configures the checkpoint catalog and cannot be "
-                                        "combined with --use-alt-prefix-caching");
-        }
+    if (options.context_cache.device_state_slots && options.context_cache.hybrid.device_snapshot_slots) {
+        throw product::OptionConflict({"device-state-slots", "device-snapshot-slots"},
+                                      "set the device checkpoint capacity only once");
+    }
+    if (hybrid_option_flag) {
         if (!options.allow_prefix_reuse) {
             throw product::OptionConflict(
-                {"use-alt-prefix-caching", "prefix-reuse"},
-                "--use-alt-prefix-caching cannot be combined with --no-prefix-reuse");
+                {std::string_view(hybrid_option_flag).substr(2), "prefix-reuse"},
+                std::string(hybrid_option_flag) + " cannot be combined with --no-prefix-reuse");
         }
-        if (hybrid_cache_selected) {
-            options.hybrid_cache_flag = "--use-alt-prefix-caching";
-        } else if (hybrid_option_flag != nullptr) {
-            options.hybrid_cache_flag = hybrid_option_flag;
-        }
-    } else if (hybrid_option_flag != nullptr &&
-               std::string_view(hybrid_option_flag) == "--prefix-cache-file") {
-        // The families with an Engine core of their own also save their context caches to it,
-        // which the catalog's options configure; the server refuses it for the other families
-        // once it knows the artifact's.
-        options.hybrid_cache_flag  = hybrid_option_flag;
-        options.catalog_cache_flag =
-            original_cache_selected ? "--use-original-prefix-caching" : catalog_option;
-    } else if (hybrid_option_flag != nullptr) {
-        throw std::invalid_argument(
-            std::string(hybrid_option_flag) + " configures the hybrid prefix cache, and " +
-            (original_cache_selected ? "--use-original-prefix-caching" : catalog_option) +
-            " selects the checkpoint catalog");
+        options.hybrid_cache_flag = hybrid_option_flag;
     }
     if (std::filesystem::path& file = options.context_cache.hybrid.persistent_file;
         !file.empty()) {
@@ -2506,10 +2370,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                           "--kv-headroom-mib requires --kv-capacity auto");
         }
         options.kv_capacity = KvCapacityPolicy::automatic(*kv_headroom_mib << 20);
-    }
-    if (long_anchor_spacing_explicit && !options.context_cache.automatic_long_anchors) {
-        throw product::OptionConflict({"long-anchor-spacing", "auto-long-anchors"},
-                                      "--long-anchor-spacing requires --auto-long-anchors");
     }
     if (!options.allow_prefix_reuse) {
         if (context_capacity_explicit) {
@@ -2564,19 +2424,17 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                       "--no-disk-kv-write needs --disk-kv-restore: the disk tier "
                                       "would neither write nor read");
     }
-    if (!options.context_cache.disk_kv_path.empty() || options.models_cache_dir.has_value()) {
+    if (options.models_cache_dir.has_value()) {
         if (host_cache_budget_explicit && !options.context_cache.host_cache_auto &&
             options.context_cache.host_cache_budget_bytes == 0) {
             throw product::OptionConflict(
-                {"disk-kv-path", "models-cache-dir", "host-cache-mib"},
-                "--disk-kv-path and --models-cache-dir need a non-zero host cache, which "
-                "--host-cache-mib 0 removes");
+                {"models-cache-dir", "host-cache-mib"},
+                "--models-cache-dir needs a non-zero host cache, which --host-cache-mib 0 removes");
         }
         if (host_kv_mib_explicit && options.context_cache.host_kv_capacity_bytes == 0) {
             throw product::OptionConflict(
-                {"disk-kv-path", "models-cache-dir", "host-kv-mib"},
-                "--disk-kv-path and --models-cache-dir need a non-zero host cache, which "
-                "--host-kv-mib 0 removes");
+                {"models-cache-dir", "host-kv-mib"},
+                "--models-cache-dir needs a non-zero host cache, which --host-kv-mib 0 removes");
         }
     }
     if (!options.devices.empty() && device_explicit) {
@@ -2812,7 +2670,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
 
 } // namespace
 
-ServeOptions parse_serve_options(const product::CommandLine& command_line) {
+ServeOptions parse_serve_options(const product::CommandLine& command_line,
+                                 std::vector<product::LayeredOption>* selected) {
     ServeOptions options;
     if (command_line.version) {
         options.version_requested = true;
@@ -2829,7 +2688,7 @@ ServeOptions parse_serve_options(const product::CommandLine& command_line) {
         [&](const std::vector<std::string>& arguments, std::vector<product::OptionSpan>* spans) {
             return parse_serve_arguments(artifact_given, arguments, spans);
         },
-        &effective);
+        &effective, selected);
     if (artifact_given) { options.artifact_path = *command_line.artifact; }
     options.effective_arguments =
         product::redact_arguments(std::move(effective), {"--api-key", "--admin-token"});

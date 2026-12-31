@@ -4,6 +4,9 @@
 
 #include "core/decode_graph.h"
 #include "core/device_buffer.h"
+#include "models/kv_prompt_staging.h"
+#include "models/kv_row_transforms.h"
+#include <climits>
 #include "core/device_wait.h"
 #include "core/host_copy.h"
 #include "core/image_blocks.h"
@@ -234,6 +237,7 @@ constexpr std::uint32_t kSpineRows = Executor::kMaxDraftedSequences;
 constexpr int kHeadRows = 64;
 
 struct GraphEntry {
+    bool eager = false;
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     bool warmed   = false; // ran once eagerly, so every kernel is loaded before the capture
@@ -322,19 +326,19 @@ struct Executor::Impl {
         ring = 0, global_slots = 0, window = 0, width = 0, qkvg_rows = 0;
     // A prompt chunk's sliding-window attention needs the window before it and the chunk itself:
     // a ring of prefill_ring slots that every sequence's chunks share, one block at a time
-    // (staging_k/v), while each sequence keeps only its last `ring` positions (the window, a
+    // (staging.k/v), while each sequence keeps only its last `ring` positions (the window, a
     // round's drafts and kRewindSlack).
     int prefill_ring = 0;
     // The most drafts a verification takes per sequence: the drafter's or a context lookup's.
     std::uint32_t verify_drafts = 0;
-    DeviceBuffer staging_k, staging_v;
+    models::KvPromptStaging staging;
+    KvRowTransforms row_transforms;
     KvArea mask_full; // a prompt chunk's full-attention mask, [rows][full_slots]
     // The full blocks' KV storage. A quantized one's prompt chunk attends over F16 rows: one
     // sequence's full-attention keys and values, [kv heads][global_slots][D], decoded from a
     // block's planes up to the chunk's end (the chunk's own rows after they are stored), the
     // staging that a block after it decodes into again. Decode rows go through the workspace.
     KvFormat kv;
-    KvArea full_stage_k, full_stage_v;
     DeviceBuffer d_identity; // 0, 1, ...: a decode call's row r takes staging slot r
     // A sealed run's full blocks (kv.sealed()): their calls, and 0, kv_heads, 2 kv_heads, ...: the
     // slots that lay a call's staged keys and values out row by row.
@@ -559,7 +563,10 @@ struct Executor::Impl {
             inv_freq.copy_from_host(freq.data(), freq.size() * 4);
         }
         const int sequences       = int(options.sequences);
+        kv_bytes += row_transforms.prepare(options.kv_transforms, sequences, kv_heads);
         const std::size_t row_f16 = std::size_t(head_dim) * sizeof(__half);
+        const auto stage_bytes    = models::KvPromptStaging::plane_bytes(
+            prefill_ring, kv.quantized() ? global_slots : 0, kv_heads, row_f16);
         if (kv.sealed() && kv_heads > 0) {
             sealed = models::SealedSequences(kv.storage, geometry(), sequences, global_slots);
         }
@@ -587,11 +594,10 @@ struct Executor::Impl {
                               std::size_t(sequences);
                 }
             }
-            needed += std::size_t(prefill_ring) * 2 * kv_heads * row_f16;
+            needed += 2 * stage_bytes;
             if (!kv.sealed() && kv_heads > 0) {
                 needed += std::size_t(options.prefill_chunk) * global_slots * 2;
             }
-            if (kv.quantized()) { needed += std::size_t(global_slots) * kv_heads * f16_row; }
             needed += drafter_bytes();
             plan_vision();
             needed += media_io_bytes;
@@ -716,6 +722,7 @@ struct Executor::Impl {
                 };
                 p.k_plane = plane(p.k_codes, p.k_scales, kv.key, kv.rotated_keys);
                 p.v_plane = plane(p.v_codes, p.v_scales, kv.value, false);
+                row_transforms.bind(p.k_plane, p.v_plane);
             } else if (p.full && kv.sealed()) {
                 for (const bool values : {false, true}) {
                     KvArea& area = values ? p.v_codes : p.k_codes;
@@ -760,20 +767,11 @@ struct Executor::Impl {
             kv_bytes += std::uint64_t(pages->pages()) * pages->page_bytes();
         }
         if (kv_heads > 0) {
-            const std::size_t staging = std::size_t(prefill_ring) * kv_heads * row_f16;
-            staging_k = DeviceBuffer(staging);
-            staging_v = DeviceBuffer(staging);
-            staging_k.fill(0);
-            staging_v.fill(0);
-            kv_bytes += 2 * staging;
+            staging.allocate(stage_bytes);
+            kv_bytes += 2 * stage_bytes;
             if (!kv.sealed()) {
                 mask_full = KvArea(1, 1, std::size_t(options.prefill_chunk) * global_slots * 2,
                                    std::size_t(options.prefill_chunk) * 2);
-            }
-            if (kv.quantized()) {
-                for (KvArea* area : {&full_stage_k, &full_stage_v}) {
-                    *area = KvArea(1, kv_heads, std::size_t(global_slots) * row_f16, row_f16);
-                }
             }
         }
         {
@@ -1062,6 +1060,7 @@ struct Executor::Impl {
         o.head_bytes       = linear_bytes(head, std::max(columns, 1));
         o.head_rows        = model.head_divided() ? std::uint32_t(head_rows) : 0;
         o.cuda_graphs = options.cuda_graphs;
+        o.allow_eager_on_oom = options.allow_eager_on_oom;
         return o;
     }
 
@@ -1411,7 +1410,8 @@ struct Executor::Impl {
     // `sequences` (a decode call) row r's.
     void store_rows(const LayerPlan& p, const __half* k, const __half* v,
                     std::int64_t src_head_stride, int src_first, int rows, int dst_first,
-                    int sequence, const std::int32_t* slots, const std::int32_t* sequences) {
+                    int sequence, const std::int32_t* slots, const std::int32_t* sequences,
+                    int common = INT_MAX) {
         for (const auto& [src, plane] : {std::pair{k, p.k_plane}, std::pair{v, p.v_plane}}) {
             kernels::KvStoreArgs store;
             store.src             = src;
@@ -1423,7 +1423,7 @@ struct Executor::Impl {
             store.sequence        = sequence;
             store.rows            = rows;
             store.heads           = kv_heads;
-            store.dst             = plane;
+            store.dst             = KvRowTransforms::for_history(plane, common);
             kernels::kv_store(store, stream);
         }
     }
@@ -2156,9 +2156,9 @@ struct Executor::Impl {
             // its planes.
             const std::int64_t seq_offset =
                 quantized ? 0 : std::int64_t(pc.sequence) * p.seq_stride;
-            const __half* full_k = quantized ? static_cast<const __half*>(full_stage_k.p)
+            const __half* full_k = quantized ? static_cast<const __half*>(staging.k.p)
                                              : static_cast<const __half*>(p.k.p) + seq_offset;
-            const __half* full_v = quantized ? static_cast<const __half*>(full_stage_v.p)
+            const __half* full_v = quantized ? static_cast<const __half*>(staging.v.p)
                                              : static_cast<const __half*>(p.v.p) + seq_offset;
             if (seals) {
                 const std::int64_t kv_floats = std::int64_t(kv_heads) * head_dim;
@@ -2180,8 +2180,8 @@ struct Executor::Impl {
             if (!p.full) {
                 keep.src_k           = static_cast<const __half*>(p.k.p) + seq_offset;
                 keep.src_v           = static_cast<const __half*>(p.v.p) + seq_offset;
-                keep.dst_k           = static_cast<__half*>(staging_k.p);
-                keep.dst_v           = static_cast<__half*>(staging_v.p);
+                keep.dst_k           = static_cast<__half*>(staging.k.p);
+                keep.dst_v           = static_cast<__half*>(staging.v.p);
                 keep.src_head_stride = p.head_stride;
                 keep.dst_head_stride = stage_stride;
                 keep.src_ring        = p.ring;
@@ -2189,8 +2189,8 @@ struct Executor::Impl {
                 keep.begin           = std::max(0, first - window);
                 keep.end             = first;
                 kernels::ring_copy(keep, stream);
-                qa.k_cache     = static_cast<__half*>(staging_k.p);
-                qa.v_cache     = static_cast<__half*>(staging_v.p);
+                qa.k_cache     = static_cast<__half*>(staging.k.p);
+                qa.v_cache     = static_cast<__half*>(staging.v.p);
                 qa.sequence    = 0;
                 qa.head_stride = stage_stride;
                 qa.ring        = prefill_ring;
@@ -2207,13 +2207,14 @@ struct Executor::Impl {
             if (quantized) {
                 // The piece's rows into the planes (slot = position, a branch pass's too), then
                 // every row up to the piece's end back into the staging as the planes hold them.
+                const int common = branching ? first + int(shared) : INT_MAX;
                 store_rows(p, full_k, full_v, p.head_stride, first, pc.t, first,
-                           int(pc.sequence), nullptr, nullptr);
+                           int(pc.sequence), nullptr, nullptr, common);
                 for (const auto& [plane, dst] :
                      {std::pair{p.k_plane, full_k}, std::pair{p.v_plane, full_v}}) {
                     if (!attends) { break; }
                     kernels::KvLoadArgs load;
-                    load.src             = plane;
+                    load.src             = KvRowTransforms::for_history(plane, common);
                     load.sequence        = int(pc.sequence);
                     load.begin           = 0;
                     load.end             = first + pc.t;
@@ -2225,8 +2226,8 @@ struct Executor::Impl {
             }
             if (!attends) { continue; }
             float* piece_q = q + std::int64_t(pc.row) * q_floats;
-            if (quantized && p.k_plane.rotated) {
-                ops::kv128::rotate_queries(piece_q, std::int64_t(pc.t) * query_heads, stream);
+            if (quantized && (p.k_plane.rotated || p.k_plane.hadamard)) {
+                ops::kv128::rotate_queries(piece_q, std::int64_t(pc.t) * query_heads, stream, p.k_plane.hadamard);
             }
             gguf::FlashAttentionArgs fa;
             fa.head_dim       = head_dim;
@@ -2235,8 +2236,8 @@ struct Executor::Impl {
             fa.tokens         = pc.t;
             fa.q              = piece_q;
             fa.q_token_stride = q_floats;
-            fa.k = p.full ? full_k : static_cast<const __half*>(staging_k.p);
-            fa.v = p.full ? full_v : static_cast<const __half*>(staging_v.p);
+            fa.k               = p.full ? full_k : static_cast<const __half*>(staging.k.p);
+            fa.v               = p.full ? full_v : static_cast<const __half*>(staging.v.p);
             fa.row_bytes  = std::int64_t(head_dim) * 2;
             fa.head_bytes = (p.full ? p.head_stride : stage_stride) * 2;
             fa.slots      = p.full ? pc.full_slots : prefill_ring;
@@ -2285,8 +2286,8 @@ struct Executor::Impl {
                 kernels::RingCopyArgs back = keep;
                 std::swap(back.src_head_stride, back.dst_head_stride);
                 std::swap(back.src_ring, back.dst_ring);
-                back.src_k = static_cast<const __half*>(staging_k.p);
-                back.src_v = static_cast<const __half*>(staging_v.p);
+                back.src_k = static_cast<const __half*>(staging.k.p);
+                back.src_v = static_cast<const __half*>(staging.v.p);
                 back.dst_k = static_cast<__half*>(p.k.p) + seq_offset;
                 back.dst_v = static_cast<__half*>(p.v.p) + seq_offset;
                 back.begin = std::max(0, kept - window);
@@ -2602,7 +2603,11 @@ struct Executor::Impl {
             qa.sequences   = static_cast<const std::int32_t*>(d_sequences.p);
             const bool quantized = p.full && kv.quantized();
             const bool seals     = p.full && kv.sealed();
-            if (seals || quantized) {
+            const bool fused =
+                quantized && kv.key == KvCoding::Mxfp8 && kv.value == KvCoding::Mxfp8;
+            if (fused) {
+                kernels::qkv_post_mxfp8(qa, p.k_plane, p.v_plane, stream);
+            } else if (seals || quantized) {
                 // Row r's K and V at a workspace staging: a sealed call's rows [r][KV heads][D],
                 // a quantized block's [KV heads][r][D], then into the planes at its sequence and
                 // position.
@@ -2627,13 +2632,13 @@ struct Executor::Impl {
                 qa.ring        = p.ring;
                 qa.slots       = tree ? static_cast<const std::int32_t*>(d_slots.p) : nullptr;
             }
-            kernels::qkv_post(qa, stream);
-            if (quantized) {
+            if (!fused) { kernels::qkv_post(qa, stream); }
+            if (quantized && !fused) {
                 store_rows(p, qa.k_cache, qa.v_cache, qa.head_stride, 0, b, 0, 0,
                            static_cast<const std::int32_t*>(d_positions.p),
                            static_cast<const std::int32_t*>(d_sequences.p));
-                if (p.k_plane.rotated) {
-                    ops::kv128::rotate_queries(q, std::int64_t(b) * query_heads, stream);
+                if (p.k_plane.rotated || p.k_plane.hadamard) {
+                    ops::kv128::rotate_queries(q, std::int64_t(b) * query_heads, stream, p.k_plane.hadamard);
                 }
             }
             auto* gated = static_cast<__nv_bfloat16*>(
@@ -2684,6 +2689,10 @@ struct Executor::Impl {
             return;
         }
         GraphEntry& entry = graphs[key];
+        if (entry.eager) {
+            body();
+            return;
+        }
         if (!entry.warmed) {
             body();
             entry.warmed = true;
@@ -2696,11 +2705,18 @@ struct Executor::Impl {
         if (!entry.executable.ready()) {
             // Its kernels release their dependents early (pdl::arch_enter_glue), so the captured
             // launches become programmatic dependents on an sm_90+ device.
-            entry.definition.capture(stream, [&] {
-                const pdl::ArchScope dependents;
+            const auto capture = [&] {
+                entry.definition.capture(stream, [&] {
+                    const pdl::ArchScope dependents;
+                    body();
+                });
+            };
+            if (!entry.executable.install(entry.definition, options.allow_eager_on_oom, capture)) {
+                entry.definition.reset();
+                entry.eager = true;
                 body();
-            });
-            entry.executable.instantiate(entry.definition);
+                return;
+            }
         }
         entry.executable.launch(stream);
     }
@@ -2712,7 +2728,10 @@ struct Executor::Impl {
     template <typename Body>
     void run_team_graph(GraphEntry& entry, Body&& body) {
         if (!entry.captured) {
+            bool entered      = false;
             const auto ranked = [&] {
+                entered = true;
+                if (!team->all(rank, true)) { return; }
                 // Its kernels release their dependents early (pdl::arch_enter_glue), so the
                 // captured launches become programmatic dependents on an sm_90+ device.
                 const pdl::ArchScope dependents;
@@ -2723,14 +2742,23 @@ struct Executor::Impl {
                 });
             };
             if (root()) {
-                entry.definition.capture(stream, ranked);
-                entry.executable.instantiate(entry.definition);
+                entry.eager =
+                    !entry.executable.install(entry.definition, options.allow_eager_on_oom,
+                                              [&] { entry.definition.capture(stream, ranked); });
+                // A failed BeginCapture must also release peers waiting to fork.
+                if (!entered) { (void)team->all(rank, false); }
+                if (entry.eager) { entry.definition.reset(); }
             } else {
                 ranked();
             }
             // Other streams remain in capture until rank 0 ends it. Keep the replay's
             // join events outside the graph.
-            team->meet(rank);
+            // All ranks must leave capture and agree before any rank issues the eager body.
+            if (!team->all(rank, !entry.eager)) {
+                entry.eager = true;
+                body();
+                return;
+            }
             entry.captured = true;
         }
         team->join(rank);
@@ -3174,12 +3202,12 @@ struct Executor::Impl {
     }
 
     void load_image(std::uint32_t sequence, const SequenceImage& image,
-                    std::span<std::byte* const> pages, std::size_t page_bytes) {
+                    std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page) {
         if (image.position > options.max_context) {
             throw std::invalid_argument("muse_glimmer load_image: invalid image");
         }
         back(sequence, image.position);
-        copy_image(sequence, image.position, pages, page_bytes, false, false);
+        copy_image(sequence, image.position, pages, page_bytes, false, false, first_page);
         positions.at(sequence) = image.position;
         lora_keys.at(sequence) = image.lora;
         image_floors.loaded(sequence);
@@ -3349,8 +3377,7 @@ ExecutorMemory Executor::rank_memory(std::size_t rank) const {
                           .vision_pinned_bytes = impl.tower ? impl.tower->pinned_bytes() : 0};
     memory.workspace_bytes = impl.workspace_bytes + impl.media_io_bytes + impl.mask_full.bytes +
                              impl.lora_vectors.bytes + impl.lora_owners.bytes +
-                             impl.lora_scales.bytes + impl.full_stage_k.bytes +
-                             impl.full_stage_v.bytes +
+                             impl.lora_scales.bytes +
                              (team_ ? team_->exchange().device_bytes() : 0);
     return memory;
 }
@@ -3396,16 +3423,16 @@ std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
 }
 
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
-                          std::span<std::byte* const> pages, std::size_t page_bytes) {
+                          std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page) {
     if (!team_) {
-        impl_->load_image(sequence, image, pages, page_bytes);
+        impl_->load_image(sequence, image, pages, page_bytes, first_page);
         return;
     }
     if (image.position > impl_->options.max_context) {
         throw std::invalid_argument("muse_glimmer load_image: invalid image");
     }
     each_rank([&](Impl& impl) { impl.back(sequence, image.position); }, false);
-    copy_team_image(sequence, image.position, pages, page_bytes, false, false, 0);
+    copy_team_image(sequence, image.position, pages, page_bytes, false, false, first_page);
     each_rank(
         [&](Impl& impl) {
             impl.positions.at(sequence) = image.position;

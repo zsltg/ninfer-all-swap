@@ -36,6 +36,7 @@
 #include "core/tensor.h"
 #include "models/expert_profile.h"
 #include "models/inkling2/kv_format.h"
+#include "models/kv_pages.h"
 #include "models/inkling2/model.h"
 #include "models/score_rows.h"
 #include "ninfer/model_enums.h"
@@ -79,9 +80,11 @@ struct ExecutorOptions {
     // one whole context; otherwise such a run does not start.
     bool share_context = false;
     bool cuda_graphs            = true;
+    bool allow_eager_on_oom = false;
     // The KV cache's storage (kv_format.h): F16 (bf16, the default, or fp16), or the quantized
     // full-attention visits of rk8v4 / rk4v4 — the windowed visits' rings stay F16 whatever this
     // says.
+    KvTransforms kv_transforms;
     KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
     // Which keys and values the core's passes keep (--loop-kv). LastFull: an earlier pass's
     // full-attention visit of a core layer owns no store; it writes its rows of a call into the
@@ -183,8 +186,10 @@ struct SequenceSnapshot {
 // A sequence's state in host memory, laid out as image_bytes() sizes it: its rings, its
 // full-attention rows below `position` and a drafter's ring slots of the positions before it.
 struct SequenceImage {
+    // Weak device references are local to the pool. The file codec stores only state identity.
     std::uint32_t position = 0;
     std::array<std::uint64_t, 2> lora{};
+    mutable KvPrefix prefix{};
 };
 
 // An image's rows in a prompt call: the call's rows from `row` on, as many as `embeddings` holds
@@ -244,6 +249,8 @@ public:
     // The pool's pages, and those a sequence's first `tokens` positions take
     // (runtime/engine/kv_page_pool.h).
     [[nodiscard]] std::uint32_t kv_pool_pages() const noexcept;
+    // Worker only. Shared groups count once regardless of the number of logical grants.
+    [[nodiscard]] std::uint32_t occupied_pages() const noexcept;
     [[nodiscard]] std::uint32_t pages_for(std::uint32_t sequence, std::uint32_t tokens) const;
     // Logit rows of a column: the unpadded vocabulary.
     [[nodiscard]] std::uint32_t vocab() const noexcept;
@@ -344,8 +351,8 @@ public:
     // without ExecutorOptions::image_blocks), and ImageFloors::take.
     [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t position) const;
     std::uint32_t take_image_floor(std::uint32_t sequence);
-    void load_image(std::uint32_t sequence, const SequenceImage& image,
-                    std::span<std::byte* const> pages, std::size_t page_bytes);
+    std::uint64_t load_image(std::uint32_t sequence, const SequenceImage& image,
+                    std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page = 0);
 
     // Whether prompt calls may carry images.
     [[nodiscard]] bool vision() const noexcept;

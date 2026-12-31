@@ -1,10 +1,20 @@
 #pragma once
 
+#include "core/device_buffer.h"
+
 #include <cuda_runtime.h>
 
 #include <functional>
+#include <memory>
 
 namespace ninfer {
+
+struct WorkTrace;
+
+// Only a graph allocation before submission can be retried as eager work.
+struct GraphMemoryExhausted : DeviceMemoryExhausted {
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
+};
 
 class DecodeGraphDefinition {
 public:
@@ -25,6 +35,7 @@ public:
 
 private:
     friend class DecodeGraphExecutable;
+    std::shared_ptr<WorkTrace> work_;
     cudaGraph_t graph_ = nullptr;
 };
 
@@ -40,12 +51,17 @@ public:
 
     void instantiate(const DecodeGraphDefinition& definition);
     void update(const DecodeGraphDefinition& definition);
+    // Install or rebind before any part of the call launches. False retires this shape.
+    // prepare can capture the definition and any of its conditional children.
+    [[nodiscard]] bool install(const DecodeGraphDefinition& definition, bool allow_eager,
+                               const std::function<void()>& prepare = {});
     void upload(cudaStream_t stream);
     void launch(cudaStream_t stream);
     [[nodiscard]] bool ready() const noexcept;
     void reset() noexcept;
 
 private:
+    std::shared_ptr<WorkTrace> work_;
     cudaGraphExec_t exec_ = nullptr;
 };
 

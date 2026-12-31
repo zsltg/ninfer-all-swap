@@ -20,6 +20,7 @@
 #include "models/flint/model.h"
 #include "models/score_rows.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/kv_transforms.h"
 
 #include <cuda_runtime.h>
 
@@ -52,6 +53,7 @@ struct ExecutorOptions {
     std::uint32_t prefill_chunk = 2048; // prompt tokens per forward()
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
+    bool allow_eager_on_oom = false;
     // Drafts a DSpine drafter proposes per sequence a round (0: no drafter); a verification's
     // rows, the anchors and drafts of all its sequences, are at most 8.
     std::uint32_t draft_tokens = 0;
@@ -82,6 +84,7 @@ struct ExecutorOptions {
     ExpertDiskReads expert_disk{};
     // The full-attention blocks' KV storage (kv_format.h); BFloat16 and Float16 select the F16
     // cache.
+    KvTransforms kv_transforms;
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
     // full-attention rows (0: none; --kv-page-budget).
@@ -279,7 +282,7 @@ public:
     std::uint32_t take_image_floor(std::uint32_t sequence);
     // Makes the sequence hold the image's state.
     void load_image(std::uint32_t sequence, const SequenceImage& image,
-                    std::span<std::byte* const> pages, std::size_t page_bytes);
+                    std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page = 0);
 
 private:
     struct Impl;

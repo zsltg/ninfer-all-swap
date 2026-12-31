@@ -4135,7 +4135,7 @@ void g2_models_cache_dir_and_prefix_cache_rules() {
             pcf_b.string() +
             "\n"
             "[no_reuse]\nmodel = /models/nr.ninfer\nprefix-reuse = false\n"
-            "[hybrid_alt]\nmodel = /models/ha.ninfer\nuse-alt-prefix-caching = true\n";
+            "[hybrid_alt]\nmodel = /models/ha.ninfer\ndevice-snapshot-slots = 4\n";
 
         const auto catalog = build_catalog(
             std::nullopt, ninfer::product::parse_config_text(ini), {}, {}, cache_root, 32ULL);

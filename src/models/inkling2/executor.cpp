@@ -1,7 +1,10 @@
+#include "ops/kv_cache/row128_rotate.h"
 #include "models/inkling2/executor.h"
 
 #include "core/decode_graph.h"
 #include "core/device_buffer.h"
+#include "models/kv_row_transforms.h"
+#include <climits>
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
@@ -212,6 +215,7 @@ struct VisitPlan {
 };
 
 struct GraphEntry {
+    bool eager = false;
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     bool warmed = false;
@@ -294,6 +298,7 @@ struct Executor::Impl {
     KvFormat kvfmt;                 // the full-attention visits' storage
     models::SealedSequences sealed; // a sealed run's full visits' calls (kvfmt.sealed())
     DeviceBuffer staging_k, staging_v;
+    KvRowTransforms row_transforms;
     bool growing = false;
     // Visit-by-visit prompt spans (forward_span): with host or disk experts, every chunk of a span
     // passes a visit before any passes the next, so the visit's missing experts cross the bus once
@@ -320,8 +325,11 @@ struct Executor::Impl {
     std::unique_ptr<DeviceKVPagePool> pool;
     std::unique_ptr<KVExecutionTablePool> tables;
     std::vector<KVExecutionRowLease> execution_rows;
-    std::vector<DeviceKVPageReservation> page_reservations; // per sequence, the admission grant
-    std::vector<std::vector<DeviceKVPageLease>> owned_leases;
+    // The device allocation is fixed. Logical rows share physical groups across visits.
+    std::vector<DeviceKVPageLease> physical;
+    KvPages mappings;
+    std::vector<std::uint32_t> grants;
+    std::uint32_t granted = 0;
     static constexpr std::uint32_t page_tokens = kPagedKVPageSize;
     std::uint32_t lane_pages       = 0; // page groups a lane may reach (its full window)
     std::uint32_t pool_pages       = 0; // the pool's capacity
@@ -539,6 +547,7 @@ struct Executor::Impl {
             }
         }
         const int sequences  = int(options.sequences);
+        kv_bytes += row_transforms.prepare(options.kv_transforms, sequences, kv_heads);
         const std::vector<int> stores = loop_stores(schedule);
         const std::size_t row_f16 = std::size_t(kD) * sizeof(__half);
         const std::size_t full_slot_bytes = full_position_bytes() * std::size_t(sequences);
@@ -1180,6 +1189,7 @@ struct Executor::Impl {
                            round_up(std::size_t(columns) * head_tiles.n * 4, 256);
         }
         o.cuda_graphs = options.cuda_graphs;
+        o.allow_eager_on_oom = options.allow_eager_on_oom;
         return o;
     }
 
@@ -1534,10 +1544,9 @@ struct Executor::Impl {
         auto* h    = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * hidden * 4).data);
         token_rows(static_cast<const std::int32_t*>(d_tokens.p), 1, h, hidden, stream);
         kernels::rms_norm(h, embedding_norm, hidden, 1, eps, nullptr, stream, {}, h);
-        for (int i = 1; i < b; ++i) {
-            CUDA_CHECK(cudaMemcpyAsync(h + std::int64_t(i) * hidden, d.mask_embedding,
-                                       std::size_t(hidden) * 4, cudaMemcpyDeviceToDevice, stream));
-        }
+        kernels::spark_prepare(h + hidden, d.mask_embedding, hidden, b - 1,
+                               static_cast<float*>(d.state.p), static_cast<std::int32_t*>(d.prev.p),
+                               static_cast<const std::int32_t*>(d_tokens.p), stream);
         kernels::Rows rows;
         rows.positions = static_cast<const std::int32_t*>(d_positions.p);
         rows.sequences = static_cast<const std::int32_t*>(d_sequences.p);
@@ -1571,8 +1580,15 @@ struct Executor::Impl {
         auto* partial = static_cast<float*>(workspace->alloc_bytes(
             kernels::attention_workspace_floats(b, query_heads,
                                                 std::max(decode_splits_full, splits_sliding)) * 4).data);
+        bool first = true;
         for (const SparkLayer& l : d.layers) {
-            kernels::rms_norm(h, l.attention_norm, hidden, b, deps, xb, stream, x.rows);
+            if (first) {
+                kernels::rms_norm(h, l.attention_norm, hidden, b, deps, xb, stream, x.rows);
+                first = false;
+            } else {
+                kernels::add_rms_norm(h, y, l.attention_norm, hidden, b, deps, xb, x.rows, stream,
+                                      nullptr, 0, b);
+            }
             mul(l.query, x.base, xb, qv, q);
             mul(l.key, x.base, xb, kv, 2 * kvd, 0);
             mul(l.value, x.base, xb, kv, 2 * kvd, kvd);
@@ -1615,28 +1631,27 @@ struct Executor::Impl {
             aa.out_q       = attn.rows;
             kernels::attention(aa, stream);
             mul(l.output, attn.base, attn_b, y, hidden);
-            kernels::add_rows(h, y, hidden, hidden, b, stream);
-            kernels::rms_norm(h, l.ffn_norm, hidden, b, deps, xb, stream, x.rows);
+            kernels::add_rms_norm(h, y, l.ffn_norm, hidden, b, deps, xb, x.rows, stream,
+                                  nullptr, 0, b);
             mul(l.gate, x.base, xb, gu, 2 * w, 0);
             mul(l.up, x.base, xb, gu, 2 * w, w);
             kernels::silu_mul(gu, w, b, mid, stream);
             if (!bf16) { gguf::quantize_vector_activation(mid, w, b, nullptr, act, stream); }
             mul(l.down, act, mid, y, hidden);
-            kernels::add_rows(h, y, hidden, hidden, b, stream);
         }
         auto* final_rows = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * hidden * 4).data);
-        kernels::rms_norm(h, d.final_norm, hidden, b, deps, nullptr, stream, {}, final_rows);
         // The head's products of the rows the k steps read (1..k), in their rows of `base`.
         auto* base = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * vocab * 4).data);
         if (rotated || !is_gguf(head.qtype)) {
             auto* head_in = static_cast<__nv_bfloat16*>(
                 workspace->alloc_bytes(std::size_t(k) * hidden * 2).data);
-            kernels::rms_norm(h + hidden, d.final_norm, hidden, k, deps, head_in, stream);
+            kernels::add_rms_norm(h, y, d.final_norm, hidden, b, deps, head_in, {}, stream,
+                                  final_rows, 1, k);
             head_f32(Tensor(head_in, DType::BF16, {hidden, k}), base + vocab, vocab);
         } else {
             const Q8Act head_in = alloc_q8(hidden, k);
-            kernels::rms_norm(h + hidden, d.final_norm, hidden, k, deps, nullptr, stream,
-                              head_in.rows);
+            kernels::add_rms_norm(h, y, d.final_norm, hidden, b, deps, nullptr, head_in.rows,
+                                  stream, final_rows, 1, k);
             vector_f32(head_in.base, head, k, base + vocab, vocab);
         }
         // Each step's candidates: the kSparkCandidates largest head products of its row.
@@ -1650,8 +1665,6 @@ struct Executor::Impl {
                                   stream);
         auto* scratch = static_cast<float*>(
             workspace->alloc_bytes(kernels::spark_step_floats() * 4).data);
-        CUDA_CHECK(cudaMemsetAsync(d.state.p, 0, d.state.bytes, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d.prev.p, d_tokens.p, 4, cudaMemcpyDeviceToDevice, stream));
         kernels::SparkStepArgs sa;
         sa.weight       = d.joint;
         sa.bias         = d.joint_bias;
@@ -2005,7 +2018,7 @@ struct Executor::Impl {
     void count_backed() {
         std::uint64_t bytes = kv_fixed;
         if (paged) {
-            const std::uint32_t groups = pool != nullptr ? pool->allocated_pages() : 0;
+            const auto groups = mappings.capacity() - mappings.free_pages();
             bytes += std::uint64_t(groups) * page_group_bytes;
             // Only the engine thread changes leases. Observers read the high-water mark.
             if (bytes > kv_peak.load(std::memory_order_relaxed)) {
@@ -2101,11 +2114,7 @@ struct Executor::Impl {
 
     void release(std::uint32_t sequence) {
         if (paged) {
-            auto& pages = owned_leases[sequence];
-            if (pages.empty()) { return; }
-            CUDA_CHECK(ninfer::wait_for_stream(stream));
-            pages.clear();
-            count_backed();
+            trim_pages(sequence, 0);
             return;
         }
         if (!growing || sequence_areas.empty() || sequence_areas.front()->backed[sequence] == 0) { return; }
@@ -2116,26 +2125,66 @@ struct Executor::Impl {
         delivery->grow_cache();
     }
 
-    // Append only the new suffix. Existing pages stay mapped while a cached sequence grows.
+    DeviceKVPageHandle page_handle(std::uint32_t sequence, std::size_t page) const {
+        return physical.at(mappings.row(sequence).at(page)).handle();
+    }
+
+    void publish_pages(std::uint32_t sequence, std::uint32_t first) {
+        if (first >= grants[sequence]) { return; }
+        std::vector<DeviceKVPageHandle> pages;
+        pages.reserve(grants[sequence] - first);
+        for (auto i = first; i < grants[sequence]; ++i) {
+            pages.push_back(page_handle(sequence, i));
+        }
+        tables->publish(execution_rows[sequence].handle(), first, pages, RankStreams(stream));
+        // Graphs replay on other streams.
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+    }
+
+    void trim_pages(std::uint32_t sequence, std::uint32_t count) {
+        auto& grant = grants.at(sequence);
+        if (count >= grant) { return; }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        mappings.trim(sequence, count);
+        granted -= grant - count;
+        grant = count;
+        count_backed();
+    }
+
+    // Admission promises the writable tail even if all other readers keep their pages.
     [[nodiscard]] bool reserve_pages_impl(std::uint32_t sequence, std::uint32_t tokens) {
         if (!paged) { return true; }
         const auto count = std::uint32_t((std::uint64_t(tokens) + page_tokens - 1) / page_tokens);
-        auto& pages      = owned_leases.at(sequence);
-        if (count <= pages.size()) { return true; }
-        const auto first = std::uint32_t(pages.size());
-        auto& grant      = page_reservations[sequence];
-        if (count > lane_pages || !pool->can_resize_reservation(grant, count - first)) {
+        const auto first = grants.at(sequence);
+        if (count <= first) { return true; }
+        if (count > lane_pages || count - first > pool_pages - granted ||
+            !mappings.reserve(sequence, count)) {
             return false;
         }
-        pool->resize_reservation(grant, count - first);
-        pool->materialize(grant, count, pages);
-        tables->publish(execution_rows[sequence].handle(), first,
-                        std::span<const DeviceKVPageLease>(pages).subspan(first),
-                        RankStreams(stream));
-        // A replay on a different stream must see the row before it can address the new pages.
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        granted += count - first;
+        grants[sequence] = count;
+        publish_pages(sequence, first);
         count_backed();
         return true;
+    }
+
+    // The rings and the partial page belong to the sequence. A rewind into a shared
+    // group copies that one group before the first write. A complete replacement
+    // (including an image load) has no partial group to keep.
+    void remap(std::uint32_t sequence, std::size_t keep, const KvPrefix* prefix, bool partial) {
+        if (!paged) { return; }
+        const bool changed = mappings.remap(sequence, keep, prefix, partial,
+            [&](std::int32_t from, std::int32_t to) {
+                pool->copy_page(physical[from].handle(), physical[to].handle(), RankStreams(stream));
+            });
+        if (changed) {
+            publish_pages(sequence, 0);
+            count_backed();
+        }
+    }
+
+    void writable_from(std::uint32_t sequence, std::uint32_t position) {
+        if (paged) { remap(sequence, position / page_tokens, nullptr, position % page_tokens != 0); }
     }
 
     void build_pool() {
@@ -2178,12 +2227,14 @@ struct Executor::Impl {
         tables = std::make_unique<KVExecutionTablePool>(DeviceSpan{pool_buffer->p, bytes},
                                                         tables_layout, *pool);
         execution_rows.resize(options.sequences);
-        owned_leases.resize(options.sequences);
-        page_reservations.clear();
+        grants.resize(options.sequences);
+        mappings.allocate(options.sequences, lane_pages, pool_pages);
+        physical.reserve(pool_pages);
+        auto grant = pool->reserve(pool_pages);
+        if (!grant) { throw std::logic_error("Inkling 2: incomplete physical page pool"); }
+        pool->materialize(*grant, pool_pages, physical);
         for (std::uint32_t s = 0; s < options.sequences; ++s) {
             execution_rows[s] = tables->acquire(int(s));
-            owned_leases[s].reserve(lane_pages);
-            page_reservations.push_back(pool->make_empty_reservation());
         }
         if (kvfmt.sealed()) {
             models::SealedPagePool pages{
@@ -2191,7 +2242,7 @@ struct Executor::Impl {
                 .pages = std::int32_t(pool_pages),
                 .find  = [this](std::uint32_t sequence, std::uint32_t page) {
                     const KVPlaneByteRange held =
-                        pool->plane_page_range(0, owned_leases[sequence].at(page).handle());
+                        pool->plane_page_range(0, page_handle(sequence, page));
                     const auto at = static_cast<const std::uint8_t*>(held.base) -
                                     static_cast<const std::uint8_t*>(pool->plane(0).data);
                     return std::uint32_t(std::size_t(at) / held.bytes);
@@ -3500,6 +3551,12 @@ struct Executor::Impl {
             };
             k_view = view(kvp.k_codes, kvp.k_scales, kvfmt.key.coding, kvp.pool_plane);
             v_view = view(kvp.v_codes, kvp.v_scales, kvfmt.value.coding, kvp.pool_plane + 2);
+            row_transforms.bind(k_view, v_view);
+            if (c.rows.starts) {
+                const int common = c.rows.first + c.rows.shared;
+                k_view = KvRowTransforms::for_history(k_view, common);
+                v_view = KvRowTransforms::for_history(v_view, common);
+            }
         }
         // The pieces of a shared pass, else the call itself (row 0).
         std::vector<std::pair<Call, int>> parts;
@@ -3619,6 +3676,10 @@ struct Executor::Impl {
                     stores[i].dst             = *planes[i];
                 }
                 kernels::kv_store_pair(stores[0], stores[1], stream);
+                if (k_view.hadamard) {
+                    ops::kv128::rotate_queries(qa.q_out, std::int64_t(pt) * query_heads, stream,
+                                               k_view.hadamard);
+                }
             }
             if (part.chunk) {
                 const auto [begin, end] = kept_history(part);
@@ -4705,6 +4766,10 @@ struct Executor::Impl {
             return;
         }
         GraphEntry& entry = graphs[key];
+        if (entry.eager) {
+            body();
+            return;
+        }
         if (!entry.warmed) {
             CUDA_CHECK(ninfer::wait_for_stream(stream));
             body();
@@ -4714,11 +4779,18 @@ struct Executor::Impl {
         if (!entry.executable.ready()) {
             // Its kernels release their dependents early (pdl::arch_enter_glue), so the captured
             // launches become programmatic dependents on an sm_90+ device.
-            entry.definition.capture(stream, [&] {
-                const pdl::ArchScope dependents;
+            const auto capture = [&] {
+                entry.definition.capture(stream, [&] {
+                    const pdl::ArchScope dependents;
+                    body();
+                });
+            };
+            if (!entry.executable.install(entry.definition, options.allow_eager_on_oom, capture)) {
+                entry.definition.reset();
+                entry.eager = true;
                 body();
-            });
-            entry.executable.instantiate(entry.definition);
+                return;
+            }
         }
         if (delivery) { delivery->settle(); }
         entry.executable.launch(stream);
@@ -5050,13 +5122,14 @@ struct Executor::Impl {
         return bytes + (spine ? spine->image_bytes(position) : 0);
     }
 
-    void copy_image(std::uint32_t sequence, std::uint32_t position, std::span<std::byte* const> pages,
+    std::uint64_t copy_image(std::uint32_t sequence, std::uint32_t position, std::span<std::byte* const> pages,
                     std::size_t page_bytes, bool save, bool checkpoint,
-                    std::size_t first_page = 0) {
+                    std::size_t first_page = 0, std::size_t resident = 0) {
         if (page_bytes == 0 || pages.size() < (image_bytes(position) + page_bytes - 1) / page_bytes) {
             throw std::invalid_argument("inkling2 image: pages do not hold the image");
         }
         std::size_t at = 0;
+        std::uint64_t copied = 0;
         const auto copy = [&](std::uint8_t* device, std::size_t bytes) {
             while (bytes > 0) {
                 const std::size_t in_page = std::min(bytes, page_bytes - at % page_bytes);
@@ -5065,6 +5138,7 @@ struct Executor::Impl {
                     // held already
                 } else {
                     copy_image_run(device, host, in_page, save, stream);
+                    copied += in_page;
                 }
                 device += in_page;
                 bytes -= in_page;
@@ -5085,11 +5159,15 @@ struct Executor::Impl {
                                                                     : kv_code_bytes(coding));
                     for (int h = 0; h < (kvfmt.sealed() ? 1 : kv_heads); ++h) {
                         for (auto pos = begin; pos < end;) {
-                            const auto page = owned_leases[sequence].at(pos / page_tokens).handle();
+                            const auto page = page_handle(sequence, pos / page_tokens);
                             const auto range = pool->plane_page_range(p.pool_plane + plane, page);
                             auto* ptr = static_cast<std::uint8_t*>(const_cast<void*>(range.base));
                             const auto n = std::min(end - pos, page_tokens - pos % page_tokens);
-                            copy(ptr + (h * page_tokens + pos % page_tokens) * row, n * row);
+                            if (pos / page_tokens < resident) {
+                                at += n * row;
+                            } else {
+                                copy(ptr + (h * page_tokens + pos % page_tokens) * row, n * row);
+                            }
                             pos += n;
                         }
                     }
@@ -5131,6 +5209,7 @@ struct Executor::Impl {
         copy(static_cast<std::uint8_t*>(checkpoint ? history_kept.p : history.p) + sequence * bytes,
              bytes);
         if (spine) { spine->copy_image(spine->lane(sequence, checkpoint ? 1 : 0), position, copy); }
+        return copied;
     }
 
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
@@ -5138,18 +5217,23 @@ struct Executor::Impl {
                              std::size_t first_page) {
         const std::uint32_t position = at != nullptr ? at->position : positions.at(sequence);
         copy_image(sequence, position, pages, page_bytes, true, at != nullptr, first_page);
-        return {position};
+        return {.position = position, .prefix = mappings.capture(sequence, position / page_tokens)};
     }
 
-    void load_image(std::uint32_t sequence, const SequenceImage& image,
-                    std::span<std::byte* const> pages, std::size_t page_bytes) {
+    std::uint64_t load_image(std::uint32_t sequence, const SequenceImage& image,
+                    std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page) {
         if (image.position > options.max_context) {
             throw std::invalid_argument("inkling2 load_image: invalid image");
         }
         back(sequence, image.position);
-        copy_image(sequence, image.position, pages, page_bytes, false, false);
+        const auto resident = mappings.resident(image.prefix);
+        remap(sequence, resident, &image.prefix, false);
+        const auto copied = copy_image(sequence, image.position, pages, page_bytes, false, false,
+                                       paged ? 0 : first_page, resident);
+        image.prefix = mappings.capture(sequence, image.position / page_tokens);
         stand(sequence, image.position);
         image_floors.loaded(sequence);
+        return copied;
     }
 
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out) {
@@ -5159,6 +5243,7 @@ struct Executor::Impl {
 
     void restore(std::uint32_t sequence, const SequenceSnapshot& from) {
         copy_rings(sequence, false);
+        writable_from(sequence, from.position);
         stand(sequence, from.position);
         image_floors.lower(sequence, from.position);
     }
@@ -5193,6 +5278,7 @@ struct Executor::Impl {
     bool rewind(std::uint32_t sequence, std::uint32_t tokens) {
         const std::uint32_t at = positions.at(sequence);
         if (tokens > at || tokens > rewind_reach(sequence, at - tokens)) { return false; }
+        writable_from(sequence, at - tokens);
         positions[sequence] = at - tokens;
         image_floors.lower(sequence, at - tokens);
         return true;
@@ -5254,12 +5340,7 @@ bool Executor::reserve_pages(std::uint32_t sequence, std::uint32_t tokens) {
 }
 
 void Executor::trim_pages(std::uint32_t sequence, std::uint32_t tokens) {
-    auto& pages = impl_->owned_leases.at(sequence);
-    const auto count = (std::uint64_t(tokens) + kPagedKVPageSize - 1) / kPagedKVPageSize;
-    if (count >= pages.size()) { return; }
-    CUDA_CHECK(ninfer::wait_for_stream(impl_->stream));
-    pages.erase(pages.begin() + static_cast<std::ptrdiff_t>(count), pages.end());
-    impl_->count_backed();
+    impl_->trim_pages(sequence, pages_for(sequence, tokens));
 }
 
 bool Executor::paged_kv() const noexcept { return impl_->paged; }
@@ -5284,10 +5365,14 @@ std::uint32_t Executor::backed_positions(std::uint32_t sequence) const {
 }
 
 std::uint32_t Executor::held_pages(std::uint32_t sequence) const {
-    return static_cast<std::uint32_t>(impl_->owned_leases.at(sequence).size());
+    return impl_->grants.at(sequence);
 }
 
 std::uint32_t Executor::kv_pool_pages() const noexcept { return memory().kv_pages; }
+
+std::uint32_t Executor::occupied_pages() const noexcept {
+    return impl_->mappings.capacity() - static_cast<std::uint32_t>(impl_->mappings.free_pages());
+}
 
 std::uint32_t Executor::pages_for(std::uint32_t, std::uint32_t tokens) const {
     return static_cast<std::uint32_t>((std::uint64_t(tokens) + kPagedKVPageSize - 1) /
@@ -5316,16 +5401,20 @@ std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
     return impl_->image_floors.take(sequence);
 }
 
-void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
-                          std::span<std::byte* const> pages, std::size_t page_bytes) {
+std::uint64_t Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
+                          std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page) {
     lora_keys_.at(sequence) = image.lora;
-    impl_->load_image(sequence, image, pages, page_bytes);
+    return impl_->load_image(sequence, image, pages, page_bytes, first_page);
 }
 
 void Executor::reset(std::uint32_t sequence, bool keep_pages) {
     impl_->stand(sequence, 0);
     impl_->image_floors.lower(sequence, 0);
-    if (!keep_pages || !impl_->paged) { impl_->release(sequence); }
+    if (keep_pages && impl_->paged) {
+        impl_->writable_from(sequence, 0);
+    } else {
+        impl_->release(sequence);
+    }
 }
 
 std::uint32_t Executor::position(std::uint32_t sequence) const {

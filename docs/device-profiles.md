@@ -48,7 +48,8 @@ at startup. Calibration has a separate scope, including on failure.
 The startup log reports the loaded image, free and total memory, throughput of supported instruction
 types, copy rates and elapsed time. The FP16 and FP32 accumulator tests use identical FP16 operands.
 Their relative speed can change on two cards of one model. It does not identify a firmware change.
-Unsupported operations report zero. The engine never changes a power limit or GPU firmware.
+A build that includes both 86 and 89 carries the Ada instructions for the FP8 probe.
+An 86-only build on Ada cannot measure that rate. Unsupported operations report zero. The engine never changes a power limit or GPU firmware.
 
 The local-memory probe uses two buffers of 16 to 128 MiB each, sized from L2. It releases them
 before the schedule trials. The Qwen3.5 context cache also tests both directions of pinned transfers.
@@ -111,9 +112,73 @@ built-in profile each. Calibration records the width; an entry without it applie
 no entry names the card's. With several GPUs (`--devices`), every distinct device gets its own
 profile.
 
-`--device-profile auto` (the default) follows the order above, `--device-profile calibrate` measures
-again and stores the result over the file's entry, and `--device-profile off` uses the compiled
-tables only.
+The CLI, server, perplexity evaluator and inference benchmark default to
+`--device-profile auto`. To keep startup measurements and skip all background choices,
+use `--device-profile startup`. For compiled routes only, use `--device-profile off`.
+Select `calibrate` to measure the full catalog at startup. Only `auto` runs idle trials.
+Set `--device-profile-path FILE` to select the local profile file.
+
+## Idle measurements
+
+In `auto`, the text Engine also checks products that it actually runs. It can compare
+two schedules when the scheduler parks. Use `startup` for latency-sensitive service.
+The worker checks for new requests between operations. CUDA can finish an operation
+that the worker already submitted. This can delay a request.
+
+| Product | What the worker compares |
+| --- | --- |
+| Dense GGUF Q4_K, Q5_K and Q6_K | Scalar and cooperative loads |
+| Dense GGUF PTQ1_0 on Ampere and later | Direct and staged loads |
+| Other dense GGUF vector formats, including IQ, Q4_0, Q8_0 and MXFP4 | Full and half grids with the same per-row arithmetic |
+| General BF16 matrix-vector product | Eight and four warps per block |
+| General FP8 and NVFP4 products with BF16 input | Warp count, staging, row tiles or cache policy, according to the shape |
+
+The table applies to individual projections, including eligible GGUF fused SiLU products.
+Grouped experts, row gathers, specialized kernels and wide prompts do not use these trials.
+A model can use several of the listed products, or none. The startup checks remain in effect.
+
+The worker uses a single GPU with a stable probe, a power limit and a temperature reading.
+Suspend mode, several ranks, a shared device in this process or battery operation can prevent trials.
+Other processes can still affect the results. On Blackwell, the worker measures only direct
+launches. Even an unsuccessful graph trial slowed later model replays in tests. Blackwell
+keeps the startup schedules for captured operations.
+
+The worker starts only if at least 1 GiB remains free after model loading. It reserves
+4.5 MiB of device workspace and 2.5 MiB of pinned RAM, plus CUDA resources for at most
+two trial graphs. Its separate weight buffer takes at most 1/32 of free memory or 192 MiB,
+whichever is smaller. It also limits the buffer to the payload of 0.25 ms of measured
+device copies and rounds down to whole MiB.
+If it cannot start, products keep their existing routes. No additional model weights
+or user data enter the trial buffers.
+
+1. The Engine counts actual calls, including launches of captured graphs. Capture alone does
+   not count. The trace omits conditional child graphs because the host cannot observe the branch.
+   Each graph records at most 32 distinct shapes. The Engine tracks up to 64.
+2. The worker waits for 1.5 seconds of inactivity after the scheduler parks. Cache preparation
+   can extend this interval. A new request interrupts the trial at the next operation boundary.
+   The worker retains complete comparison blocks in RAM and waits for another idle interval.
+3. At least four calls with the same shape qualify a product for a trial. The worker gives
+   priority to frequent, large products. It tests individual matrices and fused SiLU products
+   with up to eight columns. The row count, inner dimension and output stride cannot exceed
+   40,960. The full weights must fit in the buffer. The worker never times a smaller matrix.
+4. The worker compares both schedules on synthetic data. It requires identical output bytes.
+   Seven blocks alternate the launch order. The median gain must reach 5% with low dispersion.
+   At least six blocks must reach 2%. A second comparison must reach a median gain of 10%. It includes
+   input quantization for GGUF and repeats the whole product for native weights.
+   This test measures the product and its preparation. It cannot guarantee a faster model.
+5. The worker saves a winner in the local profile. The key includes dimensions, width, output
+   type, stride, fusion and graph or eager execution. A later eager launch or a new capture
+   can use the result. Existing graphs keep their original schedules. To bypass the learned
+   choices, restart with `startup`. Set `NINFER_PROFILE_DETAIL=1` for per-trial logs.
+
+Trials stop after 12 attempts, 48 interruptions, 2,048 submitted units or 50 ms of timed GPU
+samples. A sample longer than 0.5 ms also stops trials. These limits exclude host time.
+A sustained change in active clocks or the power limit clears the worker's choices for
+future launches and captures. Graphs already in use keep their schedules until recapture.
+Within the remaining budget it can measure again. Those results stay in memory until restart.
+
+Idle mode never submits a report. [Optional reports](#optional-calibration-reports)
+use measurements from a one-time calibration.
 
 ## Stale and outdated profiles
 
@@ -128,6 +193,11 @@ toolkit. Library-dependent keys include the cuBLASLt version. The build hashes g
 sources in `src/calibration/route_sources.cmake`. Keep the group lists current. For changes to
 the measurement policy outside those files, update the family revision in
 `src/calibration/route_environment.cpp`. The catalog digest records provenance.
+The file can hold several entries for one card. A different driver, runtime, power range,
+route revision or relevant throughput range gets a separate entry. Returning to a previous
+configuration restores its measurements. Another model can add keys to a compatible entry.
+At startup the engine checks each key independently across those entries. It chooses the
+smallest maximum deviation as a fraction of the tolerances below. The last write breaks a tie.
 Writers lock a sibling `.lock` file while they merge the new keys and replace the cache file.
 The operating system releases the lock when the writer closes the file or exits.
 
@@ -150,14 +220,87 @@ where the engine looks for it (`--out PATH` elsewhere); `--print` writes the sto
 `calibration` block, to stdout. `--detail` logs every candidate's time, `--only PREFIX` limits the
 run to route keys with that prefix, and `--no-ternary`, `--no-groupwise`, `--no-attention` and
 `--no-linear-attention` skip whole families. A limited run replaces only the keys it measured: the
-other keys retain their stamps for the same device, driver and runtime. Close other GPU work first: the measurement assumes an idle device.
+other keys retain their stamps. `--print` shows the updated entry for this environment. Close other GPU work first: the measurement assumes an idle device.
 
-Each candidate is timed through the same dispatch an inference call uses, on synthetic weights and
-caches of the model shapes. The timer reports the median of eleven runs. It normally flushes L2
-before each sample. A candidate replaces the compiled route only when it is at least 3 % faster, the win
-survives a second interleaved measurement, and its output matches the compiled route's to within
-5 %. Where one key steers the plain and the fused form of a dense GGUF product, the summed time of
-both decides, and neither may take over 3 % longer.
+The utility uses the inference dispatch with synthetic weights and caches of the model shapes.
+It normally flushes L2 before each sample. Reuse tests run the same product immediately before the sample.
+The utility checks candidate outputs against the compiled route. Some products require identical bits.
+Others allow a maximum difference of 5% of the largest absolute reference value.
+
+The offline utility makes a separate decision at each width.
+
+1. Measure the compiled route and each valid candidate. Each block contains 11 samples by default
+   (`--repeat`). Discard the lowest and highest fifth, rounded down, and average the remaining times.
+   For fewer than five samples, use the median.
+2. Keep candidates that beat half the configured margin and take at most 2% longer than the fastest
+   eligible candidate. The default margin is 3% (`--margin 0.03`).
+3. Measure the compiled route and the remaining candidates again. Repeat in reverse order.
+   Triple the samples per block for both passes if several candidates remain.
+   Do the same for one candidate when its initial gain exceeds the margin by at most two percentage points.
+4. Add the times from both new passes. A candidate must beat the compiled route by more than
+   the full margin. Each comparison uses the sum over all products for the key.
+   A slowdown over 3% on any one product disqualifies the candidate in either the initial or combined comparison.
+5. Keep the compiled route if no candidate qualifies. Otherwise, use the fastest confirmed candidate.
+   To check for ties, divide each candidate time by the compiled time in the same pass.
+   A tie requires overlapping ranges of these ratios and combined times within 1% of the fastest.
+   Resolve ties in catalog order. A consistent lead can therefore win even below 1% between two candidates.
+
+The initial times in the log can differ from the confirmation times. Close decisions can still change
+between runs. The limited startup check keeps its median, single candidate and time budget.
+Idle profiling uses its own comparisons. A new measurement revision separates previous sweep results
+from current ones in the local cache and in report groups.
+
+The offline utility checks three consecutive windows of compute and local copy rates.
+It allows 16 attempts and two seconds to start them per check. Each rate must agree within
+12% across the windows. The utility checks again during the run and before the save. Thermal
+slowdown, a power cap change over 12% or throughput drift over 15% stops the save and upload.
+The original file remains available. Close competing GPU applications before a retry.
+
+### Optional calibration reports
+
+The engine, server and automatic startup checks never submit a report.
+You can submit a single run from `ninfer-calibrate` or
+[review it in the desktop launcher](https://iamwavecut.github.io/ninfer-all/docs/desktop.html#review-a-calibration-report).
+
+- Use `ninfer-calibrate --report` to send this run after the local save. A configuration file cannot enable submission.
+- Use `ninfer-calibrate --no-report` to skip both the question and the upload. A configuration file can set `report = false`.
+- Use `ninfer-calibrate --print-report` to write the report JSON to standard output after the local save.
+  This skips the prompt and the upload. You can combine it with `--no-report`. The utility rejects
+  `--print-report` with `--report` or `--print`.
+- Without these options, the utility describes the report and asks once at the end if both input and stderr are terminals.
+  Only `y` or `yes` confirms. Enter, EOF and redirected input or stderr leave the profile local.
+  The utility never remembers consent.
+
+The developer can review the measurements for inclusion in built-in profiles. **No personal data or local files are in the report.**
+It excludes the GPU UUID, user and computer names, paths, prompts, models, configuration files and previous cache entries.
+The separate local `--print` output includes a UUID. Do not publish it as a contribution.
+
+The report includes only these fields.
+
+- GPU model and compute capability, SM count, total VRAM, bus width and power limit.
+- GPU compute rates, local memory copy rate and probe spread.
+- Stability window and check counts, maximum rate drift and the rate dependencies of each key.
+- CUDA driver and runtime versions, NInfer-all release and build ID. Custom labels outside the release and commit formats become generic labels.
+- Full or partial run, repeat count, margin, route catalog digest, measured keys, width bands, schedules and revisions.
+- Confirmation statistics for keys that had a candidate in a paired comparison. These include the
+  number of comparisons, rejections and disagreements between passes, the minimum gain and the
+  maximum difference between passes.
+
+Each finalist contributes one pair of comparisons. The detail log shows the combined gain
+and the difference between the two gains in basis points (100 basis points equal one percentage point).
+A split means that only one pass qualified. The combined times decide eligibility.
+Several candidates can qualify at the same width. The statistics include rejected candidates.
+An absent key has no paired comparison. The local profile stores only the decisions.
+
+After confirmation, the utility or launcher sends the report digest to
+`POST /v1/ninfer/profiles/challenge` over HTTPS at `ninfer-all.selit.ski`.
+The receiver signs a short-lived ticket for the digest. The upload uses `POST /v1/ninfer/profiles`.
+The service uses the network address in memory for rate limiting. It stores no address with a report.
+Repeated identical submissions have one stored copy. The ticket does not verify the hardware or the measurements.
+Only reviewed data can enter a distribution. The receiver has no public download endpoint.
+
+If the utility cannot prepare or upload a report after the local save, it returns exit status 3.
+The local profile remains available. The utility does not queue a retry.
 
 ### Tensor-parallel projection tiles
 
@@ -194,8 +337,8 @@ keep the wave estimate for the current GPU. To test representative shapes withou
 | `gguf_shared_middle/q8_0/2048` | `prepared` quantizes a 512-wide shared expert's BF16 SwiGLU output for its Q8_0 down rows | two to eight columns on RTX 3090 and 4090, measured with [Qwen4-35B-A3B DFlash2](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html#dflash2-drafting) |
 | `gguf_vector/ptq1_0` | dense PTQ1_0 products on cards with tensor cores of `sm_80` or newer. `staged` selects the single-column shared-memory kernel and the staged tensor-core schedules for 2–20 columns | each width on the 17,408x5,120 and 5,120x17,408 projections together and on the fused gate and up projection, judged by their sum; both must match the BF16 output exactly |
 | `gguf_vector/q4_0`, `gguf_vector/q4_1`, `gguf_vector/q5_0`, `gguf_vector/q5_1` | Single plain and fused `[gate; up]` `Q4_0`, `Q4_1`, `Q5_0` and `Q5_1` projections with 1–8 columns below `sm_90`. `w1` uses one warp per block; missing or empty bands keep four warps. Devices with `sm_90` or higher skip these keys even in compatibility builds. | Calibration measures the 17,408×5,120 and 5,120×17,408 plain projections together and the 34,816×5,120 fused SwiGLU projection, judged by their sum. |
-| `gguf_vector/q8_0` | Single unfused Q8_0 projections with 1–8 columns below `sm_90`. `w1` uses one warp per block. `aligned_w1` also uses aligned word loads when the weight address and row stride are multiples of two bytes. Shape-specific schedules take precedence. Missing or empty bands keep four warps. Devices with `sm_90` or higher skip this key even in compatibility builds. | Calibration times 1792×5120, 4608×5120, 5120×8192, 14336×5120, 12288×2048 and 129280×4096 together. A candidate must beat the configured margin (default 3%), match FP32 bits and win the interleaved per-shape sum by half the margin without losing more than 3% on any shape. |
-| `gguf_vector_fused/q8_0` | Single fused `[gate; up]` Q8_0 SwiGLU/GeGLU projections with 1–8 columns below `sm_90`. `w1` uses one warp per block; `aligned_w1` also uses aligned word loads when the weight address and row stride are multiples of two bytes. Missing or empty bands keep four warps. Devices with `sm_90` or higher skip this key even in compatibility builds. | Calibration times 6144×2048, 11008×4096, 14336×5120 and 17408×5120 fused SwiGLU projections together. A candidate must beat the configured margin (default 3%), match BF16 output bits and win the interleaved per-shape sum by half the margin without losing more than 3% on any shape. The RTX 3060 (170 W) uses `aligned_w1` at 1–5 columns and `w1` at 6–8. |
+| `gguf_vector/q8_0` | Single unfused Q8_0 projections with 1–8 columns below `sm_90`. `w1` uses one warp per block. `aligned_w1` also uses aligned word loads when the weight address and row stride are multiples of two bytes. Shape-specific schedules take precedence. Missing or empty bands keep four warps. Devices with `sm_90` or higher skip this key even in compatibility builds. | Calibration times 1792×5120, 4608×5120, 5120×8192, 14336×5120, 12288×2048 and 129280×4096 together. A candidate must beat the configured margin (default 3%), match FP32 bits and pass the per-shape slowdown check. |
+| `gguf_vector_fused/q8_0` | Single fused `[gate; up]` Q8_0 SwiGLU/GeGLU projections with 1–8 columns below `sm_90`. `w1` uses one warp per block; `aligned_w1` also uses aligned word loads when the weight address and row stride are multiples of two bytes. Missing or empty bands keep four warps. Devices with `sm_90` or higher skip this key even in compatibility builds. | Calibration times 6144×2048, 11008×4096, 14336×5120 and 17408×5120 fused SwiGLU projections together. A candidate must beat the configured margin (default 3%), match BF16 output bits and pass the per-shape slowdown check. The RTX 3060 (170 W) uses `aligned_w1` at 1–5 columns and `w1` at 6–8. |
 | `gguf_vector/q4_k`, `gguf_vector/q6_k` | scalar or cooperative vector loads in the public GGUF Linear Op and SwiGLU, measured on both 17,408x5,120 and 5,120x17,408 plain projections and the 34,816x5,120 gate/up projection | widths 1 to 8, the plain pair and the fused form judged by their sum. The RTX 3090 entry takes cooperative Q4_K loads at width 1, which whole-model decode prefers: both forms gain 2 to 3 % there, less than calibration asks for |
 | `gguf_vector/q5_k` | scalar or cooperative vector loads (8-lane `qh` and pair `ql` warp-shuffle sharing) in GGUF `Q5_K` Linear and fused SwiGLU projections, measured on 17,408×5,120 and 5,120×17,408 plain projections and the 34,816×5,120 gate/up projection | widths 1 to 8, the plain pair and the fused form judged by their sum. On the RTX 3090 (420 W) the two plain projections together take 172 and 162 µs at two columns, 260 and 164 at five and 348 and 186 at eight, without and with it |
 | `gguf_projection/<format>/<rows>x<k>` | `static_k` specializes the row width. For Q8_0, `aligned_r2` and `aligned_r4` read packed weight bytes in groups of two or four output rows per warp. All three use the vector projection's integer products, scales and reduction order. | Three to eight columns of the Q5_K 12,288 × 2,048 projection and of eight Q8_0 target and DFlash2 projections. |
@@ -461,7 +604,7 @@ See the [request measurements](https://iamwavecut.github.io/ninfer-all/docs/flas
 
 ## SparseMoe policy keys
 
-SparseMoe, with resident or streamed experts, reads two optional keys outside automatic
+SparseMoe, with resident or streamed experts, reads three kinds of optional keys outside automatic
 calibration:
 
 - `sparse_moe/prefill/<codec>` (`q4-q5`, `q4-q6`, `q8-q8`, `nvfp4`): a band ending at 1 stores the
@@ -470,10 +613,33 @@ calibration:
   launch read the same value.
 - `sparse_moe/prefill-tiles/q4-q5` and `/q4-q6`, with T as the axis: `narrow` or `wide` forces the
   prefill tile width; an empty schedule keeps the automatic choice.
+- `sparse_moe/prefill-spread/q4` uses a band ending at 1. The value `3` selects three pipeline
+  stages for the narrow Q4 gate and up projections when the jobs spread over experts. The value
+  `6`, a missing entry or an unrecognized value selects six. Packed jobs and wide tiles keep two
+  stages. The setting applies to both Q5 and Q6 down projections.
 
-The built-in profiles use two of them. The V100-SXM2-32GB takes Small-T up to T=32 for Q8 experts
+The 192-bit RTX 3060 profile uses three stages. With 64 experts, seven columns and an intermediate
+width of 512, the three-stage kernel took 369 µs on a 170 W RTX 3060 and 215 µs on a 350 W
+RTX 3090. The six-stage kernel with the same scale layout took 485 and 185 µs respectively.
+These are warm kernel times, with each card running at its default power limit.
+
+The V100-SXM2-32GB takes Small-T up to T=32 for Q8 experts
 (frontier 33): eight Qwen3.6-35B-A3B requests with three MTP drafts and 512-token prompts produced
 2.2% more tokens per second with identical outputs. The RTX 5090 takes the narrow Q4+Q5 tile at
 T=1024 (the default prompt chunk): whole generation ran 0.5% faster with identical outputs.
 `ninfer_sparse_moe_bench --candidate` and `ninfer_sparse_moe_test --candidates-only` compare and
 qualify the candidates a profile may name.
+
+### Reviewing contributions
+
+Maintainers can compare the private aggregate with a fresh, single-device calibration.
+Use a separate output file for that run. Keep both inputs private.
+
+```bash
+python3.11 scripts/review-device-defaults.py review.jsonl calibration.json
+```
+
+The tool prints only local schedules with complete matching recommendations.
+It checks geometry, CUDA versions, per-key revision, operating point and width coverage.
+It omits conflicts and incomplete evidence. It does not update the built-in table.
+Check the candidates on the target hardware with representative models before release.

@@ -418,6 +418,8 @@ int main(int argc, char** argv) {
         engine_options.artifact_path            = cli.artifact_path;
         engine_options.chat_template_path       = cli.chat_template_path;
         engine_options.device                   = cli.device;
+        engine_options.device_profile           = cli.device_profile;
+        engine_options.device_profile_path      = cli.device_profile_path;
         engine_options.devices                  = cli.devices;
         engine_options.stage_layers             = cli.stage_layers;
         engine_options.tensor_parallel          = cli.tensor_parallel;
@@ -437,6 +439,7 @@ int main(int argc, char** argv) {
         engine_options.kv_host_tier             = cli.kv_host_tier;
         engine_options.kv_recall                = cli.kv_recall;
         engine_options.prefill_chunk            = cli.prefill_chunk;
+        engine_options.kv_transforms = cli.kv_transforms;
         engine_options.kv_cache                 = cli.kv_cache;
         engine_options.kv_cache_automatic       = cli.kv_cache_automatic;
         engine_options.loop_kv                  = cli.loop_kv;

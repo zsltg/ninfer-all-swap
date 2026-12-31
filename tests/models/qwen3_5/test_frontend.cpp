@@ -4,6 +4,7 @@
 #include "models/qwen3_5/frontend/chat_template.h"
 #include "models/qwen3_5/frontend/digest.h"
 #include "models/qwen3_5/frontend/media_cache.h"
+#include "models/qwen3_5/program/prefix/block_keys.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
 #include "models/qwen3_5/frontend/processor.h"
 #include "models/qwen3_5/frontend/test_access.h"
@@ -2204,11 +2205,12 @@ int test_direct_graft_context_cache() {
         graft.name            = std::move(name);
         graft.kind            = GraftKind::DirectKV;
         graft.n_slots         = static_cast<std::uint32_t>(ids.size());
+        graft.payload_sha256 = std::string(64, graft.name == "first" ? 'a' : 'b');
         graft.placeholder_ids = std::move(ids);
         return graft;
     };
     const auto first  = make_graft("first", {101, 102, 103, 104, 105, 106});
-    const auto second = make_graft("second", {201, 202, 203, 204, 205, 206});
+    const auto second = make_graft("second", first.placeholder_ids);
     const std::size_t n = first.n_slots;
     ninfer::models::qwen3_5::FrontendOptions options;
     options.max_context = std::numeric_limits<std::uint32_t>::max();
@@ -2242,9 +2244,9 @@ int test_direct_graft_context_cache() {
                           std::equal(plain.token_ids.begin(), plain.token_ids.end(),
                                      grafted.token_ids.begin() + n),
                       "direct graft prompt is not its placeholder ids followed by the plain prompt");
-    failures += check(!std::equal(grafted.token_ids.begin(), grafted.token_ids.begin() + n,
-                                  other.token_ids.begin()),
-                      "two direct grafts share placeholder ids");
+    failures += check(grafted.token_ids == other.token_ids && grafted.lora_key != other.lora_key &&
+                          grafted.lora_key != plain.lora_key,
+                      "matching placeholders hid a different injected state");
     failures += check(grafted.identity.rewrite_checkpoint && plain.identity.rewrite_checkpoint &&
                           grafted.identity.rewrite_checkpoint->frontier ==
                               plain.identity.rewrite_checkpoint->frontier + n,
@@ -2684,7 +2686,7 @@ int test_engine_automatic_long_anchor_opportunities() {
     FrontendOptions options;
     options.vision_enabled         = false;
     options.max_context            = std::numeric_limits<std::uint32_t>::max();
-    options.automatic_long_anchors = 2;
+    options.message_anchor_limit = 2;
     const Frontend frontend        = make_frontend(resources(), options);
 
     const auto user_message = [](std::string_view text) {
@@ -2713,6 +2715,28 @@ int test_engine_automatic_long_anchor_opportunities() {
     };
 
     int failures        = 0;
+    {
+        std::string text;
+        for (int i = 0; i < 3100; ++i) { text += " token"; }
+        auto request = input({text});
+        const auto plain = frontend.prepare(request);
+        request.context_cache.allow_engine_prefix_grid = true;
+        request.context_cache.session_key = "reader";
+        const auto offered = frontend.prepare(std::move(request));
+        const auto& with_grid = FrontendFactory::inspect(offered);
+        const auto& grid = with_grid.context_cache.grid;
+        failures += check(!FrontendFactory::inspect(plain).context_cache.grid.points.front() &&
+                              grid.domain && grid.points.front() > ninfer::kPrefixGridPageTokens,
+                          "a long shared grid must be opt-in, bounded and session-aware");
+        for (const auto point : grid.points) {
+            if (!point) { continue; }
+            const auto& candidates = with_grid.context_cache.opportunities;
+            failures += check(std::any_of(candidates.begin(), candidates.end(), [&](const auto& c) {
+                return c.frontier == point && ninfer::has_shared_candidate_evidence(
+                    c.evidence, ninfer::SharedCandidateEvidence::EngineObserved);
+            }), "the grid must agree with the catalog on eligible boundaries");
+        }
+    }
     const auto prepared = frontend.prepare(
         input({"first message body", "second message body", "third message body"}));
     const auto& data   = FrontendFactory::inspect(prepared);
@@ -2774,7 +2798,7 @@ int test_engine_automatic_long_anchor_opportunities() {
     }
 
     FrontendOptions disabled        = options;
-    disabled.automatic_long_anchors = 0;
+    disabled.message_anchor_limit = 0;
     const Frontend plain_frontend   = make_frontend(resources(), disabled);
     const auto plain_prepared       = plain_frontend.prepare(
         input({"first message body", "second message body", "third message body"}));
@@ -2886,7 +2910,7 @@ int test_engine_automatic_long_anchor_spacing() {
         FrontendOptions options;
         options.vision_enabled                 = false;
         options.max_context                    = std::numeric_limits<std::uint32_t>::max();
-        options.automatic_long_anchors         = 16;
+        options.message_anchor_limit         = 16;
         options.long_anchor_min_spacing_tokens = spacing;
         return make_frontend(resources(), options);
     };
@@ -5233,6 +5257,24 @@ int test_optional_vision_output_live_account() {
     return failures;
 }
 
+int test_generated_block_identity() {
+    namespace q = ninfer::models::qwen3_5;
+    q::PreparedPromptData data;
+    data.lora_key = {5, 6};
+    data.token_ids.resize(88, 123);
+    q::detail::prompt_block_keys(data);
+    const auto adapter = data.trailing_extra;
+    data.vision_items.emplace_back().token_spans.push_back({75, 4});
+    q::detail::prompt_block_keys(data);
+    const auto after_image = data.trailing_extra;
+    data.token_ids.resize(192, 456);
+    q::detail::prompt_block_keys(data);
+    return check(adapter && after_image != adapter && data.block_extras.size() == 3 &&
+                     data.block_extras[0] == adapter && data.block_extras[1] == after_image &&
+                     data.block_extras[2] == after_image && data.trailing_extra == after_image,
+                 "generated blocks must carry the adapter and the last partial block's media");
+}
+
 int test_vision_embedding_input_identity() {
     namespace q  = ninfer::models::qwen3_5;
     namespace rt = ninfer::runtime;
@@ -6631,6 +6673,7 @@ int main() {
     failures += test_media_payload_outlives_frontend_cache();
     failures += test_media_live_bytes_follow_last_payload_reference();
     failures += test_optional_vision_output_live_account();
+    failures += test_generated_block_identity();
     failures += test_vision_embedding_input_identity();
     failures += test_universal_vision_embedding_contract();
     failures += test_vision_embedding_store();

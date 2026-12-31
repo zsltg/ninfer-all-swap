@@ -182,14 +182,16 @@ struct LoadOptions {
     return backend == SpeculativeBackend::DFlash2 || backend == SpeculativeBackend::DSpine;
 }
 
-// Device state images a Qwen3.5-core Program with the context catalog keeps beside the catalog's:
+// Device images a Qwen3.5-core Program can keep outside the checkpoint pool for stop strings:
 // the state at the token where a stop string's match began, which a turn that ends at that stop
 // string returns to. One for each concurrent request up to kDefaultCheckpointImages; past that the
 // requests share them, and a request that finds none free resumes such a turn from its prompt.
-// The hybrid prefix cache keeps that state in a snapshot slot.
+// The tree uses its snapshot slots instead when it has any.
 [[nodiscard]] inline std::uint32_t stop_hold_slots(const ContextCacheOptions& cache,
                                                    std::uint32_t concurrency) noexcept {
-    return cache.enabled && cache.mode == ContextCacheMode::Legacy && cache.stop_hold_images
+    const bool separate =
+        cache.mode == ContextCacheMode::Hybrid && cache.hybrid.device_snapshot_slots == 0U;
+    return cache.enabled && separate && cache.stop_hold_images
                ? std::min(concurrency, kDefaultCheckpointImages)
                : 0U;
 }
@@ -206,9 +208,13 @@ struct LoadOptions {
 // the families with a core of their own take what is left.
 [[nodiscard]] inline ExpertPinning expert_pinning(const EngineOptions& options) {
     const ContextCacheOptions& cache = options.context_cache;
-    const std::uint64_t context      = cache.enabled && !cache.host_cache_auto
-                                           ? cache.host_cache_budget_bytes.value_or(0)
-                                           : 0;
+    // State padding is known only after planning. Reserve at least the requested KV
+    // bytes before allocating the host experts.
+    const std::uint64_t split = cache.host_limits &&
+        !(cache.mode == ContextCacheMode::Images && cache.host_limits->images == 0U)
+        ? cache.host_limits->kv_bytes : 0;
+    const std::uint64_t context = cache.enabled && !cache.host_cache_auto
+        ? cache.host_budget().value_or(split) : 0;
     const std::uint64_t kv = options.kv_host_tier.automatic ? 0 : options.kv_host_tier.bytes;
     return {.profile          = options.hybrid_experts.routing_profile,
             .cache_bytes      = options.expert_cache_bytes,

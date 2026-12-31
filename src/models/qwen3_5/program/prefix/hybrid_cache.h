@@ -8,6 +8,7 @@
 #include "models/qwen3_5/program/storage/state_store.h"
 #include "models/qwen3_5/state/state_image.h"
 #include "ninfer/types_fwd.h"
+#include "runtime/prefix_cache/branch_history.h"
 #include "runtime/prefix_cache/prefix_index.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
@@ -15,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <deque>
 #include <filesystem>
 #include <memory>
@@ -38,6 +40,14 @@ namespace ninfer::models::qwen3_5::detail {
 // - Host writes run on the transfer stream after every rank's queued work. Host restores run
 //   on a dedicated restore stream so they overlap write-through traffic and compute.
 
+// A snapshot inside the first block hangs from the root, whose key carries no block extra, so the
+// adapter key cannot tell its prompts apart: only prompts without adapter scales keep or resume
+// from one.
+inline bool root_snapshot_allowed(const std::array<std::uint64_t, 2>& lora_key,
+                           std::uint32_t anchor_blocks) noexcept {
+    return anchor_blocks != 0 || lora_key == std::array<std::uint64_t, 2>{};
+}
+
 struct HybridBlockPages {
     LogicalKVPageHandle text;
     std::optional<LogicalKVPageHandle> backend;
@@ -60,8 +70,7 @@ struct HybridCacheCounters {
     std::uint64_t host_block_restores = 0; // prefetched blocks included
     std::uint64_t prefetched_blocks   = 0;
     std::uint64_t host_tail_restores  = 0;
-    std::uint64_t host_write_bytes    = 0;
-    std::uint64_t host_restore_bytes  = 0;
+    std::uint64_t host_tail_writes    = 0;
     std::uint64_t evicted_blocks      = 0;
 };
 
@@ -101,6 +110,8 @@ public:
                       StartupPhaseScope* pin_progress = nullptr);
     ~HybridPrefixCache() override;
 
+    std::function<void(runtime::prefix_cache::SnapshotRef)> on_remove;
+
     HybridPrefixCache(const HybridPrefixCache&)            = delete;
     HybridPrefixCache& operator=(const HybridPrefixCache&) = delete;
 
@@ -114,13 +125,19 @@ public:
         return taps_;
     }
 
+    runtime::prefix_cache::BranchHistory branches;
+
     [[nodiscard]] HybridCacheCounters& counters() noexcept { return counters_; }
 
     [[nodiscard]] const HybridCacheCounters& counters() const noexcept { return counters_; }
 
     [[nodiscard]] bool host_tier() const noexcept { return !host_chunks_.empty(); }
+    [[nodiscard]] bool host_import() const noexcept {
+        return host_tier() && config_.host_blocks && config_.host_image_limit != 0U;
+    }
 
     [[nodiscard]] const HybridHostLayout& host_layout() const noexcept { return host_layout_; }
+    [[nodiscard]] std::byte* slab(std::uint32_t id) const noexcept;
 
     // Replaces the admission/eviction machine model (the Engine's calibrated context costs).
     void set_cost(const runtime::prefix_cache::CacheCostModel& cost);
@@ -149,7 +166,17 @@ public:
     void attach_image(runtime::prefix_cache::SnapshotRef snapshot, StateImageHandle image);
     [[nodiscard]] StateImageHandle image(runtime::prefix_cache::SnapshotRef snapshot) const;
 
+    // A worker with no spare state images can lend an idle lane's endpoint to the
+    // index and take it back at activation. A transient tap only borrows a read.
+    void take_idle_image(runtime::prefix_cache::SnapshotRef snapshot);
+    bool write_live_image(runtime::prefix_cache::SnapshotRef snapshot, StateImageHandle source,
+                          runtime::prefix_cache::SnapshotRef keep, RankStreams producers,
+                          cudaStream_t transfer);
+    bool reclaim_idle_image(RankStreams producers, cudaStream_t transfer);
+
     // ---- Host write-through (§9.3) --------------------------------------------------------------
+    [[nodiscard]] std::optional<std::uint32_t>
+    acquire_slot(RankStreams producers, cudaStream_t transfer, double claim);
     // Copies a Device-resident snapshot (image and tail) to Host slabs, evicting nothing worth
     // more than it and never `keep` (the lane's newest superseded tap, §9.3). Returns false when
     // there is no Host tier, no slabs could be freed or the driver refused the copy
@@ -264,6 +291,7 @@ private:
     struct PendingWrite {
         std::vector<runtime::prefix_cache::NodeRef> nodes;
         std::optional<runtime::prefix_cache::SnapshotRef> snapshot;
+        bool tail        = false;
         cudaEvent_t done = nullptr;
     };
 
@@ -319,7 +347,6 @@ private:
                 std::uint32_t backend_columns);
     void release(const HybridBlockPages& pages) noexcept;
     void adopt_destination(const HybridBlockPages& pages, std::uint32_t columns);
-    [[nodiscard]] std::byte* slab(std::uint32_t id) const noexcept;
     void add_copies(PageCopies& copies, const HybridBlockPages& pages, std::uint32_t slab_id);
     void enqueue_to_host(const PageCopies& copies, cudaStream_t stream) const;
     void enqueue_from_host(const PageCopies& copies, cudaStream_t stream) const;
@@ -348,6 +375,8 @@ private:
     std::vector<std::optional<HybridBlockPages>> blocks_;
     std::vector<std::uint32_t> free_blocks_;
     std::vector<StateImageHandle> images_;
+    runtime::prefix_cache::SnapshotRef returning_image_;
+    runtime::prefix_cache::SnapshotRef transient_image_;
     std::deque<PendingWrite> pending_;
     // Restore order within one forward pass, and the text KV planes each attention layer owns.
     std::vector<HybridRestoreLayer> layers_;

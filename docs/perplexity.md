@@ -26,6 +26,12 @@ artifact (`--config FILE`); the command line overrides it.
 
 The default evaluation uses a 4,096-token context and a 2,048-token stride. Use `--context` and
 `--stride` to change that protocol, or score one UTF-8 file with `--text FILE`. The available Main
+For Flint, Inkling 2 and Muse Glimmer, compare [INT8 rotation](https://iamwavecut.github.io/ninfer-all/docs/options.html#--kv-hadamard)
+(`--kv-dtype int8 --kv-hadamard 64` or `128`) or [INT8 and FP8 centering](https://iamwavecut.github.io/ninfer-all/docs/options.html#--kv-center)
+(`--kv-center k`, `v` or `kv` with `--kv-dtype int8` or `fp8`) against the same format with both options off.
+With INT8 you can also combine rotation and centering.
+The report records `kv_hadamard` (0 when off) and `kv_center`.
+
 KV representations are the server's: `bf16`, `int8`, `fp8`, `rk8v4`, `rk4v4`, `rk4v4-e8`,
 `rk2v4-e8`, `nvfp4`, `k8v4`, the [sealed](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) `sk4v4`, `sk4v2` and `sk2v2`, and `bf16p`, which scores as
 `bf16` does. Inkling 2 scores its MXFP8
@@ -58,6 +64,10 @@ products, Muse Glimmer's int8 products); `report.json` records it as `fast_prefi
 Use the [experimental MoE routing options](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing) to compare expert
 counts on the same corpus. The report's `prefill_signature` and default output path include
 the override, for example `-k16` or `-k16-token-alpha`.
+
+Use `--device-profile auto` (default) for startup checks and [idle measurements](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#idle-measurements).
+Use `startup` for startup checks only, `off` for compiled routes only, or `calibrate` for
+a full calibration. Use `--device-profile-path FILE` to select a local cache.
 
 The evaluator also takes the server's `--devices` (one pipeline stage per GPU, or with
 `--tensor-parallel`, `--tensor-split`, `--expert-placement`, `--tensor-attention`,

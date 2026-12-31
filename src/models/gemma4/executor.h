@@ -62,6 +62,7 @@ struct ExecutorOptions {
     std::uint32_t prefill_chunk = 1024; // prompt tokens per forward()
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
+    bool allow_eager_on_oom = false;
     // Drafts a speculative round may propose per sequence (0: no assistant); a verification's rows,
     // the anchors and drafts of all its sequences, are at most 8.
     std::uint32_t draft_tokens = 0;
@@ -344,7 +345,7 @@ public:
     std::uint32_t take_image_floor(std::uint32_t sequence);
     // Makes the sequence hold the image's state.
     void load_image(std::uint32_t sequence, const SequenceImage& image,
-                    std::span<std::byte* const> pages, std::size_t page_bytes);
+                    std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page = 0);
 
 private:
     struct Impl;

@@ -31,6 +31,8 @@ constexpr Family families[] = {
     {"attn_parallel_tiles", Half | Mixed | Memory, kAttention},
     {"attn_prompt_fast", Half | Mixed | Memory, kAttention},
     {"attn_prompt_split", Half | Mixed | Memory, kAttention},
+    {"fp8_vector", Scalar | Mixed | Memory, kFp8},
+    {"nvfp4_vector", Scalar | Mixed | Memory, kNvfp4},
     {"bf16_projection", Mixed | Memory | Lt, kBf16},
     {"bf16_product", Scalar | Mixed | Memory | Lt, kBf16},
     {"fp8_a8", Fp8 | Memory, kFp8},
@@ -86,6 +88,12 @@ RouteStamp RouteEnvironment::stamp(std::string_view key) const {
     std::string candidates;
     if (found != revisions.end()) {
         candidates = found->second;
+    } else if (key.starts_with("gguf_vector/idle/")) {
+        candidates = "dense-vector-3";
+    } else if (key.starts_with("fp8_vector/idle/") || key.starts_with("nvfp4_vector/idle/")) {
+        candidates = "a16-decode-1";
+    } else if (key.starts_with("bf16_product/idle/")) {
+        candidates = "eight-four-warps-1";
     } else if (name == "attn_pv_f16") {
         candidates = "on";
     } else if (name == "nvfp4_general_prefill") {
@@ -106,7 +114,11 @@ RouteStamp RouteEnvironment::stamp(std::string_view key) const {
     result.revision = (revisions.contains("") ? revisions.at("") : "") + "/" +
                       std::to_string(family->revision) + "/" + std::string(family->sources) +
                       "/" + candidates;
+    // A previous sweep used a single finalist and a different timing statistic.
+    // Idle comparisons use their own revision and do not participate in this sweep.
+    if (key.find("/idle/") == std::string_view::npos) { result.revision += "/sweep2"; }
     if (mask & Lt) { result.revision += "/" + std::to_string(lt); }
+    result.dependencies = mask & (Memory | Scalar | Half | Mixed | Integer | Fp8);
     auto& values = result.rates;
     values.push_back(power_limit);
     if (mask & Memory) { values.push_back(rates.d2d); }
@@ -122,18 +134,22 @@ RouteStamp RouteEnvironment::stamp(std::string_view key) const {
     return result;
 }
 
-bool RouteEnvironment::accepts(std::string_view key, const RouteStamp& old) const {
+std::optional<double> RouteEnvironment::distance(std::string_view key, const RouteStamp& old) const {
     const auto current = stamp(key);
     if (old.revision.empty() || current.revision != old.revision ||
-        current.rates.size() != old.rates.size()) { return false; }
+        current.rates.size() != old.rates.size()) { return std::nullopt; }
+    double score = 0;
     for (std::size_t i = 0; i < old.rates.size(); ++i) {
         const double a = old.rates[i], b = current.rates[i];
-        if (!std::isfinite(a) || !std::isfinite(b) || a < 0 || b < 0) { return false; }
+        if (!std::isfinite(a) || !std::isfinite(b) || a < 0 || b < 0) { return std::nullopt; }
         // Zero means unavailable. Two missing readings agree. A transition to or from
         // a known cap must invalidate the measurement even if short bursts still match.
-        if (std::abs(a - b) > (i == 0 ? 0.12 : 0.25) * std::max(a, b)) { return false; }
+        if (a == b) { continue; }
+        const double tolerance = (i == 0 ? 0.12 : 0.25) * std::max(a, b);
+        if (std::abs(a - b) > tolerance) { return std::nullopt; }
+        score = std::max(score, std::abs(a - b) / tolerance);
     }
-    return true;
+    return score;
 }
 
 RouteEnvironment route_environment(ops::DeviceTier tier, DeviceRates rates, double power_limit) {

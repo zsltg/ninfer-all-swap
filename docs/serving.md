@@ -1,5 +1,7 @@
 # HTTP serving
 
+You can configure and start the local server from the [desktop launcher](https://iamwavecut.github.io/ninfer-all/docs/desktop.html).
+
 Start `ninfer-serve` with a [launch recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html) for your model.
 The default address is `http://127.0.0.1:8080`. [Check readiness](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#startup-readiness) before sending a request.
 For [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), use `configs/nemochonk-nano-host.ini`. Enable `--vision` for image input. Requests can select low, high or max reasoning effort, call tools and, with `--structured-output`, ask for a JSON response format. Video is unavailable.
@@ -68,19 +70,17 @@ With `C=2` and two extra Device checkpoint slots, the process owns two active St
 plus a global pool of two Device-resident checkpoints. Eight pinned Host State slots and 8 GiB of
 pinned Host KV retain inactive continuations under Device pressure. Active request capacity is two.
 
-`--host-state-slots` and `--host-kv-mib` are independent allocations, so their sum — not
-`--host-kv-mib` alone — is the Host RAM the process pins: a Host StateImage costs one
+In this catalog example, add the two allocations to get the total pinned RAM. A Host StateImage costs one
 `memory.host_state_image_bytes` regardless of the prefix depth it resumes. `--host-cache-mib N`
 replaces both with a single ceiling: the engine sizes the Host state pool from the checkpoint
 inventory the capture path creates, `(2 + max-long-anchors-per-continuation) * private
-continuations + shared prefixes` images, then, with `--auto-long-anchors` and a nonzero anchor
+continuations + shared prefixes` images, then, with a nonzero anchor
 count, spends the remaining state headroom under the half-budget cap on **more long anchors per
 continuation** — up to the count whose re-prefill gap still outweighs one StateImage — re-sizes the
 pool for the grown count, gives Host KV the remaining bytes, and refuses to start if that state
 footprint would exceed half the budget. A budget therefore never lowers the configured anchor
 count, and the count it resolves is the one the frontend grid, the ResourceManager and the Program
-all use; without automatic anchoring only client markers and the engine's endpoint and branch
-anchors create anchors, so the count stays as configured. Both unit costs and the derived split are reported in the `server_start` memory
+all use. Both unit costs and the derived split are reported in the `server_start` memory
 ledger.
 
 Other artifacts use the same command shape with their own path. For 35B-A3B DFlash, replace the MTP

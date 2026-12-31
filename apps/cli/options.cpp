@@ -5,6 +5,8 @@
 #include "product/loop_kv_options.h"
 #include "product/launch_config/launch_config.h"
 #include "product/option_layers.h"
+#include "product/device_profile_options.h"
+#include "product/kv_transform_options.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
 #include "product/model_io_options.h"
@@ -215,7 +217,8 @@ std::string usage_text(const char* argv0) {
            std::string(ninfer::product::kIq1mExpertsHelp) +
            std::string(ninfer::product::kBosExpertGuardHelp) +
            "  --max-new N                   cap on generated tokens (default 128)\n"
-           "  --device N                    CUDA device index (default 0)\n"
+           "  --device N                    CUDA device index (default 0)\n" +
+           std::string(ninfer::product::kDeviceProfileHelp) +
            "  --devices A,B,...             one pipeline stage per listed GPU, each owning\n"
            "                                its layers' weights, KV cache and state, the\n"
            "                                first also the embedding, head and round state;\n"
@@ -250,9 +253,9 @@ std::string usage_text(const char* argv0) {
            "                                Disk slots must hold one full layer call\n" +
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
-           "  --no-cuda-graph               decode without CUDA Graphs (on by default)\n"
-           "  --cuda-graph                  decode in CUDA Graphs again after a configuration\n"
-           "                                file's cuda-graph = false\n"
+           "  --no-cuda-graph               decode without CUDA Graphs (default auto)\n"
+           "  --cuda-graph                  enable graphs and report allocation failures\n"
+           "                                (auto can fall back to eager before launch)\n"
            "  --gpu-clock-floor MHZ         hold the GPUs' graphics clock at MHZ or more while\n"
            "                                a request runs, so pipeline stages do not wait at\n"
            "                                idle clocks (needs administrator or root rights)\n"
@@ -273,6 +276,9 @@ std::string usage_text(const char* argv0) {
            "                                of its KV cache and the N older ones nearest to\n"
            "                                the step's queries; prompts read all of it. Lossy\n"
            "                                (default 0, off)\n"
+           "  --kv-hadamard off|64|128     Experimental INT8 Q/K rotation (default off)\n"
+           "  --kv-center off|k|v|kv       Experimental FP8/INT8 centering (default off)\n"
+           "                               Flint, Inkling 2 and Muse Glimmer full attention only\n"
            "  --kv-dtype T                  bf16 (default), int8, fp8, rk8v4, rk4v4,\n"
            "                                rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
            "                                sk4v4, sk4v2 or sk2v2;\n"
@@ -619,6 +625,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         } else if (arg == "--device") {
             options.device  = parse_device(value(arg));
             device_explicit = true;
+        } else if (product::device_profile_option(arg, value, options.device_profile,
+                                                  options.device_profile_path)) {
         } else if (arg == "--devices") {
             options.devices = parse_device_list(value(arg));
         } else if (arg == "--stage-layers") {
@@ -681,6 +689,10 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                  [&] { return value(arg); })) {
         } else if (product::parse_loop_depth_option(arg, options.loop_depth,
                                                     [&] { return value(arg); })) {
+        } else if (arg == "--kv-hadamard") {
+            options.kv_transforms.hadamard = ninfer::product::parse_kv_hadamard(value(arg));
+        } else if (arg == "--kv-center") {
+            options.kv_transforms.center = ninfer::product::parse_kv_center(value(arg));
         } else if (arg == "--kv-dtype") {
             options.kv_cache   = parse_kv_cache(value(arg));
             kv_dtype_explicit  = true;

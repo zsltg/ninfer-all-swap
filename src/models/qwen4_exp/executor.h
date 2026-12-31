@@ -31,7 +31,7 @@
 #include "ninfer/observability/resources.h"
 #include "models/qwen4_exp/expert_cache.h"
 #include "models/qwen4_exp/hybrid_experts.h"
-#include "models/qwen4_exp/kv_pages.h"
+#include "models/kv_pages.h"
 #include "models/qwen4_exp/model.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_hash.h"
@@ -87,6 +87,7 @@ struct ExecutorOptions {
     // experts replay CUDA Graphs, a graph per segment of consecutive layers on one device, which
     // the sequences share.
     bool cuda_graphs = true;
+    bool allow_eager_on_oom = false;
     // A model loaded with its Vision tower: the most merged tokens of the media one prompt encodes
     // (those past the prefix it resumes from), which sizes the encoder's workspace and the
     // embeddings a prefill reads.
@@ -528,7 +529,7 @@ public:
                                          std::uint32_t grant_tokens) const;
     // Restore the image. Return the bytes copied, excluding pages already resident.
     std::uint64_t load_image(std::uint32_t sequence, const SequenceImage& image,
-                    std::span<std::byte* const> pages, std::size_t page_bytes);
+                    std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page = 0);
     // Vision: encodes the media of the prompt the sequence prefills next from its position (a
     // prefix of the prompt it holds, or none), whose image and video tokens then take the items'
     // merged embeddings in place of the token embedding; items wholly inside that prefix are not

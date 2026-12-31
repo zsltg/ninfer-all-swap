@@ -10271,15 +10271,23 @@ struct Executor::Impl {
             const Segment& segment = plan[i];
             RankBinding bind(device, segment.rank);
             DecodeGraphDefinition definition;
-            definition.capture(ranks[segment.rank].stream, [&] {
-                std::optional<pdl::ArchScope> dependents;
-                if (!plain_graphs()) { dependents.emplace(); }
-                run_segment(parts, segment, t, std::uint32_t(t));
-            });
-            if (shape.graphs[i].ready()) {
-                shape.graphs[i].update(definition);
-            } else {
-                shape.graphs[i].instantiate(definition);
+            const auto capture = [&] {
+                definition.capture(ranks[segment.rank].stream, [&] {
+                    std::optional<pdl::ArchScope> dependents;
+                    if (!plain_graphs()) { dependents.emplace(); }
+                    run_segment(parts, segment, t, std::uint32_t(t));
+                });
+            };
+            if (!shape.graphs[i].install(definition, options.allow_eager_on_oom, capture)) {
+                // Binding precedes all launches. Discard the whole partial binding on its ranks.
+                for (std::size_t j = 0; j < plan.size(); ++j) {
+                    RankBinding owner(device, plan[j].rank);
+                    shape.graphs[j].reset();
+                }
+                shape.graphs.clear();
+                shape.batch.clear();
+                shape.eager = true;
+                return false;
             }
         }
         shape.batch.clear();
@@ -12536,11 +12544,19 @@ struct Executor::Impl {
         }
         if (shape.graphs.empty()) {
             DecodeGraphDefinition definition;
-            definition.capture(rank.stream, [&] {
-                const pdl::ArchScope dependents;
+            const auto capture = [&] {
+                definition.capture(rank.stream, [&] {
+                    const pdl::ArchScope dependents;
+                    body();
+                });
+            };
+            if (!shape.graphs.emplace_back().install(definition, options.allow_eager_on_oom,
+                                                     capture)) {
+                shape.graphs.clear();
+                shape.eager = true;
                 body();
-            });
-            shape.graphs.emplace_back().instantiate(definition);
+                return;
+            }
         }
         shape.graphs.front().launch(rank.stream);
     }
@@ -13411,29 +13427,33 @@ struct Executor::Impl {
     void replay_chain(PassGraphs& shape, const SequenceState* sequence, bool graph,
                       const Body& body, const std::function<void()>& prepare = {}) {
         RankState& rank = ranks[model.head_rank()];
-        if (!graph || (shape.graphs.empty() && shape.runs++ == 0)) {
+        if (!graph || shape.eager || (shape.graphs.empty() && shape.runs++ == 0)) {
             body();
             return;
         }
         if (shape.graphs.empty() || shape.sequence != sequence) {
             DecodeGraphDefinition definition;
-            capturing_draft = true;
-            try {
-                if (prepare) { prepare(); }
-                definition.capture(rank.stream, [&] {
-                    std::optional<pdl::ArchScope> dependents;
-                    if (!plain_graphs()) { dependents.emplace(); }
-                    body();
-                });
-            } catch (...) {
+            if (shape.graphs.empty()) { shape.graphs.emplace_back(); }
+            const auto capture = [&] {
+                capturing_draft = true;
+                try {
+                    if (prepare) { prepare(); }
+                    definition.capture(rank.stream, [&] {
+                        std::optional<pdl::ArchScope> dependents;
+                        if (!plain_graphs()) { dependents.emplace(); }
+                        body();
+                    });
+                } catch (...) {
+                    capturing_draft = false;
+                    throw;
+                }
                 capturing_draft = false;
-                throw;
-            }
-            capturing_draft = false;
-            if (shape.graphs.empty()) {
-                shape.graphs.emplace_back().instantiate(definition);
-            } else {
-                shape.graphs.front().update(definition);
+            };
+            if (!shape.graphs.front().install(definition, options.allow_eager_on_oom, capture)) {
+                shape.graphs.clear();
+                shape.eager = true;
+                body();
+                return;
             }
             shape.sequence = sequence;
         }
@@ -13576,6 +13596,7 @@ struct Executor::Impl {
                          if (drafter) {
                              follow_masked(sequence, width, sampled);
                          } else {
+                             if (!capturing_draft) { tails.clear(); }
                              follow_chain(sequence, width, sampled, tails);
                          }
                      },
@@ -13737,20 +13758,29 @@ struct Executor::Impl {
         mtp_leave(1, true);
         float* const confidence = mtp_logprobs.p != nullptr ? f.logprobs : nullptr;
         mtp_head(1, f.step_ids + 1, nullptr, confidence, sampled ? 0 : -1);
-        for (std::int32_t i = 1; i < std::int32_t(options.draft_tokens); ++i) {
-            if (tails.empty()) {
-                follow_step(sequence, f, i, sampled);
-            } else {
-                tails[i - 1].append_if(s, [&](cudaGraphConditionalHandle h) {
-                    ops::mtp_continue_if(Tensor(f.logprobs, DType::FP32, {i}),
-                                         std::log(options.draft_min_p), h, s);
-                });
+        const auto join = [&] {
+            if (ahead) {
+                CUDA_CHECK(cudaEventRecord(rank.ahead_join, rank.ahead[0]));
+                CUDA_CHECK(cudaStreamWaitEvent(s, rank.ahead_join));
             }
+        };
+        try {
+            for (std::int32_t i = 1; i < std::int32_t(options.draft_tokens); ++i) {
+                if (tails.empty()) {
+                    follow_step(sequence, f, i, sampled);
+                } else {
+                    tails[i - 1].append_if(s, [&](cudaGraphConditionalHandle h) {
+                        ops::mtp_continue_if(Tensor(f.logprobs, DType::FP32, {i}),
+                                             std::log(options.draft_min_p), h, s);
+                    });
+                }
+            }
+        } catch (const GraphMemoryExhausted&) {
+            // EndCapture must also see the read-ahead stream on a failed conditional node.
+            join();
+            throw;
         }
-        if (ahead) {
-            CUDA_CHECK(cudaEventRecord(rank.ahead_join, rank.ahead[0]));
-            CUDA_CHECK(cudaStreamWaitEvent(s, rank.ahead_join));
-        }
+        join();
     }
 
     // ops::weight_read_ahead of the MTP block's entry and layer, beside the chain's first kernels;
@@ -14762,6 +14792,7 @@ struct Executor::Impl {
             const auto held = static_cast<std::size_t>(
                 std::min<std::uint64_t>(region.bytes, begin > at ? begin - at : 0));
             at += held;
+            skipped += held;
             if (held == region.bytes) { return; }
             RankBinding bind(device, region.rank);
             const cudaStream_t stream = ranks[region.rank].stream;
@@ -14810,7 +14841,7 @@ struct Executor::Impl {
     }
 
     std::uint64_t load_image(std::uint32_t s, const SequenceImage& image,
-                    std::span<std::byte* const> pages, std::size_t page_bytes) {
+                    std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page) {
         SequenceState& sequence = sequences.at(s);
         if (image.position > options.max_context) {
             throw std::invalid_argument("qwen4_exp image: the image does not fit the sequence");
@@ -14825,7 +14856,9 @@ struct Executor::Impl {
         ensure_reach(s, image.position);
         const auto copied = copy_image(
             image_regions(sequence, nullptr, image.position, image_blocks(image.position), shared),
-            pages, page_bytes, false);
+            // The page table just replaced the previous mapping. Its resident blocks
+            // are already omitted by image_regions. Only fixed mappings keep the old bytes.
+            pages, page_bytes, false, kv_pages.enabled() ? 0 : first_page);
         image.prefix = kv_pages.capture(s, immutable_kv(image.position) / kPagedKVPageSize);
         forget_streamed_kv(sequence);
         sequence.position    = image.position;
@@ -15158,10 +15191,10 @@ bool Executor::can_restore_image(std::uint32_t sequence, const SequenceImage& im
 }
 
 std::uint64_t Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
-                          std::span<std::byte* const> pages, std::size_t page_bytes) {
+                          std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page) {
     lora_keys_.at(sequence) = image.lora;
     impl_->settle_mtp();
-    return impl_->load_image(sequence, image, pages, page_bytes);
+    return impl_->load_image(sequence, image, pages, page_bytes, first_page);
 }
 
 MediaRound Executor::set_media(std::uint32_t sequence, std::span<const MediaItem> items,

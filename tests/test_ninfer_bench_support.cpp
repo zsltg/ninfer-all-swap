@@ -90,6 +90,10 @@ int test_cli_contract() {
         "--lm-head-draft",
         "--device",
         "1",
+        "--device-profile",
+        "startup",
+        "--device-profile-path",
+        "custom.json",
         "--no-cuda-graph",
         "--profile-measured",
         "--output",
@@ -103,6 +107,8 @@ int test_cli_contract() {
     failures += expect(parsed.n_gen == std::vector<int>({64}), "generation list");
     failures += expect(parsed.prompt_gen == std::vector<std::pair<int, int>>({{2048, 128}}),
                        "combined list");
+    failures += expect(parsed.device_profile == "startup" &&
+                           parsed.device_profile_path == "custom.json", "device profiling policy");
     failures += expect(parsed.repetitions == 3 && parsed.warmup == 2, "repetition settings");
     failures += expect(parsed.max_context == std::optional<std::uint32_t>(4096), "max context");
     failures += expect(parsed.prefill_chunk == 128, "prefill chunk");
@@ -234,6 +240,10 @@ int test_cli_contract() {
                 {"ninfer_bench", "--weights", "model.ninfer", "--prefill-chunk", "129"});
         },
         "misaligned prefill chunk");
+    const auto centered = parse_for_test({"ninfer_bench", "--weights", "model.ninfer",
+                                          "--kv-dtype", "fp8", "--kv-center", "kv"});
+    failures += expect(centered.kv_transforms.keys() && centered.kv_transforms.values(),
+                       "FP8 centering");
     const qb::BenchOptions fp8 =
         parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--kv-dtype", "fp8"});
     failures += expect(fp8.kv_cache == ninfer::KvCacheStorage::Fp8E4M3Row256, "FP8 KV");

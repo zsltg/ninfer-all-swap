@@ -267,10 +267,19 @@ it prints the devices' memory, the pinned host memory and the capacity lines of 
 exits. Status 0 means the plan fit at that time. A failed plan prints its error and exits with 1. It does not listen on the port, write a cache or slot file, or
 record an expert profile.
 
+The `buffers` line estimates VRAM across all selected GPUs. It adds the capacity of weights,
+state, workspace and the expert cache once per device. It excludes the pinned host pages of the KV tier.
+The sum covers these buffers only. Driver overhead, allocation granularity and CUDA graph allocations
+can change the process total. The KV payload is the size the engine reports for its cache.
+It can include pages in the host tier. Do not add it to VRAM. The `capacity` line gives the
+token count separately. Other state, such as recurrent state, also uses memory.
+
 The figures come from the start itself: the engine allocates every weight, cache, workspace and
 graph on the devices, with zeros in place of the weights. So the plan needs the card, its free
 memory and, with host experts, the pinned host memory. Stop another server on the same card first,
-or the plan shows what is left beside it. Only the weights and the n-gram rows are not read.
+or the plan shows what is left beside it. The plan skips numerical weights and n-gram rows.
+It reads the indices that startup needs to validate the layout, including the two vocabulary
+permutations in a rotated Inkling 2 model.
 
 A later process can see different free memory and transfer rates. With host or disk experts,
 Mistral 5 and DeepSeek-V4.1 measure the median of three host transfers on each GPU when the

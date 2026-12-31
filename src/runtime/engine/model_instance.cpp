@@ -34,6 +34,7 @@
 #include "runtime/contract/rope_scaling.h"
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <numeric>
 #include <cmath>
@@ -175,7 +176,7 @@ void validate_options(const EngineOptions& options) {
 }
 
 // The hybrid index ranks admission sources and values snapshots with the same calibrated
-// prefill and Host-to-Device coefficients the Legacy ResourceManager prices materialization with.
+// prefill and Host-to-Device coefficients for checkpoint admission and prefill pacing.
 // Uncalibrated (zero) terms keep the index's generic defaults.
 prefix_cache::CacheCostModel hybrid_cache_cost(const ContextMachineCostModel& model) {
     constexpr double kSecondsPerNs = 1.0e-9;
@@ -190,6 +191,15 @@ prefix_cache::CacheCostModel hybrid_cache_cost(const ContextMachineCostModel& mo
     if (model.prefill.attention_pair_ns_q32 != 0) {
         cost.attention_pair_seconds =
             static_cast<double>(model.prefill.attention_pair_ns_q32) / kQ32 * kSecondsPerNs;
+    }
+    const ContextTransferCost& d2h =
+        model.transfer[static_cast<std::size_t>(ContextTransferDirection::DeviceToHost)];
+    if (d2h.ns_per_byte_q32 != 0) {
+        cost.d2h_bytes_per_second =
+            1.0 / (static_cast<double>(d2h.ns_per_byte_q32) / kQ32 * kSecondsPerNs);
+    }
+    if (d2h.batch_ns != 0) {
+        cost.write_batch_seconds = static_cast<double>(d2h.batch_ns) * kSecondsPerNs;
     }
     const ContextTransferCost& h2d =
         model.transfer[static_cast<std::size_t>(ContextTransferDirection::HostToDevice)];
@@ -235,7 +245,9 @@ load_engine_steering(const EngineOptions& options, const models::qwen3_5::TextCo
 // formats, RoPE scaling, the control vectors, --kv-recall and the product binary's build identity.
 // Any difference makes the saved state meaningless, so the file is ignored.
 std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::string& signature,
-                                     const std::string& control_vectors) {
+                                     const std::string& control_vectors,
+                                     const RopeScalingSummary& rope) {
+    const auto bits = [](float x) { return std::to_string(std::bit_cast<std::uint32_t>(x)); };
     std::error_code error;
     const auto size = std::filesystem::file_size(options.artifact_path, error);
     const auto time = std::filesystem::last_write_time(options.artifact_path, error);
@@ -246,9 +258,8 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     out += ";signature=" + signature;
     out += ";kv=" + std::to_string(static_cast<int>(options.kv_cache));
     out += ";speculative=" + std::to_string(static_cast<int>(options.speculative.backend));
-    out += ";yarn=" + std::to_string(options.rope_yarn_factor);
-    out += ";interpolation=" + std::to_string(options.rope_scaling_factor) + "@" +
-           std::to_string(options.rope_scaling_original_context);
+    out += ";rope=" + std::to_string(static_cast<int>(rope.type)) + "," +
+           bits(rope.factor) + "@" + std::to_string(rope.native_context);
     out += ";build=" + options.context_cache.hybrid.persistent_identity;
     if (!control_vectors.empty()) { out += ";control=" + control_vectors; }
     if (options.kv_recall.enabled()) {
@@ -265,12 +276,12 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     }
     if (!options.loop_depth.defaulted()) {
         out += ";loop=" + std::to_string(options.loop_depth.passes) + "," +
-               (options.loop_depth.cd_omega ? std::to_string(*options.loop_depth.cd_omega)
+               (options.loop_depth.cd_omega ? bits(*options.loop_depth.cd_omega)
                                             : std::string("auto")) +
                "," + std::to_string(static_cast<int>(options.loop_depth.cd_reference)) + "," +
                std::to_string(static_cast<int>(options.loop_depth.cd_mode)) + "," +
                (options.loop_depth.halt_threshold
-                    ? std::to_string(*options.loop_depth.halt_threshold)
+                    ? bits(*options.loop_depth.halt_threshold)
                     : std::string("auto")) +
                (options.loop_depth.early_exit ? ",exit" : "") +
                (options.loop_depth.scope == LoopScope::Thinking ? ",think" : "");
@@ -359,8 +370,7 @@ constexpr std::uint32_t kLeaseGrowthDefaultConcurrency = 8;
 
 // The options of `options` at `concurrency` requests: the counts its normalization derived from
 // the request count follow it (the hybrid cache's lanes and its default snapshot slots, and a
-// default KV lease). The catalog keeps the capacities it was normalized with, which cover fewer
-// requests too.
+// default KV lease).
 void adopt_concurrency(EngineOptions& options, std::uint32_t concurrency) {
     options.max_concurrency    = concurrency;
     ContextCacheOptions& cache = options.context_cache;
@@ -377,7 +387,7 @@ void adopt_concurrency(EngineOptions& options, std::uint32_t concurrency) {
     if (cache.enabled && cache.mode == ContextCacheMode::Hybrid &&
         cache.hybrid.fit_device_snapshot_slots) {
         cache.hybrid.device_snapshot_slots = std::min(concurrency, kDefaultCheckpointImages) + 2U;
-        cache.device_state_slots           = cache.hybrid.device_snapshot_slots;
+        cache.device_state_slots = *cache.hybrid.device_snapshot_slots + cache.max_shared_prefixes.value_or(0U);
     }
 }
 
@@ -466,33 +476,69 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         throw std::invalid_argument(
             "direct grafts are held in the context cache, which is disabled");
     }
-    if (cache.enabled && cache.mode == ContextCacheMode::Hybrid && direct_grafts != 0) {
-        // A direct graft lives in a pinned Legacy shared-prefix slot; the hybrid tree has none.
-        throw std::invalid_argument("direct grafts require the legacy context cache");
+    if (cache.enabled && cache.progress_anchor_tokens.value_or(0U) != 0 &&
+        *cache.progress_anchor_tokens < kMinimumProgressAnchorTokens) {
+        throw std::invalid_argument("context cache progress anchors need a stride of at least " +
+                                    std::to_string(kMinimumProgressAnchorTokens) + " tokens");
+    }
+
+    if (cache.enabled) {
+        if (!cache.host_limits &&
+            !cache.host_cache_budget_bytes && !cache.host_cache_auto &&
+            (cache.host_state_slots != kDefaultHostStateSlots ||
+             cache.host_kv_capacity_bytes != kDefaultHostKvCapacityBytes)) {
+            cache.host_limits = ContextCacheOptions::HostLimits{
+                cache.host_state_slots != kDefaultHostStateSlots
+                    ? std::optional{cache.host_state_slots} : std::nullopt,
+                cache.host_kv_capacity_bytes};
+        }
+        if (auto& limits = cache.host_limits) {
+            if (cache.host_cache_auto || cache.host_cache_budget_bytes) {
+                throw std::invalid_argument("separate Host limits conflict with a shared budget");
+            }
+            limits->pinned_bytes.reset();
+            cache.host_kv_capacity_bytes = limits->kv_bytes;
+            if (cache.mode != ContextCacheMode::Images) {
+                limits->images = limits->images.value_or(kDefaultHostStateSlots);
+                cache.host_state_slots = *limits->images;
+            }
+        }
+    }
+    // Resolve shared history controls. In the
+    // image stores an omitted limit lets each image pay for its own pages.
+    if (cache.enabled) {
+        cache.progress_anchor_tokens = cache.progress_anchor_tokens.value_or(0U);
+        if (cache.max_long_anchors_per_continuation == 0U) {
+            cache.endpoint_anchors = false;
+            cache.progress_anchor_tokens = 0;
+        }
     }
     if (cache.enabled && cache.mode == ContextCacheMode::Hybrid) {
-        if (cache.device_state_slots || cache.max_private_continuations ||
-            cache.max_shared_prefixes || cache.max_long_anchors_per_continuation) {
+        if (cache.max_private_continuations && *cache.max_private_continuations < concurrency) {
             throw std::invalid_argument(
-                "the hybrid prefix cache does not accept Legacy capacity options (Device state "
-                "slots, private/shared catalogs, long anchors)");
+                "context cache max_private_continuations must cover every active request");
         }
-        if (cache.rolling_retention || cache.release_diverged_checkpoints ||
-            cache.thorough_admission_search || cache.recency_eviction || cache.value_aware_demote ||
-            cache.automatic_long_anchors || cache.branch_anchors || !cache.disk_kv_path.empty()) {
-            throw std::invalid_argument(
-                "the hybrid prefix cache does not accept Legacy cache policies (rolling retention, "
-                "diverged-checkpoint release, thorough admission search, recency eviction, "
-                "value-aware demotion, automatic long anchors, branch anchors, disk tier)");
+        cache.hybrid.private_limit = cache.max_private_continuations;
+        cache.hybrid.shared_limit  = cache.max_shared_prefixes;
+        if (cache.device_state_slots) {
+            if (cache.hybrid.device_snapshot_slots) {
+                throw std::invalid_argument("set the device checkpoint capacity only once");
+            }
+            if (std::uint64_t{*cache.device_state_slots} + concurrency + direct_grafts >
+                std::numeric_limits<std::int32_t>::max()) {
+                throw std::invalid_argument("context cache device state count exceeds int32");
+            }
+            cache.hybrid.device_snapshot_slots = cache.device_state_slots;
         }
         // One pinned Host slab pool serves blocks and snapshots alike; its size is the only
         // capacity a deployment has to choose (docs/maintainer/hybrid-prefix-cache-spec.md §5.4).
         // An automatic budget is sized once the weights are loaded, and holds a Host tier.
-        if (!cache.host_cache_auto) {
+        if (!cache.host_cache_auto && !cache.host_limits) {
             cache.host_cache_budget_bytes =
                 cache.host_cache_budget_bytes.value_or(kDefaultHybridHostCacheBytes);
         }
-        const bool host_tier = cache.host_cache_auto || *cache.host_cache_budget_bytes != 0;
+        const bool host_tier = cache.host_limits ? cache.host_limits->images != 0
+            : cache.host_cache_auto || *cache.host_cache_budget_bytes != 0;
         HybridPrefixCacheOptions& hybrid = cache.hybrid;
         // One resident snapshot per request lane, up to kDefaultCheckpointImages lanes, keeps
         // every live conversation's latest endpoint restorable without PCIe traffic; one more slot
@@ -515,7 +561,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
             hybrid.tap_ladder_tokens.value_or(std::max<std::uint32_t>(4096U, 2U * chunk));
         hybrid.tap_min_gap_tokens =
             hybrid.tap_min_gap_tokens.value_or(std::max<std::uint32_t>(1024U, chunk));
-        if (*hybrid.device_snapshot_slots == 0 || *hybrid.device_snapshot_slots > 64) {
+        if (!cache.device_state_slots &&
+            (*hybrid.device_snapshot_slots == 0 || *hybrid.device_snapshot_slots > 64)) {
             throw std::invalid_argument("hybrid device snapshot slots must be in [1,64]");
         }
         if (*hybrid.max_new_taps > 64) {
@@ -525,51 +572,48 @@ EngineOptions normalize_engine_options(EngineOptions options) {
             throw std::invalid_argument(
                 "hybrid tap ladder and minimum gap must be at least 64 tokens");
         }
-        // The hybrid tree keeps no catalog of owners: every lane holds one active continuation
-        // and retained context lives in the Program's prefix index. The Legacy Host pools are
-        // replaced by the hybrid slab pool.
-        cache.device_state_slots                = hybrid.device_snapshot_slots;
+        // Active lanes and direct grafts own the fixed slots. The tree owns retained states.
+        cache.device_state_slots                = *hybrid.device_snapshot_slots + direct_grafts;
         cache.max_cache_markers_per_request     = cache.max_cache_markers_per_request.value_or(4U);
         cache.max_private_continuations         = concurrency;
-        cache.max_shared_prefixes               = 0;
-        cache.max_long_anchors_per_continuation = 0;
+        cache.max_shared_prefixes               = direct_grafts;
         cache.host_state_slots                  = 0;
         cache.host_kv_capacity_bytes            = 0;
-        // Endpoint and progress anchors are defaults of the catalog; the hybrid tree resumes a
-        // branch or a cancelled prefill from its content-addressed blocks and ladder snapshots.
-        cache.endpoint_anchors       = false;
-        cache.progress_anchor_tokens = 0;
         return options;
     }
     if (!cache.enabled) {
-        cache.mode = ContextCacheMode::Legacy;
+        // Uncached generation uses the same lane and lease transactions as a cache miss.
+        // It has no snapshot capacity and cannot publish a continuation.
+        if (options.purpose == EnginePurpose::Generation) {
+            cache.mode                          = ContextCacheMode::Hybrid;
+            cache.hybrid.device_snapshot_slots = 0;
+            cache.hybrid.max_new_taps           = 0;
+            cache.hybrid.tap_ladder_tokens      = 0;
+            cache.hybrid.tap_min_gap_tokens     = 0;
+        }
         if ((cache.device_state_slots && *cache.device_state_slots != 0) ||
             (cache.max_private_continuations && *cache.max_private_continuations != concurrency) ||
             (cache.max_shared_prefixes && *cache.max_shared_prefixes != 0) ||
             (cache.max_long_anchors_per_continuation &&
              *cache.max_long_anchors_per_continuation != 0) ||
-            cache.host_cache_budget_bytes || cache.host_cache_auto) {
+            cache.host_limits || cache.host_cache_budget_bytes || cache.host_cache_auto) {
             throw std::invalid_argument("disabled context cache accepts only root-only capacities");
         }
         cache.device_state_slots                = 0;
         cache.host_state_slots                  = 0;
         cache.host_kv_capacity_bytes            = 0;
         cache.max_private_continuations         = concurrency;
-        cache.max_shared_prefixes               = 0;
+        cache.max_shared_prefixes               = direct_grafts;
         cache.max_long_anchors_per_continuation = 0;
         cache.max_cache_markers_per_request     = cache.max_cache_markers_per_request.value_or(4U);
-        // Without a catalog no continuation is ever evicted or restored.
         cache.disk_kv_path.clear();
         cache.disk_kv_restore       = false;
         cache.disk_kv_directstorage = false;
         cache.rolling_retention            = false;
         cache.release_diverged_checkpoints = false;
-        cache.thorough_admission_search    = false;
         cache.recency_eviction             = false;
         cache.value_aware_demote           = false;
         cache.kv_lease_growth              = false;
-        cache.automatic_long_anchors       = false;
-        cache.branch_anchors               = false;
         cache.endpoint_anchors             = false;
         cache.progress_anchor_tokens       = 0;
         return options;
@@ -585,21 +629,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     cache.max_shared_prefixes = cache.max_shared_prefixes.value_or(std::max(
         concurrency, static_cast<std::uint32_t>(kMaximumPreparedPromptCacheCandidatesPerRequest))) +
                                 direct_grafts;
-    cache.max_long_anchors_per_continuation =
-        cache.max_long_anchors_per_continuation.value_or(cache.automatic_long_anchors ? 4U : 2U);
     cache.max_cache_markers_per_request     = cache.max_cache_markers_per_request.value_or(4U);
-    // Endpoint and progress anchors are long anchors: without long-anchor capacity they have
-    // nowhere to stay.
-    if (*cache.max_long_anchors_per_continuation == 0) {
-        cache.endpoint_anchors       = false;
-        cache.progress_anchor_tokens = 0;
-    }
-    if (cache.progress_anchor_tokens != 0 &&
-        cache.progress_anchor_tokens < kMinimumProgressAnchorTokens) {
-        throw std::invalid_argument("context cache progress anchors need a stride of at least " +
-                                    std::to_string(kMinimumProgressAnchorTokens) + " tokens");
-    }
-
     if (*cache.max_private_continuations < concurrency) {
         throw std::invalid_argument(
             "context cache max_private_continuations must cover every active request");
@@ -614,7 +644,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     if (address_spaces > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("context cache address-space capacity exceeds uint32");
     }
-    if (*cache.max_long_anchors_per_continuation != 0 &&
+    if (cache.max_long_anchors_per_continuation.value_or(0) != 0 &&
         *cache.max_private_continuations >
             std::numeric_limits<std::size_t>::max() / *cache.max_long_anchors_per_continuation) {
         throw std::overflow_error("context cache long-anchor capacity exceeds size_t");
@@ -641,12 +671,9 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
            .thinking_budget_message  = options.thinking_budget_message,
            .ngram_sources_enabled    = options.speculative.ngram_draft_tokens != 0,
            .ngram_archive_enabled    = options.speculative.ngram_archive_bytes != 0,
-           .automatic_long_anchors =
-               options.context_cache.automatic_long_anchors
-                   ? options.context_cache.max_long_anchors_per_continuation.value_or(0U)
-                   : 0U,
-           .long_anchor_min_spacing_tokens = options.context_cache.long_anchor_min_spacing_tokens,
-           .progress_anchor_tokens         = options.context_cache.progress_anchor_tokens,
+           .message_anchor_limit = 0U,
+           .long_anchor_min_spacing_tokens = options.context_cache.long_anchor_min_spacing_tokens.value_or(0U),
+           .progress_anchor_tokens = 0U,
            .grafts = models::qwen3_5::load_prompt_grafts(options.grafts, model->config().text),
            .steering = steering,
            .loop_cd  = model->config().text.loop && model->config().text.loop->passes > 1 &&
@@ -773,7 +800,7 @@ calibration::StartupWork startup_work(
 
 DeviceRates install_device_route_profile_for(const EngineOptions& options, const DeviceContext& device,
                                               const artifact::Directory& directory,
-                                              bool context_transfers,
+                                              CacheProbe probe,
                                               std::span<const models::qwen3_5::BoundWeight> bound,
                                               std::span<const models::qwen3_5::TensorShare> shares) {
     ops::gguf::set_matrix_shared_scales(false);
@@ -785,14 +812,14 @@ DeviceRates install_device_route_profile_for(const EngineOptions& options, const
         const int id = device.rank(rank).device;
         if (!installed.insert(id).second) { continue; }
         const bool supplement = options.device_profile == "calibrate" && !bound.empty();
-        auto work = options.device_profile == "auto" || supplement
-            ? startup_work(options, directory, context_transfers, bound, shares, device, rank)
+        auto work = (options.device_profile == "auto" || options.device_profile == "startup") || supplement
+            ? startup_work(options, directory, probe == CacheProbe::Causal, bound, shares, device, rank)
             : calibration::StartupWork{};
         DeviceBinding bind(id);
         if (supplement && (!work.rank_shares() || !ops::current_device_blackwell())) continue;
         const auto rates = install_startup_profile(
             id, options.device_profile, path, std::move(work),
-            !supplement && context_transfers && options.context_cache.enabled && id == device.device,
+            !supplement && probe != CacheProbe::None && options.context_cache.enabled && id == device.device,
             [&](bool warning, const std::string& line) {
                 publish_diagnostic(options.diagnostic_observer,
                                    warning ? DiagnosticLevel::Warning : DiagnosticLevel::Info,
@@ -933,9 +960,9 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     const artifact::Reader& reader = *retained_reader;
     inspect.complete();
     DeviceRates rates;
-    const bool rank_profiles = options.tensor_parallel && options.device_profile == "auto";
+    const bool rank_profiles = options.tensor_parallel && (options.device_profile == "auto" || options.device_profile == "startup");
     if (!rank_profiles) {
-        rates = install_device_route_profile_for(options, device, reader.directory(), true);
+        rates = install_device_route_profile_for(options, device, reader.directory(), CacheProbe::Causal);
     }
     // An automatic draft head is the artifact's optimized proposal head when it stores one: it
     // projects drafts onto a shortlist of the vocabulary instead of all of it.
@@ -1047,7 +1074,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         device.synchronize();
         if (rank_profiles || (options.tensor_parallel && options.device_profile == "calibrate")) {
             const auto rank_rates = install_device_route_profile_for(
-                options, device, reader.directory(), true, model->weight_data(),
+                options, device, reader.directory(), CacheProbe::Causal, model->weight_data(),
                 model->weights().text.tensor_shares);
             if (rank_profiles) { rates = rank_rates; }
         }
@@ -1074,20 +1101,10 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                     : 0U;
             options.context_cache = resolve_auto_host_cache_now(
                 options.context_cache, media_bytes, device, options.memory_budget);
-            // The checkpoint catalog sizes its Host pools from a nonzero budget; a host with no
-            // memory to spare has none.
-            if (options.context_cache.mode == ContextCacheMode::Legacy &&
-                options.context_cache.host_cache_budget_bytes == 0U) {
-                options.context_cache.host_cache_budget_bytes.reset();
-                options.context_cache.host_state_slots       = 0;
-                options.context_cache.host_kv_capacity_bytes = 0;
-            }
         }
         StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
         instance = std::make_unique<ModelInstance>(std::move(model), options);
         frontend.complete();
-        // CudaGraphMode::Auto resolves before planning prices the graphs.
-        options.cuda_graph_mode = resolved_cuda_graph_mode(resolve_cuda_graphs(options));
         planning.emplace(options.startup_observer, StartupPhase::TargetFinalize);
         overlay_window_bytes =
             models::qwen3_5::prepare_vision_overlay(instance->parameters, device, options);
@@ -1298,7 +1315,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     const auto resolve_capacity = [&] {
         const auto extra_free = std::span<const std::size_t>(free_by_rank).subspan(1);
         ContextCacheOptions& cache = options.context_cache;
-        // The catalog's stop-string hold images give way to the capacity asked for.
+        // Separate stop-string hold images give way to the capacity asked for.
         if (models::stop_hold_slots(cache, options.max_concurrency) != 0 &&
             !kv_capacity_fits(options.kv_capacity, planner->capacity_curve(), free_by_rank.front(),
                               extra_free)) {
@@ -1337,7 +1354,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                     "only default hybrid device snapshot slots yield to the KV capacity");
             }
             cache.device_state_slots           = slots - fitted.yielded_state_slots;
-            cache.hybrid.device_snapshot_slots = cache.device_state_slots;
+            cache.hybrid.device_snapshot_slots = *cache.device_state_slots - cache.max_shared_prefixes.value_or(0U);
             plan_sequences();
         }
     };
@@ -1388,7 +1405,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                 available = std::min(*available, *pinnable);
             }
             std::uint64_t taken = artifact::kPinnedHeadroomBytes +
-                                  options.context_cache.host_cache_budget_bytes.value_or(0) +
+                                  shape.cache_bytes +
                                   (options.enable_vision ? std::uint64_t(options.media_cache_bytes) +
                                                                options.media_live_bytes
                                                          : 0U);
@@ -1493,7 +1510,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                 models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
                                                             options.hybrid_experts.cpu_threads},
                 ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
-                options.cuda_graph_mode == CudaGraphMode::On);
+                resolve_cuda_graphs(options));
         };
         try {
             experts = deliver();
@@ -1572,6 +1589,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     // before the plan existed — keeps the reported options, the ResourceManager and the Program
     // on the same capacity instead of a silently divergent default.
     EngineOptions resolved = options;
+    resolved.cuda_graph_mode = resolved_cuda_graph_mode(resolve_cuda_graphs(options));
     resolved.context_cache = sequence.context_cache_options();
     instance->frontend.publish_long_anchor_limit(
         resolved.context_cache.max_long_anchors_per_continuation.value_or(0));
@@ -1586,6 +1604,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "%s",
                            routes.c_str());
     }
+    const auto rope = runtime::resolve_rope_scaling(
+        options, instance->model->config().text.max_position_embeddings, runtime::kQwen35RopeScaling);
     LoadSummary::PrefixCacheRestore restore;
     if (resolved.context_cache.enabled && resolved.context_cache.mode == ContextCacheMode::Hybrid) {
         instance->program->set_hybrid_cost(hybrid_cache_cost(context_cost.model));
@@ -1594,15 +1614,16 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         instance->program->set_hybrid_coalesce_wait_limit(
             static_cast<double>(options.pending_timeout_ms) / 1000.0 / 2.0);
         const std::filesystem::path& file = resolved.context_cache.hybrid.persistent_file;
-        if (!file.empty()) {
+        if (!file.empty() || resolved.context_cache.hybrid.session_files ||
+            !resolved.context_cache.disk_kv_path.empty()) {
             const models::qwen3_5::HybridCachePersistence loaded =
                 instance->program->attach_hybrid_cache_file(
                     file,
                     hybrid_cache_fingerprint(options, signature,
-                                             control_vectors_digest(instance->steering.get())),
+                                             control_vectors_digest(instance->steering.get()), rope.summary),
                     options.startup_observer);
             restore = LoadSummary::PrefixCacheRestore{
-                .attempted           = true,
+                .attempted           = !file.empty(),
                 .restored            = loaded.ok,
                 .message             = loaded.message,
                 .blocks              = loaded.blocks,
@@ -1654,10 +1675,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     summary.host_object_count    = stats.host_object_count;
     summary.context_cost         = std::move(context_cost.summary);
     summary.prefix_cache         = std::move(restore);
-    summary.rope                 = runtime::resolve_rope_scaling(
-                           options, instance->model->config().text.max_position_embeddings,
-                           runtime::kQwen35RopeScaling)
-                           .summary;
+    summary.rope                 = rope.summary;
 
     // Static /v1/models metadata: the model identity and dimension facts come from the loaded
     // model; the parameters, weight bytes, and weights profile are pure functions of the

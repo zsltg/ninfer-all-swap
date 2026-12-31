@@ -771,17 +771,6 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
         sequence.rebuild_work       = request_plan.root_rebuild_work;
         sequence.rebuild_tail_begin = request_plan.root_rebuild_tail_begin;
 
-        if (staged.disk_restore_frontier != 0) {
-            bool restored = false;
-            try {
-                restored =
-                    restore_prefix_from_disk(sequence, staged, staged.disk_restore_frontier);
-            } catch (const std::exception&) {
-                // The tier is best effort: whatever failed, the prompt is recomputed.
-            }
-            if (!restored) { staged.hidden_replay_tokens = staged.disk_restore_frontier; }
-        }
-
         if (is_masked_draft_backend(speculative_backend)) {
             if (!dflash || !io.dflash_decode || (backend_kv_cache() && !sequence.kv->backend)) {
                 throw std::logic_error("DFlash prefill state is incomplete");
@@ -939,8 +928,8 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
     // The other rows fold nothing. A masked-draft backend's image also carries the drafter's
     // context, which this fold does not write: the image takes a copy of the row's context, and
     // the round's features of the tokens before the hold are appended to it below, while the
-    // round still has them. The image is the hybrid cache's checkpoint or, with the catalog, the
-    // lane's own (stop_hold_slot).
+    // round still has them. The tree supplies a checkpoint when it has spare snapshots.
+    // Otherwise the lane uses its own image (stop_hold_slot).
     std::array<ops::GdnReplayFoldRow, kMaximumConcurrency> hold_rows{};
     std::array<std::optional<HybridPendingTap>, kMaximumConcurrency> holds{};
     std::array<std::optional<std::int32_t>, kMaximumConcurrency> hold_slots{};
@@ -966,7 +955,7 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             }
             const std::uint32_t columns  = *stop_holds[row] + 1U;
             const std::uint32_t frontier = requests[lanes[row]].pending.base_E + columns;
-            if (hybrid_) {
+            if (hybrid_ && !stop_hold_slots_) {
                 holds[row] = hybrid_hold_reserve(sequence, frontier);
                 if (holds[row]) {
                     hold_slots[row] = state_store->physical_slot(holds[row]->image);
@@ -1280,17 +1269,10 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
     }
     const runtime::BeginSummary summary{
         .prompt_tokens        = staged.prompt_tokens,
-        .reused_prompt_tokens = staged.disk_restore_frontier != 0 ? staged.disk_restore_frontier
-                                                                  : staged.base,
+        .reused_prompt_tokens = staged.base,
         .prefix_reuse_path    = staged.reuse};
     std::uint32_t processed_prompt_tokens = 0;
     std::uint32_t chunks                  = 0;
-    // After a failed disk restore the admitted prefix is recomputed without being reported.
-    const auto reported_tokens = [&staged, &processed_prompt_tokens] {
-        const std::uint32_t hidden = std::min(staged.hidden_replay_tokens, processed_prompt_tokens);
-        staged.hidden_replay_tokens -= hidden;
-        return processed_prompt_tokens - hidden;
-    };
     const auto started                    = Clock::now();
     try {
         if (staged.batched) {
@@ -1302,14 +1284,14 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             if (!batched.complete) {
                 return runtime::PrefillStepResult{
                     .summary                 = summary,
-                    .processed_prompt_tokens = reported_tokens(),
+                    .processed_prompt_tokens = processed_prompt_tokens,
                     .timing                  = timing.finish(),
                 };
             }
             host_tokens[0] = batched.token;
             if (request.logprobs) { round_logprobs[0] = batched.logprob; }
             if (request.branches == nullptr) {
-                return complete_prefill_step(sequence, request, summary, reported_tokens(), {}, false,
+                return complete_prefill_step(sequence, request, summary, processed_prompt_tokens, {}, false,
                                              timing);
             }
             // The step's round carries every branch's record; its token is the first branch's,
@@ -1317,7 +1299,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             branch_round    = std::move(staged.branch_records);
             const bool tail = staged.branch_tail;
             runtime::PrefillStepResult step =
-                complete_prefill_step(sequence, request, summary, reported_tokens(), {}, false, timing);
+                complete_prefill_step(sequence, request, summary, processed_prompt_tokens, {}, false, timing);
             if (!tail) { sequence.tail_hidden_valid = false; }
             step.round.branches = std::span<const runtime::RawTokenLogprob>(branch_round);
             return step;
@@ -1353,7 +1335,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         // Hybrid prefix cache taps (docs/maintainer/hybrid-prefix-cache-spec.md §7.1): an exact tap
         // splits the chunk at its frontier; any chunk boundary may realize a flexible tap, so the
         // continuation hidden is kept while the lane has taps left.
-        const HybridLaneState* hybrid_lane =
+        HybridLaneState* hybrid_lane =
             hybrid_ && sequence.lane < max_concurrency ? &hybrid_lanes_[sequence.lane] : nullptr;
         const auto hybrid_taps_left = [&]() {
             return hybrid_lane != nullptr && hybrid_lane->active && hybrid_lane->publish &&
@@ -1363,6 +1345,13 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         const auto next_hybrid_split =
             [&](std::uint32_t after) -> std::optional<runtime::prefix_cache::PlannedTap> {
             if (!hybrid_taps_left()) { return std::nullopt; }
+            // Do not split a pass for a checkpoint without a destination.
+            const auto& config = hybrid_->index().config();
+            if (config.device_snapshot_slots > *context_cache.hybrid.device_snapshot_slots &&
+                (!hybrid_->host_tier() || config.host_image_limit == 0U) &&
+                state_store->device_occupied() == state_store->device_capacity()) {
+                return std::nullopt;
+            }
             for (std::size_t tap = hybrid_lane->next_tap; tap < hybrid_lane->taps.size(); ++tap) {
                 const runtime::prefix_cache::PlannedTap& planned = hybrid_lane->taps[tap];
                 if (planned.placement == runtime::prefix_cache::TapPlacement::Exact &&
@@ -1376,6 +1365,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         // of splitting it, on one device and without a masked drafter, whose context in the
         // image would have to end at the tap too.
         const bool in_pass_taps =
+            context_cache.hybrid.device_snapshot_slots != 0U &&
             !staged.vision && !is_masked_draft_backend(speculative_backend) &&
             !(stage_runtime && stage_runtime->tensor_parallel);
         Tensor rewrite_capture_hidden;
@@ -1477,12 +1467,55 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         if (staged.cursor < staged.prompt_tokens) {
             // Across pipeline stages one call may run the rest of the prompt, chunk after chunk
             // with the stages overlapped, for as long as `proceed` lets it.
-            const bool overlapped = proceed && max_tokens == 0 && hybrid_lane == nullptr &&
+            const bool overlapped = proceed && max_tokens == 0 &&
                                     !request.prompt_logprobs && prefill_overlap(parameters) > 1;
             std::uint32_t nominal = staged.prompt_tokens - staged.cursor;
+            std::vector<HybridPendingTap> queued;
+            std::size_t consumed = 0;
+            bool last_chunk_taps = false;
             if (overlapped) {
-                schedule_state.proceed = [&staged, &proceed](std::uint32_t completed) {
-                    return proceed(completed - std::min(staged.hidden_replay_tokens, completed));
+                bool copy_history = false;
+                if (hybrid_taps_left()) {
+                    namespace pc = runtime::prefix_cache;
+                    // The layers have issued their state writes before the next head.
+                    // Media, smaller pieces and draft tails have additional consumers.
+                    const bool stream_copy =
+                        context_cache.hybrid.device_snapshot_slots != 0U &&
+                        !staged.vision && !staged.prepare_mtp && !sequence.state.fork_pending &&
+                        !is_masked_draft_backend(speculative_backend) &&
+                        shared_pass_columns >= prefill_chunk && !request.branches &&
+                        staged.next_capture == staged.capture_groups.size();
+                    const auto step = pc::pipeline_step(
+                        staged.cursor, nominal, prefill_chunk,
+                        std::span(hybrid_lane->taps).subspan(hybrid_lane->next_tap), stream_copy);
+                    nominal         = step.tokens;
+                    copy_history    = step.stream_copy;
+                    last_chunk_taps = step.last_chunk_taps;
+                    if (copy_history) {
+                        queued.reserve(hybrid_lane->taps.size() - hybrid_lane->next_tap);
+                    }
+                }
+                schedule_state.proceed = [&, copy_history](std::uint32_t completed,
+                                                           std::uint32_t issued) {
+                    if (!proceed(completed)) {
+                        return false;
+                    }
+                    if (copy_history) {
+                        const auto frontier = staged.cursor + issued;
+                        const auto taps = std::span(hybrid_lane->taps).subspan(
+                            hybrid_lane->next_tap + consumed);
+                        const auto count = runtime::prefix_cache::pipeline_history(
+                            taps, frontier, staged.prompt_tokens, prefill_chunk);
+                        if (!count) { return true; }
+                        const auto save = hybrid_in_pass_reserve(sequence, frontier, false);
+                        if (!save) { return false; }
+                        queued.push_back(*save);
+                        consumed += count;
+                        state_images->copy_slot(state_store->physical_slot(sequence.state.write),
+                                                state_store->physical_slot(save->image),
+                                                compute_streams);
+                    }
+                    return true;
                 };
             } else {
                 nominal = std::min(prefill_chunk, nominal);
@@ -1535,10 +1568,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                               staged.capture_groups[staged.next_capture].frontier)
                         : std::nullopt;
                 std::optional<std::uint32_t> split_frontier = capture_frontier;
-                // Rewrite execution frontiers split prefill for the Legacy catalog's rewrite
-                // checkpoints and execution provenance. The hybrid cache captures nothing there:
-                // it keys resume points by content and splits only at its own exact taps, so
-                // each split would be a whole extra pass over the model for nothing.
+                // The tree splits only at its own taps. Scoring retains execution boundaries.
                 const auto& rewrite_frontiers = staged.prompt.identity.rewrite_execution_frontiers;
                 const auto rewrite_split =
                     hybrid_lane != nullptr && hybrid_lane->active
@@ -1562,7 +1592,8 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 std::size_t in_pass_count = 0;
                 if (hybrid_split) {
                     const std::uint32_t chunk_end =
-                        std::min(staged.cursor + std::min(remaining, prefill_chunk),
+                        std::min(staged.cursor + (last_chunk_taps ? remaining :
+                                                   std::min(remaining, prefill_chunk)),
                                  split_frontier.value_or(std::numeric_limits<std::uint32_t>::max()));
                     std::optional<runtime::prefix_cache::PlannedTap> tap = hybrid_split;
                     while (in_pass_taps && tap && tap->position < chunk_end &&
@@ -1581,6 +1612,14 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                             .hidden     = hidden ? &tap_hidden[in_pass_count] : nullptr};
                         in_pass[in_pass_count++] = *reserved;
                         tap = next_hybrid_split(tap->position);
+                    }
+                    if (last_chunk_taps && tap && tap->position < chunk_end) {
+                        // A reservation can fail under pressure. Let the preceding
+                        // chunks retire and retry the last chunk on its own.
+                        while (in_pass_count) {
+                            hybrid_in_pass_release(in_pass[--in_pass_count], false);
+                        }
+                        remaining = ((remaining - 1) / prefill_chunk) * prefill_chunk;
                     }
                     if (tap && (!split_frontier || tap->position < *split_frontier)) {
                         split_frontier = tap->position;
@@ -1675,6 +1714,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                         remaining, split_frontier, final_candidate);
                 }
                 } catch (...) {
+                    for (const auto& saved : queued) { hybrid_in_pass_release(saved); }
                     release_in_pass();
                     throw;
                 }
@@ -1703,6 +1743,13 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 // Prompt transitions are canonical immediately. If this was the first write after
                 // an immutable source, close the Fork before potentially freezing a new rewrite.
                 settle_state_fork(sequence);
+                if (!queued.empty()) {
+                    // Every rank has drained. Publish in prefix order, before
+                    // the last chunk's interior taps, only for issued heads.
+                    hybrid_lane->next_tap += consumed;
+                    for (const auto& saved : queued) { hybrid_in_pass_keep(sequence, saved); }
+                    queued.clear();
+                }
                 if (result.tapped) {
                     for (std::size_t i = 0; i < in_pass_count; ++i) {
                         hybrid_in_pass_keep(sequence, in_pass[i]);
@@ -1729,7 +1776,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                         staged.pending_capture_offer = next_capture_offer_id_;
                         return runtime::PrefillStepResult{
                             .summary                 = summary,
-                            .processed_prompt_tokens = reported_tokens(),
+                            .processed_prompt_tokens = processed_prompt_tokens,
                             .chunks                  = chunks,
                             .timing                  = timing.finish(),
                         };
@@ -1749,7 +1796,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     std::chrono::duration<double>(Clock::now() - started).count();
                 return runtime::PrefillStepResult{
                     .summary                 = summary,
-                    .processed_prompt_tokens = reported_tokens(),
+                    .processed_prompt_tokens = processed_prompt_tokens,
                     .chunks                  = chunks,
                     .timing                  = timing.finish(),
                 };
@@ -1822,7 +1869,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             attach_readout(round_logprobs[0], schedule_state.readout_count);
         }
         runtime::PrefillStepResult step = complete_prefill_step(
-            sequence, request, summary, reported_tokens(),
+            sequence, request, summary, processed_prompt_tokens,
             std::span<const TokenId>(initial_drafts.data(), draft_count), drafts_pending, timing);
         step.chunks = chunks;
         return step;
@@ -1909,6 +1956,10 @@ runtime::PrefillStepResult ProgramImpl::complete_prefill_step(
         throw std::logic_error("staged DFlash prefill did not reach the prompt frontier");
     }
     sequence.tail_hidden_valid      = true;
+    if (hybrid_ && sequence.lane < max_concurrency &&
+        hybrid_lanes_[sequence.lane].save_retry) {
+        hybrid_capture_tap(sequence, prompt_tokens, false, true);
+    }
     request.timings.vision_seconds  = vision_seconds;
     request.timings.prefill_seconds = std::max(0.0, staged.elapsed_seconds - vision_seconds);
     if (staged.vision) {

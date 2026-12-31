@@ -13,21 +13,6 @@
 #include <string_view>
 #include <vector>
 
-namespace ninfer::product {
-
-LogLevel parse_log_level(std::string_view value) {
-    if (value == "trace") { return LogLevel::Trace; }
-    if (value == "debug") { return LogLevel::Debug; }
-    if (value == "info") { return LogLevel::Info; }
-    if (value == "warning" || value == "warn") { return LogLevel::Warning; }
-    if (value == "error") { return LogLevel::Error; }
-    if (value == "critical" || value == "fatal") { return LogLevel::Critical; }
-    if (value == "off") { return LogLevel::Off; }
-    throw std::invalid_argument("invalid log level: " + std::string(value));
-}
-
-} // namespace ninfer::product
-
 namespace ninfer {
 namespace {
 

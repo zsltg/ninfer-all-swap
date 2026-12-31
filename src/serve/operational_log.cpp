@@ -613,12 +613,32 @@ std::string device_memory_line(const ninfer::DeviceMemorySummary& stage) {
 
 } // namespace
 
+std::string render_memory_plan_buffers(const MemorySummary& memory) {
+    // All four capacities are disjoint. The primary device is also the first row
+    // of a multi-device plan. The KV payload is part of state, never an addend.
+    const auto buffers = [](const auto& device) {
+        return device.weights.capacity_bytes + device.sequence.capacity_bytes +
+               device.workspace.capacity_bytes + device.expert_cache_bytes;
+    };
+    std::size_t total = 0;
+    if (memory.devices.empty()) {
+        total = buffers(memory);
+    } else {
+        for (const auto& device : memory.devices) { total += buffers(device); }
+    }
+    // Some of the persistent arena's virtual addresses can map to pinned RAM.
+    total -= std::min(total, memory.kv_host_tier_bytes);
+    return "buffers | VRAM " + product::format_pretty_bytes(total) + " | KV payload " +
+           product::format_pretty_bytes(memory.kv_payload_bytes);
+}
+
 void OperationalLog::memory_plan(const GenerationService& service, double seconds) const {
     const ninfer::MemorySummary memory = service.memory_summary();
     const ninfer::LoadSummary load     = service.load_summary();
     logger_->info("memory plan | {} | {} | the weights were left zero, not read",
                   product::format_pretty_text(load.model_name),
                   product::format_pretty_duration(seconds));
+    logger_->info("{}", render_memory_plan_buffers(memory));
     // Several devices have their lines in engine_capacity.
     if (memory.devices.empty()) {
         logger_->info("{}", device_memory_line({.device             = memory.device,
@@ -681,8 +701,7 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                            architecture == "Qwen4ExpForCausalLM" ||
                            architecture == "Qwen4ForCausalLM";
     if (cache.enabled && own_cache) {
-        // These families keep state images of their own (runtime/engine/context_image_store.h),
-        // not the checkpoint catalog's cells.
+        // These families keep their own state images.
         const std::string disk =
             cache.disk_kv_path.empty()
                 ? std::string("off")
@@ -706,6 +725,16 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                           product::format_pretty_bytes(memory.host_cache_refused_bytes),
                           product::format_pretty_bytes(memory.host_kv_capacity_bytes));
         }
+    } else if (cache.enabled && cache.mode == ninfer::ContextCacheMode::Hybrid) {
+        const auto limit = [](std::optional<std::uint32_t> count) {
+            return count ? std::to_string(*count) : std::string("auto");
+        };
+        logger_->info("context cache | tree | {} active + {} cached device states | host budget {} | "
+                      "private {} | shared {} | anchors {}",
+                      engine.max_concurrency, cache.hybrid.device_snapshot_slots.value_or(0),
+                      product::format_pretty_bytes(memory.host_cache_budget_bytes),
+                      limit(cache.hybrid.private_limit), limit(cache.hybrid.shared_limit),
+                      limit(cache.max_long_anchors_per_continuation));
     } else if (cache.enabled) {
         // Report what was actually pinned, not what was requested: on Windows the host KV cache
         // is clamped against free VRAM at startup (program_impl.h), and can land at zero while
@@ -714,13 +743,12 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
         // engaged host-cache budget has already resolved the Host state and anchor counts.
         logger_->info(
             "context cache | {} active + {} cached device states | host {} states, {} KV | "
-            "private {} | shared {} | anchors {}{}",
+            "private {} | shared {} | anchors {}",
             engine.max_concurrency, *cache.device_state_slots,
             product::format_pretty_count(memory.host_state_capacity_slots),
             product::format_pretty_bytes(memory.host_kv_capacity_bytes),
             *cache.max_private_continuations, *cache.max_shared_prefixes,
-            *cache.max_long_anchors_per_continuation,
-            cache.automatic_long_anchors ? " automatic" : "");
+            *cache.max_long_anchors_per_continuation);
         if (memory.host_cache_budget_bytes != 0) {
             // Both unit costs and the count the budget bought, so an operator can check the split
             // against the RAM they granted rather than reconstruct it from the slot count.

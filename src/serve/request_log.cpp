@@ -1,3 +1,4 @@
+#include "product/kv_transform_options.h"
 #include "serve/request_log.h"
 #include "product/logging/pretty_format.h"
 #include "product/reasoning_loop_options.h"
@@ -826,6 +827,8 @@ std::string format_server_start_json(
         {"fast_prefill_kernel", engine_options.fast_prefill_kernel},
         {"log_stats_interval_ms", options.log_stats_interval_ms},
         {"kv_cache", kv_cache_name(engine_options.kv_cache)},
+        {"kv_hadamard", engine_options.kv_transforms.hadamard},
+        {"kv_center", ninfer::product::kv_center_name(engine_options.kv_transforms.center)},
         {"vision", engine_options.enable_vision},
         {"cuda_graph", engine_options.cuda_graph_mode == ninfer::CudaGraphMode::On},
         {"lm_head_q4", engine_options.lm_head_q4},
@@ -894,28 +897,34 @@ std::string format_server_start_json(
              {"enabled", cache.enabled},
              {"device_state_slots", cache.device_state_slots.value()},
              {"total_device_state_slots", total_device_state_slots},
-             {"host_state_slots", cache.host_state_slots},
-             {"host_kv_capacity_bytes", cache.host_kv_capacity_bytes},
+             {"host_state_slots", cache.host_limits
+                  ? (cache.host_limits->images ? Json(*cache.host_limits->images) : Json(nullptr))
+                  : Json(cache.host_state_slots)},
+             {"host_kv_capacity_bytes", cache.host_limits ? cache.host_limits->kv_bytes
+                                                          : cache.host_kv_capacity_bytes},
              {"host_cache_sharing", cache.host_cache_sharing.value_or(false)},
              {"stable_prefill", cache.stable_prefill},
-             {"max_private_continuations", cache.max_private_continuations.value()},
-             {"max_shared_prefixes", cache.max_shared_prefixes.value()},
-             {"max_long_anchors_per_continuation", cache.max_long_anchors_per_continuation.value()},
+             {"max_private_continuations", cache.mode == ContextCacheMode::Hybrid
+                  ? Json(cache.hybrid.private_limit.value_or(options.max_concurrency))
+                  : Json(cache.max_private_continuations.value())},
+             {"max_shared_prefixes", cache.mode == ContextCacheMode::Hybrid
+                  ? (cache.hybrid.shared_limit ? Json(*cache.hybrid.shared_limit) : Json(nullptr))
+                  : Json(cache.max_shared_prefixes.value())},
+             {"max_long_anchors_per_continuation", cache.max_long_anchors_per_continuation
+                  ? Json(*cache.max_long_anchors_per_continuation) : Json(nullptr)},
              {"max_cache_markers_per_request", cache.max_cache_markers_per_request.value()},
              {"rolling_retention", cache.rolling_retention},
              {"release_diverged_checkpoints", cache.release_diverged_checkpoints},
-             {"thorough_admission_search", cache.thorough_admission_search},
              {"recency_eviction", cache.recency_eviction},
              {"value_aware_demote", cache.value_aware_demote},
              {"kv_lease_growth", cache.kv_lease_growth.value_or(false)},
-             {"automatic_long_anchors", cache.automatic_long_anchors},
-             {"branch_anchors", cache.branch_anchors},
              {"endpoint_anchors", cache.endpoint_anchors},
-             {"long_anchor_min_spacing_tokens", cache.long_anchor_min_spacing_tokens},
-             {"progress_anchor_tokens", cache.progress_anchor_tokens},
-             {"mode", cache.mode == ContextCacheMode::Hybrid ? "hybrid" : "legacy"},
+             {"long_anchor_min_spacing_tokens", cache.long_anchor_min_spacing_tokens
+                  ? Json(*cache.long_anchor_min_spacing_tokens) : Json(nullptr)},
+             {"progress_anchor_tokens", cache.progress_anchor_tokens.value_or(0U)},
+             {"mode", cache.mode == ContextCacheMode::Hybrid ? "hybrid" : "images"},
              {"host_cache_budget_bytes",
-              cache.host_cache_budget_bytes ? Json(*cache.host_cache_budget_bytes) : Json(nullptr)},
+              cache.host_budget() ? Json(*cache.host_budget()) : Json(nullptr)},
              {"host_cache_auto", options.context_cache.host_cache_auto},
              {"hybrid",
               cache.mode == ContextCacheMode::Hybrid
@@ -1255,7 +1264,7 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                            {"shared_active_references", current.shared_active_references}}},
         {"actual_transfer_seconds", monotonic_delta(previous.actual_context_transfer_seconds,
                                                     current.actual_context_transfer_seconds)}};
-    // Hybrid prefix cache (--use-alt-prefix-caching): absolute occupancy, per-interval events.
+    // Prefix tree occupancy and per-interval events.
     if (current.hybrid_snapshots != 0 || current.hybrid_tree_blocks != 0 ||
         current.hybrid_blocks_inserted != 0) {
         const auto delta = [&](std::uint64_t RuntimeStats::* field) {

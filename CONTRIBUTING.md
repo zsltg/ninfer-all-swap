@@ -99,8 +99,8 @@ commit. Perplexity alone does not exercise every prompt path.
 
 A change to a shared mechanism covers every family that uses it. These include Qwen3.5-core
 (dense and MoE), Qwen3.8-Flash-Next and its Qwen4 variants, Gemma 4, Flint, DeepSeek-V4.1,
-Hy4-Flash and Inkling 2. Shared mechanisms include KV formats, rotary scaling, prompt
-chunking, CUDA Graphs, concurrency,
+Hy4-Flash and Inkling 2. Shared mechanisms include KV formats, branching prefix reuse, rotary
+scaling, prompt chunking, CUDA Graphs, concurrency,
 speculative decoding, sampling, expert residency and the CPU share, pipeline stages, tensor
 parallelism, serving features, and kernels that several families call.
 
@@ -109,6 +109,14 @@ parallelism, serving features, and kernels that several families call.
 - A dense change names its MoE counterpart and covers it in the same pull request, and the reverse.
 - A family that does not get the change is named in the pull request and in its guide, with the
   reason.
+- Every text generation family supports [branching prefix reuse](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#branching-conversations).
+  Test concurrent readers, a late second continuation, and an edit within a block. Check that
+  siblings share immutable pages, writes stay private, and cold leaves give way before an active
+  common prefix. Use the same policy for each cache with prefix reuse enabled by default.
+  Check the last page reference, cancellation, concurrent restores, tool calls and edits inside messages.
+  Show that old hits lose weight as other requests use the cache. Count successful restores only.
+  Check each pass of a loop and each rank of a split model. Compare a cold request and a normal
+  continuation separately. Report cache hits, repeated work, copy volume and the ordinary turn cost.
 - A new family brings the shared features of the other families: the `--kv-dtype` formats it can
   store, concurrency above one, CUDA Graphs, 2048-token prompt chunks, grouped Q/K/V projections,
   `--tensor-parallel`, YaRN, and the serving features in [docs/serving.md](docs/serving.md).

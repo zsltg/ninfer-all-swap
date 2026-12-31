@@ -161,16 +161,17 @@ network serialization run outside the GPU executor and do not delay formation of
 
 `--max-context` is each sequence's logical ceiling. `--kv-capacity` fixes the shared Main Text KV
 pool used by active requests and retained prefixes. `auto` accounts for the complete enabled runtime
-and leaves 1 GiB of sizing headroom. Without the option, the hybrid prefix cache and any server
-with more than eight requests at once take `auto`; the checkpoint catalog with up to eight follows
+and leaves 1 GiB of sizing headroom. The server uses `auto` with prefix reuse or more than
+eight requests. With reuse off and at most eight requests the default follows
 `--max-context`. An explicit capacity leaves 64 MiB of each device free: CUDA loads a kernel on its first launch, and a
 request can reach kernels that startup did not launch, such as the last chunk of a long prompt. The
 CUDA Graph driver-state allowance reserved against that budget is computed from the enabled
 graph profiles and concurrency unless `--cuda-graph-allowance-mib` supplies an explicit total; a
 too-small value risks CUDA out-of-memory at graph capture and a too-large one shrinks the KV pool.
 Capacity resolves once at startup. The reservation also holds the Device state slots beyond one per
-lane: the hybrid cache's `--device-snapshot-slots` (about 75 MiB each for Qwen3.8-27B with
-`--gdn-state-fp16`) or the catalog's `--device-state-slots`. A default snapshot slot count gives
+lane (about 75 MiB each for Qwen3.8-27B with
+`--gdn-state-fp16`). Set this count with `--device-state-slots` for either cache or
+`--device-snapshot-slots` for the hybrid cache. A default snapshot slot count gives
 way to the capacity: when an explicit `--kv-capacity`, or under `auto` one `--max-context` window
 beside the headroom, does not fit beside them, startup keeps the most slots that let it fit, down to
 one, and logs the change. A start that still does not fit fails with the bytes it needs and names

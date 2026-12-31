@@ -32,8 +32,9 @@ namespace ninfer::serve {
 struct RequestLifetime {
     RequestLifetime(std::shared_ptr<RequestCapacity> owner,
                     std::chrono::steady_clock::time_point begin,
-                    std::chrono::steady_clock::time_point limit)
-        : capacity(std::move(owner)), started(begin), deadline(limit) {}
+                    std::chrono::steady_clock::time_point limit,
+                    std::shared_ptr<RequestActivity> ingress)
+        : capacity(std::move(owner)), started(begin), deadline(limit), activity(std::move(ingress)) {}
 
     ~RequestLifetime() {
         capacity->release(
@@ -43,6 +44,7 @@ struct RequestLifetime {
     std::shared_ptr<RequestCapacity> capacity;
     std::chrono::steady_clock::time_point started;
     std::chrono::steady_clock::time_point deadline;
+    std::shared_ptr<RequestActivity> activity;
 };
 
 ApiError request_error_to_api_error(const ninfer::RequestError& exception) {
@@ -313,6 +315,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.prefill_stall_budget_ms   = options.prefill_stall_budget_ms;
     engine_options.prefill_stall_round_budget = options.prefill_stall_round_budget;
     engine_options.fast_prefill_kernel      = options.fast_prefill_kernel;
+    engine_options.kv_transforms = options.kv_transforms;
     engine_options.kv_cache                 = options.kv_cache;
     engine_options.kv_cache_automatic       = options.kv_cache_automatic;
     engine_options.loop_kv                  = options.loop_kv;
@@ -445,20 +448,14 @@ GenerationService::GenerationService(
 
 void GenerationService::refuse_family_options() const {
     // Own-core families (Gemma 4, Flint, Mistral 5, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash,
-    // Inkling 2 and Flash-Next / dense Qwen4) run with Legacy context cache, supporting a prefix
+    // Inkling 2 and Flash-Next / dense Qwen4) run with Images context cache, supporting a prefix
     // cache file and session slots but not hybrid-only cache options.
     const std::string architecture = engine_->load_summary().architecture;
     const bool qwen35_core =
         architecture == "Qwen3_5ForCausalLM" || architecture == "Qwen3_5MoeForCausalLM";
     const bool own_cache =
-        !qwen35_core && engine_->options().context_cache.mode == ninfer::ContextCacheMode::Legacy;
+        !qwen35_core && engine_->options().context_cache.mode == ninfer::ContextCacheMode::Images;
     const bool own_cache_file = own_cache && options_.hybrid_cache_flag == "--prefix-cache-file";
-    if (!own_cache && !options_.catalog_cache_flag.empty()) {
-        throw std::invalid_argument(options_.hybrid_cache_flag +
-                                    " configures the hybrid prefix cache, and " +
-                                    options_.catalog_cache_flag +
-                                    " selects the checkpoint catalog");
-    }
     if (!options_.hybrid_cache_flag.empty() && !own_cache_file &&
         engine_->options().context_cache.mode != ninfer::ContextCacheMode::Hybrid) {
         throw std::invalid_argument(options_.hybrid_cache_flag +
@@ -485,6 +482,7 @@ GenerationService::acquire_lifetime(const std::shared_ptr<RequestCapacity>& capa
                                     DeadlinePolicy deadline_policy,
                                     const char* full_message) const {
     const auto started = Clock::now();
+    auto ingress = engine_->begin_ingress();
     if (!capacity->acquire()) {
         ApiError error = request_error_to_api_error(
             ninfer::RequestError(RequestErrorKind::Overloaded, full_message));
@@ -496,7 +494,7 @@ GenerationService::acquire_lifetime(const std::shared_ptr<RequestCapacity>& capa
             ? Clock::time_point::max()
             : started + std::chrono::milliseconds(options_.pending_timeout_ms);
     try {
-        return std::make_shared<RequestLifetime>(capacity, started, deadline);
+        return std::make_shared<RequestLifetime>(capacity, started, deadline, std::move(ingress));
     } catch (...) {
         capacity->release(0);
         throw;

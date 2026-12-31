@@ -2,6 +2,8 @@
 
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/cost.h"
+#include "runtime/prefix_cache/retention.h"
+#include "runtime/prefix_cache/session_history.h"
 
 #include <array>
 #include <cstddef>
@@ -90,6 +92,19 @@ struct PrefixIndexConfig {
     // holds state images only: tails and blocks are unbacked and their loss removes dependants.
     bool host_blocks = true;
     CacheCostModel cost;
+    // Replace demand ranking with the last hit or publication in each tier.
+    bool recency_eviction = false;
+    bool value_aware_demote = false;
+    bool release_diverged_checkpoints = false;
+    bool endpoint_anchors = true;
+    // With separate capacities the remaining slabs are for KV blocks and tails only.
+    std::optional<std::uint32_t> host_image_limit;
+    std::optional<std::uint32_t> private_limit;
+    std::optional<std::uint32_t> shared_limit;
+
+    [[nodiscard]] std::uint32_t kv_limit() const {
+        return host_slabs - host_image_limit.value_or(0) * image_slabs;
+    }
 };
 
 // Physical resources the index references but does not own.
@@ -113,6 +128,8 @@ struct MatchCandidate {
     std::uint32_t path_blocks      = 0; // full blocks up to and including the anchor
     std::uint32_t host_only_blocks = 0; // path blocks without a device copy (needing H2D)
     std::uint32_t filling_blocks   = 0; // path blocks another restore is still copying
+    // Pages removed from the admission's evictable pool when this path and tail are pinned.
+    std::uint32_t evictable_on_path = 0;
     bool tail                      = false;
     bool tail_on_device            = false;
     bool tail_filling              = false; // another restore is still copying the tail
@@ -127,6 +144,7 @@ struct MatchCandidate {
 };
 
 struct MatchResult {
+    std::uint32_t divergence = 0; // token match, never a restore entitlement
     std::vector<NodeRef> path;              // matched full blocks in prompt order
     std::vector<MatchCandidate> candidates; // valid snapshots, deepest first
 };
@@ -171,9 +189,7 @@ struct SnapshotView {
     std::span<const std::uint32_t> host_slabs; // image slabs, then the tail slab when tail_len>0
     std::uint32_t pins = 0;
     SnapshotKind kind  = SnapshotKind::Tap;
-    // Hits GDSF counts now (§9.3): all of them until a third of the index's block capacity was
-    // published since the last hit or publication; a periodic snapshot's half for another third;
-    // then none.
+    // GDSF rounds the decayed restore weight for this view (§9.3).
     std::uint32_t hits = 0;
     bool superseded    = false;
     bool branch_point  = false;
@@ -201,6 +217,8 @@ struct PrefixIndexStats {
     std::uint32_t device_resident_blocks  = 0;
     std::uint32_t device_evictable_blocks = 0;
     std::uint32_t host_free_slabs         = 0;
+    std::uint32_t host_images             = 0;
+    std::uint32_t host_kv_slabs           = 0;
     std::uint32_t free_device_slots       = 0;
     std::uint64_t device_block_evictions  = 0;
     std::uint64_t unbacked_node_losses    = 0;
@@ -227,13 +245,15 @@ public:
 
     // ---- lookup and choice (§6.1, §6.2) -------------------------------------------------------
     // `block_hashes[b]` is block_lookup_hashes(tokens)[b]; `block_extras` is empty or one extra key
-    // per full block. Only snapshots with frontier <= prompt_tokens - 1 are returned.
+    // per full block. An exact hit needs the final hidden state for sampling.
     [[nodiscard]] MatchResult match(std::span<const TokenId> tokens,
                                     std::span<const std::uint64_t> block_hashes,
                                     std::span<const std::uint64_t> block_extras,
-                                    std::uint32_t prompt_tokens) const;
-    [[nodiscard]] AdmissionChoice choose(const MatchResult& match,
-                                         std::uint32_t prompt_tokens) const;
+                                    std::uint32_t prompt_tokens, bool allow_exact = false) const;
+    // Rank feasible snapshots against replay from the root or a resident graft.
+    // If replay cannot fit, an empty choice means admission must wait.
+    [[nodiscard]] AdmissionChoice choose(const MatchResult& match, std::uint32_t prompt_tokens,
+                                         std::uint32_t base = 0, bool base_fits = true) const;
     // Records a hit on the snapshot selected for an admission. The hit counts on top of the hits
     // still counted (§9.3). A hit on a superseded snapshot shows it still serves requests. A tap
     // that a later tap of its own prompt superseded, hit by a request that diverged from that
@@ -241,16 +261,34 @@ public:
     // is never superseded again. Any other superseded snapshot is retained again until its new
     // lineage moves on.
     void note_hit(SnapshotRef snapshot);
+    // The strongest demand on the exact restored path. A single request
+    // can hit several ancestor frontiers, so their weights never add up.
+    [[nodiscard]] ReuseHeat rolling_heat(SnapshotRef snapshot, std::string_view key) const;
+
     // A lineage that resumed from `snapshot`, or captured it as a tap, has published a deeper
     // snapshot on the same path, so its next request resumes from that one: `snapshot` now serves
     // only requests that diverge before it. Superseded snapshots are evicted before every retained
     // one, oldest supersession first, and retained snapshots are valued against their nearest
     // retained ancestor. A branch point is never superseded, a Boundary snapshot only while no
     // other conversation has continued from it (the tree below it is a single chain), and only an
-    // endpoint by Supersession::Endpoint. Returns the hits the superseded snapshot still counted,
-    // which the lineage carries on to the snapshots it publishes next (0 when nothing was
-    // superseded).
-    std::uint32_t supersede(SnapshotRef snapshot, Supersession cause);
+    // endpoint by Supersession::Endpoint. Keep an endpoint with distinct continuations
+    // in the first block after its saved tokens. Return the hits transferred to
+    // the advancing lineage once, even when its old endpoint stays as an anchor.
+    ReuseHeat supersede(SnapshotRef snapshot, Supersession cause,
+                        std::string_view advancing = {}, std::uint64_t order = 0);
+    void admitted() noexcept { sessions_.admitted(); }
+    // A private history owns its entire chain. Count the tip of each live
+    // request (an empty ref for a cold admission) in place of its last saved
+    // point. Shared boundaries have their own budget. False means that a
+    // reader or pending write still holds a necessary victim.
+    [[nodiscard]] bool trim_owners(std::span<const SnapshotRef> active);
+    void publish_session(std::string_view key, std::uint64_t order, SnapshotRef endpoint,
+                         std::span<const SnapshotRef> taps,
+                         std::span<const NodeRef> path = {}, std::span<const TokenId> ledger = {},
+                         std::uint32_t prompt_tokens = 0);
+    // When two captures are pending, the earlier one can still be unpublished
+    // at the time of the second capture. Transfer its credit on publication.
+    void inherit_heat(SnapshotRef successor, ReuseHeat carried);
 
     // ---- pins -----------------------------------------------------------------------------
     // `path` is a root path (path[i] is the parent of path[i+1], path[0] a root child).
@@ -319,23 +357,39 @@ public:
     // Returns the device id to the backend.
     void abort_tail_device_fill(SnapshotRef snapshot);
 
+    // A separate state count bounds copies, including pending writes. Once full, keep
+    // new states on the device until a real eviction needs their slots.
+    [[nodiscard]] bool eager_backup() const noexcept {
+        return !config_.host_image_limit || host_images_ < *config_.host_image_limit;
+    }
+    [[nodiscard]] SnapshotRef spill_candidate(double claim) const;
+    // Idle lanes can lend their images to completed turns at a low explicit limit.
+    // Return a physical slot for admission, keeping a complete host copy if present.
+    [[nodiscard]] SnapshotRef idle_victim() const;
+    void release_idle_image(SnapshotRef snapshot);
+
     // ---- snapshots (§5.3, §7.4, §7.7, §9.2)
     // ------------------------------------------------------- Returns a device snapshot slot for a
     // tap/endpoint destination (staging): a free one, else a superseded owner's, else the least
     // valuable Device-only owner's when the new snapshot's `claim` priority is at least its GDSF
     // priority (that snapshot is lost), else the least recently hit Host-backed owner's (which
-    // keeps its Host copy).
+    // keeps its Host copy). Separate state limits, recency and rebuild cost prefer redundant copies.
     [[nodiscard]] std::optional<std::uint32_t>
     acquire_device_slot(double claim = std::numeric_limits<double>::infinity());
     // GDSF priority of a new snapshot at `frontier` whose nearest retained snapshot on its path
     // is at `base_frontier` and which alone keeps the blocks between them, carrying `hits` of its
     // lineage (§9.3).
     [[nodiscard]] double estimate_priority(std::uint32_t base_frontier, std::uint32_t frontier,
-                                           bool tail, std::uint32_t hits = 0) const noexcept;
+                                           bool tail, ReuseHeat heat = {}) const noexcept;
     // Highest GDSF priority among the valid retained (not superseded) snapshots in `snapshots`,
     // -infinity when there is none: the claim a lane's block write-through makes for the
     // snapshots it published (begin_host_fill).
     [[nodiscard]] double retained_priority(std::span<const SnapshotRef> snapshots) const noexcept;
+    // Only checkpoints created by this lane can salvage new work. A superseded
+    // checkpoint still serves retries until pressure removes its last copy.
+    // For a decode cancellation, pass zero to allow progress beyond the prompt.
+    [[nodiscard]] bool kept_progress(std::span<const SnapshotRef> published,
+                                     std::uint32_t resumed, std::uint32_t prompt_tokens) const noexcept;
     void release_device_slot(std::uint32_t slot);
     // Publishes a snapshot whose image is in staging slot `device_slot`. frontier must equal
     // 64 * (anchor depth + 1) + tail.size() (tail.size() for the root anchor). A tail requires
@@ -347,7 +401,10 @@ public:
                                                  std::span<const TokenId> tail,
                                                  std::optional<std::uint32_t> tail_device_id,
                                                  std::uint32_t device_slot, SnapshotKind kind,
-                                                 std::uint32_t hits = 0);
+                                                 ReuseHeat heat = {}, bool final_hidden = false);
+
+    // A freshly imported image starts aging on this cache's clock.
+    void restore_metadata(SnapshotRef ref, std::uint32_t hits, bool branch_point, bool periodic);
 
     // ---- persistence ---------------------------------------------------------------------------
     // What a saved Host tier keeps: every Host-resident snapshot whose anchor path is Host-resident
@@ -366,7 +423,15 @@ public:
     [[nodiscard]] std::optional<SnapshotRef>
     restore_host_snapshot(NodeRef anchor, std::uint32_t frontier, std::span<const TokenId> tail,
                           SnapshotKind kind, std::uint32_t hits, bool branch_point,
-                          bool periodic);
+                          bool periodic, std::optional<std::uint32_t> device_tail = std::nullopt);
+
+    // A live import pins its shared path and any snapshots it already holds while making
+    // room for the rest. No unrelated active branch or transfer can be reclaimed.
+    [[nodiscard]] bool reserve_import(std::uint32_t blocks, std::uint32_t snapshots,
+                                      std::uint32_t tails);
+    void erase_snapshot(SnapshotRef snapshot);
+    void abort_import_block(NodeRef block);
+    [[nodiscard]] std::vector<SnapshotRef> live_snapshots() const;
 
     // ---- views
     // ------------------------------------------------------------------------------------
@@ -417,10 +482,9 @@ private:
         CopyState host                = CopyState::Absent;
         std::uint32_t pins            = 0;
         SnapshotKind kind             = SnapshotKind::Tap;
-        // Hits counted at hit_clock, none once hit_window_ has passed since; a periodic snapshot
-        // keeps half of them until twice that (counted_hits).
-        std::uint32_t hits            = 0;
-        std::uint64_t hit_clock       = 0; // clock_ at the last publication or hit
+        bool final_hidden             = false;
+        ReuseHeat heat;
+        SessionTarget session;
         double value                  = 0.0; // GDSF C / Z
         double priority_base          = 0.0; // GDSF inflation at the last publication or hit
         std::uint64_t last_hit_tick   = 0;
@@ -489,7 +553,13 @@ private:
     void dead_remove(std::uint32_t node);
     void dead_append(std::uint32_t node);
 
-    [[nodiscard]] bool take_free_slabs(std::uint32_t count, std::vector<std::uint32_t>& out);
+    [[nodiscard]] bool host_fits(std::uint32_t count, std::uint32_t images) const;
+    void release_host_image(Snapshot& snapshot);
+    [[nodiscard]] bool make_host_room(std::uint32_t count, std::uint32_t images,
+                                       std::uint32_t protect_snapshot,
+                                      std::uint32_t keep_snapshot, double claim);
+    [[nodiscard]] bool take_free_slabs(std::uint32_t count, std::vector<std::uint32_t>& out,
+                                       std::uint32_t images = 0);
     // Evicts dead KV, superseded snapshots, then retained snapshots in GDSF order until `count`
     // slabs are free, but neither protected snapshot and no retained snapshot with a priority
     // above `claim`. A snapshot still complete on the Device gives up only its Host copy.
@@ -518,7 +588,7 @@ private:
     // superseded one, otherwise the GDSF minimum, never `protect` or `keep`. kNoId when every
     // candidate is protected.
     [[nodiscard]] std::uint32_t pick_victim(bool host_resident, std::uint32_t protect,
-                                            std::uint32_t keep = kNoId) const;
+                                            std::uint32_t keep = kNoId, bool need_kv = false) const;
     void remove_subtree(std::uint32_t node);
     void release_node_storage(std::uint32_t node);
     void drop_node_device_copy(std::uint32_t node);
@@ -529,13 +599,15 @@ private:
     void set_device(Node& node, CopyState state) noexcept;
     void set_slot(std::uint32_t slot, SlotState state) noexcept;
     // Recomputes the snapshot's GDSF value C / Z.
+    [[nodiscard]] double footprint(const Snapshot& snapshot) const noexcept;
     void update_priority(std::uint32_t snapshot);
-    // Hits GDSF counts now: all within hit_window_ of the last hit or publication, a periodic
-    // snapshot's half within twice that, then none.
+    // Whole restore equivalents after exponential decay.
     [[nodiscard]] std::uint32_t counted_hits(const Snapshot& snapshot) const noexcept;
     // GDSF H = L at the last publication or hit + (1 + counted hits) * C / Z.
     [[nodiscard]] double priority(const Snapshot& snapshot) const noexcept;
+    [[nodiscard]] double retention_value(double saved, double bytes) const noexcept;
 
+    SessionHistory sessions_;
     PrefixIndexConfig config_;
     PrefixIndexBackend* backend_ = nullptr;
 
@@ -557,17 +629,28 @@ private:
     std::uint32_t dead_tail_ = kNoId;
 
     std::vector<std::uint32_t> free_slabs_;
+    std::uint32_t host_images_ = 0;
     std::vector<SlotState> slot_state_;
     std::vector<std::uint32_t> slot_owner_;
 
     std::uint32_t node_count_      = 0;
     std::uint32_t snapshot_count_  = 0;
+    // Only explicit owner limits need the compact set of occupied entries.
+    // The host tier may have space for many more images than the limit.
+    struct Owner {
+        std::uint32_t position = 0;
+        std::uint32_t children = 0;
+    };
+    void add_owner(std::uint32_t index);
+    void drop_owner(std::uint32_t index);
+    std::vector<Owner> owners_;
+    std::vector<std::uint32_t> occupied_;
+    std::uint32_t boundaries_ = 0;
     std::uint32_t device_resident_ = 0;
     std::uint32_t free_slots_      = 0;
     std::uint64_t tick_            = 0;
-    // Cache time for hits (§9.3): blocks the index has published, an image counting as
-    // image_slabs blocks. A hit counts fully while less than hit_window_ (a third of the block
-    // capacity, Device pages plus Host slabs) has passed since, and half for another window.
+    // Each published block costs one tick and each image costs image_slabs.
+    // The decay window covers a third of the combined block capacity.
     std::uint64_t clock_           = 0;
     std::uint64_t hit_window_      = 1;
     double inflation_              = 0.0;
@@ -595,10 +678,10 @@ struct HostRestorePlan {
 // Chooses what an empty Host tier of `host_slabs` restores from a saved one: everything when it
 // fits. Otherwise snapshots are taken greedily by the GDSF density of §9.3 without its
 // time-dependent base — (1 + hits) times the prefill a restore saves from the root, per byte of
-// image, tail and anchor path. Each takes its own slabs and the path blocks not yet chosen; one
-// that does not fit is passed over for later ones that may. Blocks are chosen only on a chosen
-// snapshot's path, so no restored block is dead. `block_parents` lists every saved block's parent
-// index (-1 for the root), parents first.
+// image, tail and the unselected part of its path. Skip candidates that do not fit.
+// In recency mode the last fitting record wins. Save in increasing order of last use.
+// Each selected block is on a retained snapshot's path. `block_parents` lists every saved
+// block's parent index (-1 for the root), parents first.
 [[nodiscard]] HostRestorePlan plan_host_restore(std::span<const std::int32_t> block_parents,
                                                 std::span<const SavedSnapshotShape> snapshots,
                                                 std::uint64_t host_slabs,

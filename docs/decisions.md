@@ -299,7 +299,7 @@ nothing: under `--spec` the drafter runs over the state only up to its boundary,
 keeps the drafter's state for generation requests, and over no question; Flash-Next runs no MTP
 block over a read's prompt at all, and its cache images of such prompts serve only requests that
 do not draft. The reads are disposable: a read supersedes nothing it resumed from, keeps no cache
-tap or image past the state, the checkpoint catalog evicts the reads' own continuations first, and
+tap or image past the state, and
 they start no session lineage under `--derive-session-keys`. Gemma 4, Flint, Mistral 5 Nano, Muse
 Glimmer, DeepSeek-V4.1, Inkling 2 and Flash-Next keep an image
 of the state at its boundary in their host store when copying it back costs less than computing it
@@ -330,7 +330,7 @@ tokens/s. The SystemOne bench attached to issue #64 (160 cases of three question
 per read; `scripts/pods/decision_ab.py`) took 22.3-22.6 s with one client and 22.0-22.3 s with four
 on Bonsai under `bf16`, `int8` and `rk2v4-e8`, 24.6 and 24.3 s under `--spec mtp`, 24.7 and 24.3 s
 under `--spec dflash2`, and 22.3 and 21.9 s with the checkpoint catalog (`--auto-prefix-grid
---auto-long-anchors --derive-session-keys`); 21.0-23.1 s and 20.5-22.6 s on Gemma over the nine
+--derive-session-keys`); 21.0-23.1 s and 20.5-22.6 s on Gemma over the nine
 `--kv-dtype` formats, and 22.9 and 22.5 s under `--spec mtp`; 143.8 s on Flash-Next under `bf16`
 with one client.
 

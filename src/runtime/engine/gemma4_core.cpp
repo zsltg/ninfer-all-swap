@@ -162,7 +162,8 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
         options.artifact_path, std::vector<std::filesystem::path>{}, weight_source(options));
     const artifact::Reader& reader = *retained_reader;
     inspect.complete();
-    install_device_route_profile_for(options, device, reader.directory());
+    const auto cache_rates = install_device_route_profile_for(
+        options, device, reader.directory(), CacheProbe::Images);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     if (mtp && !models::gemma4::has_assistant(reader)) {
         throw std::invalid_argument("--spec mtp: the artifact holds no Gemma 4 assistant "
@@ -232,7 +233,8 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                                  .thinking_budget_message  = options.thinking_budget_message});
     };
     auto instance = std::make_unique<Gemma4Instance>(
-        Gemma4Instance{.model    = nullptr,
+        Gemma4Instance{.cache_rates = cache_rates,
+                       .model    = nullptr,
                        .frontend = frontend(options.vision_max_merged_tokens),
                        .executor = nullptr,
                        .capacity = options.max_context});
@@ -244,6 +246,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     executor.max_context   = options.max_context + 1;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options);
+    executor.allow_eager_on_oom = options.cuda_graph_mode == CudaGraphMode::Auto;
     executor.draft_tokens  = mtp || block ? speculative.draft_tokens : 0;
     executor.draft_min_p   = mtp ? floor : 0.0F;
     executor.lookup_tokens = lookups.rows;

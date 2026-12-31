@@ -93,6 +93,7 @@ struct ExecutorOptions {
     bool iq1m_matrix = true;
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
+    bool allow_eager_on_oom = false;
     // Drafts a drafter (DSpine or DSpark) proposes per sequence a round (0: no drafter); a
     // verification holds at most Executor::kMaximumVerifiedRows rows.
     std::uint32_t draft_tokens = 0;
@@ -452,7 +453,7 @@ public:
     std::uint32_t take_image_floor(std::uint32_t sequence);
     // Makes the sequence hold the image's state.
     void load_image(std::uint32_t sequence, const SequenceImage& image,
-                    std::span<std::byte* const> pages, std::size_t page_bytes);
+                    std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page = 0);
 
 private:
     struct Impl;

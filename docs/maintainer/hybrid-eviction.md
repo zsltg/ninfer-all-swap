@@ -10,6 +10,7 @@ Inspect the Engine interface and the eviction algorithm.
 
 ```cpp
 struct HybridAdmissionQuote {               // hybrid_quote(): the selected source, exact at admission
+    std::uint64_t publication_order = 0;    // assigned by the resource manager
     runtime::Readiness readiness;           // Ready | TemporarilyBlocked | PermanentlyInfeasible
     runtime::LaneId destination;
     runtime::RequestPlanSummary summary;    // carries the reuse frontier, reported as cached_tokens
@@ -34,21 +35,10 @@ void set_hybrid_coalesce_wait_limit(double seconds);                            
 // Unchanged: advance_prefill, decode, append_forced_tokens, commit, abort_pending, finish, abort.
 ```
 
-Not called in Hybrid mode (retained for Legacy): `inspect_admission`, `seal_identity`,
-`begin_pressure_planning`, `shared_capture_split_prefill_work`, `start_resource_transaction`,
-`finalize_context_transaction`, `inspect_capture`, `checkpoint_recovery_work`,
-`begin_capture_pressure_planning`, `shared_capture_matches`, `skip_capture`,
-`reserve_active_capture*`, `retained_device_kv_pages`, `release_continuation`,
-`release_shared_prefix`, `resource_revision`. The Hybrid methods throw `std::logic_error` in Legacy
-mode and vice versa.
-
 ### 8.2 Engine
 
-The Engine selects one of two resource managers at construction from `ContextCacheMode`. Legacy
-keeps `ResourceManager` and the planners. Hybrid constructs `HybridResourceManager`, which presents
-the same surface to the Engine core, so scheduling, prefill, decode and commit orchestration are
-shared by both modes; it tracks lane ownership and forwards admission and terminal settlement,
-while retention policy lives in the Program's index.
+The Engine uses `HybridResourceManager` to track lanes and forward admission and settlement.
+The Program's prefix index owns retention.
 
 - Admission is the ordinary context transaction: quote, reserve, then
   `progress_context_transaction` until the started sequence is published (§6.4). Restores never
@@ -62,14 +52,40 @@ while retention policy lives in the Program's index.
 
 ### 8.3 Frontend and protocol mapping
 
-- `PreparedPrompt` gains `block_hashes` and `tap_hints` (sorted `{position, priority}`), filled in
-  both modes (cheap). Hybrid mode ignores `PreparedContextCache` session key, retention and
-  opportunities, and `PromptIdentity` rewrite fields; Legacy ignores the new fields.
-- `ContextCacheHints` is unchanged. In Hybrid mode:
-  - explicit-evidence markers map to priority-1 tap hints, automatic protocol markers to
-    `Automatic` hints (planned as structural, published as ordinary taps);
-  - `session_key`, `retention`, `allow_engine_automatic_shared_prefixes` and
-    `update_session_index` are ignored. Content addressing finds session chains without them.
+- The frontend supplies `block_hashes` and `tap_hints`. Explicit protocol markers give
+  priority-1 taps. Automatic markers give structural hints for ordinary taps.
+- A session key affects retention only. The cache always checks the token path, media and
+  execution identity. A key cannot prove a match or limit reuse by another session.
+- The worker records the last eligible completion for each of up to 256 named sessions.
+  It uses submission order even when requests finish out of order. When the table fills,
+  it replaces the entry with the lowest order and keeps that order as a lower bound for
+  untracked keys. A late result can still supply anonymous content. A cancelled request,
+  a disposable read or a request with `update_session_index=false` cannot move a binding.
+- As a turn advances, a resumed endpoint that saves at least 1024 tokens over the
+  nearest retained ancestor can stay in the normal eviction order. It needs a
+  free snapshot slot for the next turn or a complete host copy of the endpoint.
+  The new turn takes its accumulated demand once. The endpoint stays
+  available for other branches without an extra copy or pin.
+  A slot save can require an endpoint less than one block past the previous one.
+  That endpoint can be beyond the next prompt's common prefix. In this case the
+  previous checkpoint keeps its place and demand in the normal eviction order.
+  With `--no-endpoint-anchors` the usual supersession rules apply.
+- A session gives one vote to its endpoint or the deepest retained tap from that turn.
+  The vote expires after as many cache admissions as there are device snapshot slots,
+  with a minimum of eight and a maximum of 256. A new completion moves only its own vote.
+  Multiple owners on one snapshot count once. Metadata holds no state or KV pages.
+  It stays in memory and does not enter slot files or the disk cache.
+- With `--release-diverged-checkpoints`, a newer completion compares the prompt at
+  the previous session checkpoint. A different prefix gives that private checkpoint
+  the lowest retention priority under pressure. An exact hit cancels the demotion.
+  The comparison uses the prepared block index and the last partial block. Generated
+  blocks carry the adapter key and all previous media. A hash collision can keep an
+  old priority. Admission still checks content. A shorter prompt, an expired binding
+  or a checkpoint held by another live owner cannot trigger this change.
+- The other generation cores use the same session table. They prefer an idle slot without
+  a live owner when reuse lengths match. In the image store a live owner breaks ties after
+  branch counts and actual hits. The window uses the lane count for slots and the number
+  of images that fit in host memory for stored images, with the same limits.
 - External protocol behaviour is identical in both modes:
   - OpenAI `prompt_cache_*` and breakpoints, and Anthropic `cache_control` validation, limits
     (four distinct breakpoints) and error cases are unchanged.
@@ -82,6 +98,33 @@ while retention policy lives in the Program's index.
 ---
 
 ## 9. Eviction
+
+By default, the index uses the cost and demand rules below. With
+`--value-aware-demote`, both an incoming claim and an existing checkpoint use the
+time saved since the nearest retained checkpoint, after restore cost, without
+dividing by the number of bytes. Demand and age still apply. The device gives up
+redundant copies before the last copy of a retained checkpoint. This can leave
+a short device-only checkpoint in place of a copy that would save a host read.
+
+The image stores use the time saved since the nearest surviving ancestor to break
+ties in demand. The read cost counts only bytes above that ancestor. For idle
+sequences with the same reuse and session priority, keep the longer usable
+frontier. A disposable sequence contributes only its anchor.
+
+With
+`--recency-eviction`, the last hit or publication sets the priority of a
+retained snapshot. This overrides rebuild cost. A new snapshot is the newest entry. A delayed host copy
+keeps the timestamp of its source. Dead blocks and superseded snapshots still
+leave first. When a device slot is needed, the oldest redundant copy goes
+before any retained snapshot loses its last copy. Pins apply in both modes.
+In recency mode the prefix cache file stores snapshots in order of last use,
+oldest first. A smaller host tier loads the most recent records that fit.
+For a file saved without this order, the reader uses the existing record order.
+
+If the tree has no extra device images, the next request can reclaim an idle lane.
+The index selects an unpinned superseded image first, then an image with a host copy,
+then the least valuable unbacked image. A retained host state with no host KV keeps
+its partial page on the device. If no state survives, the index releases that page.
 
 ### 9.1 Device KV (LRU, tail-first)
 
@@ -137,6 +180,17 @@ later state's snapshot was refused (about 50 states into a run on an RTX 3090 wi
 tier) and every read prefilled its state again. A snapshot that keeps its Host copy when its
 slot goes puts its tail on the Device LRU (§9.1).
 
+With separate state and KV limits the tree uses free host state slots for
+asynchronous backups. When they fill, it keeps new states on the device.
+It reclaims a redundant device copy before a unique one. If all eligible
+device copies are unique, a request that can afford the victim can move it
+to host memory. Under the default value policy the gain over
+a retained host victim must also cover the cost of the write. Use the
+device-to-host rate and batch cost. Divide by the same footprint as the
+replay value when ranking by value per byte. A superseded host victim
+can yield its storage immediately. The device slot waits for the transfer. Pinned images stay in place.
+A zero host state count skips these transfers.
+
 ### 9.3 Host (superseded snapshots first, then GDSF; dead-KV first)
 
 **Supersession.** In a conversation the next request resumes from the newest snapshot of its
@@ -166,6 +220,10 @@ resumed from. The first of several reads that share a boundary would otherwise s
 endpoint, so far the only branch below the boundary, and the boundary would then give up its Device
 slot and Host slabs first while the other reads still wait to resume from it.
 
+A live session prevents another request from superseding its snapshot. A newer endpoint
+of the same session can supersede it if no other live owner remains. Capacity pressure
+can still evict it.
+
 Allocation of `k` slabs:
 
 1. **Dead KV sweep**: pop host-resident nodes with `live_snapshots_below == 0`,
@@ -190,8 +248,10 @@ Allocation of `k` slabs:
 
 A snapshot image write stops at step 3 when the victim is worth more than the new snapshot
 (`H(victim) > H(new)`): GDSF never inserts what it would evict next, and the new snapshot stays
-Device-only (§9.2). `L` still rises to `H(new)`, as if the new snapshot had been inserted and
-evicted, so retained snapshots that are not hit again age out. A lane's block write-through at
+Device-only (§9.2). One request can try to write several images. A refused image write raises
+`L` to at least `H(new)` only when the victim has aged for half a hit window since publication
+or its last restore. An inherited hit keeps its original time. A successful eviction still
+raises `L` immediately. A lane's block write-through at
 release stops at step 3 the same way at a victim worth more than the lane's most valuable retained
 snapshot (`retained_priority` of the snapshots it published), and at every retained victim when
 the lane published none: the blocks are worth what the snapshots anchored on them are worth.
@@ -207,7 +267,7 @@ C(s)  = prefill_seconds(base=F_a, tokens=F_s−F_a) − restore_seconds(image)  
 Z(s)  = image_bytes + tail_bytes + exclusive_path_bytes(s)
         exclusive_path_bytes: host bytes of the nodes on path(s) below which s is the only
         retained snapshot
-F(s)  = 1 + hits(s)                             // hits counted now, see Hits below
+F(s)  = 1 + hits(s) + live(s)                   // live is zero or one, see §8.3
 ```
 
 - Each snapshot records its nearest snapshot above it on its path (`ancestor`) and the snapshots
@@ -224,25 +284,33 @@ F(s)  = 1 + hits(s)                             // hits counted now, see Hits be
   stuck resume point, 24 subagent turns prefilled from the root beside a cached 19.8K-token
   shared prefix).
 - `C` uses the same calibrated model as §6.2, so eviction and admission agree about value.
-- **Hits.** A snapshot's hits count only while they are recent. A clock advances by one for every
-  block inserted into the tree and by `image_slabs` for every snapshot published: by the slabs of
-  new content, so the cache turns over once in about `max_nodes` (Device pages plus Host slabs)
-  units. Once a third of that has passed since a snapshot's last hit (or its publication or
-  restore, §5.5), its hits count as zero, except that a *periodic* snapshot counts half of them for
-  another third; a hit adds one to the hits still counted. A snapshot becomes periodic when a hit
-  comes at least half a window after the hit or publication before it (§5.5 saves the flag):
-  requests return to it after a pause, such as a document asked about once per round of other
-  conversations, or a conversation resumed once per round. The half step keeps such a snapshot
-  when the working set overflows the cache: conversations that missed are prefilled again and
-  republish their ladder taps, so one round can pass a whole window, and dropping every hit there
-  evicted the document for a conversation that missed anyway (issue #248: a 115,210-token
-  document asked once per round of a four-conversation rotation on an RTX 4090 with an 8 GiB Host
-  tier was recomputed three times out of eight). A snapshot hit only in one burst gets no half
-  step: a document asked about ten times in a row would hold the cache a window longer than the
-  hits that earned it, against the conversations that follow (issue #222's order). When a
-  request supersedes the snapshot it resumed from, that snapshot's counted hits pass to the
-  snapshots the request publishes next and to their claims (§9.2): a conversation is resumed once
-  per turn, but each turn publishes new snapshots, which otherwise start again at `F = 1`.
+- **Rolling retention.** With `--context-cache-policy rolling`, a restore gives
+  subsequent checkpoints the highest decayed hit count on the exact path to the
+  restored snapshot. The index checks ownership for named snapshots. It counts
+  overlapping demand once, with its original timestamp. A later tap can inherit
+  demand even when the branch point stays in the index. The default transfers
+  demand only when a snapshot gives way to its successor.
+- **Hits.** The logical clock advances by one per inserted KV block. A published snapshot
+  advances it by `image_slabs` when KV and state share a host budget. With separate
+  state slots or no host cache, each snapshot advances it by one. The window is a third of the usable node capacity, at least one unit.
+  A restore adds one to the previous weight after exponential decay. Each half window halves
+  the weight. The index keeps the fraction and rounds only when it needs a hit count. Probes
+  and publications earn no hits. Idle time does not advance this clock.
+- When the lane takes an idle image without a host copy, the nearest retained ancestor
+  can serve the next request. It keeps the larger of the two decayed weights and the
+  later priority base. This applies to anonymous, retained images under value eviction.
+  The handoff does not count as another restore.
+- When a request supersedes the snapshot it resumed from, the successor can inherit that weight
+  once, with its original timestamp. If the successor already exists, it keeps the larger of
+  the two decayed weights. A late capture can inherit credit after the first publication.
+  The periodic flag in a saved file records a return after half a window. It gives no extra
+  eviction credit.
+
+#### Earlier measurements with a discrete hit window
+
+The following measurements used a cutoff at one window. The periodic variant kept half the
+hits of a returning document for one more window. These results describe that experiment.
+
 - Aging comes from `L` and from the hit window, so snapshots that are no longer hit fall behind new
   ones without timers. With `F` growing for good, a document hit nine times kept its rank long after
   its questions stopped (issue #222): a four-conversation rotation that followed it on an

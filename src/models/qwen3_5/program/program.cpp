@@ -85,6 +85,7 @@ SequencePlanner::HostTierShape SequencePlanner::host_tier_shape() const {
         return {};
     }
     HostTierShape out;
+    out.cache_bytes = plan.context_cache.host_budget().value_or(0);
     const auto add = [&](const qwen3_5::PagedKVCacheLayout& cache) {
         if (cache.pages.spec.geometry.device_plane_order != PagedKVPlaneOrder::PageMajor) { return; }
         for (const DeviceKVPlaneLayout& plane : cache.pages.planes) {
@@ -337,6 +338,10 @@ void CapturePressurePlanningSession::release_seal_window() noexcept {
 Program::Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept : impl_(std::move(impl)) {}
 
 Program::~Program() noexcept = default;
+
+std::uint32_t Program::active_prefix_tokens(const PreparedPrompt& prompt) const {
+    return impl_->active_prefix_tokens(PreparedPromptAccess::view(prompt));
+}
 
 std::uint32_t Program::matched_prefix_tokens(const ContinuationHandle& owner,
                                              const PreparedPrompt& prompt) const {
@@ -682,33 +687,6 @@ ReleaseResult Program::release_continuation(ContinuationHandle&& continuation) n
     return impl_->release_continuation(std::move(continuation));
 }
 
-SessionSnapshot Program::save_continuation(const ContinuationHandle& continuation,
-                                           std::string_view model_binding) {
-    return impl_->save_continuation(continuation, model_binding);
-}
-
-ContinuationHandle Program::restore_continuation(std::span<const std::uint8_t> snapshot,
-                                                 std::string_view model_binding) {
-    return impl_->restore_continuation(snapshot, model_binding);
-}
-
-std::uint32_t Program::continuation_depth(const ContinuationHandle& continuation) const noexcept {
-    return impl_->continuation_depth(continuation);
-}
-
-std::string Program::continuation_digest(const ContinuationHandle& continuation) const {
-    return impl_->continuation_digest(continuation);
-}
-
-std::vector<SlotCheckpoint>
-Program::continuation_checkpoints(const ContinuationHandle& continuation) const {
-    return impl_->continuation_checkpoints(continuation);
-}
-
-ContinuationSummary Program::continuation_summary(const ContinuationHandle& continuation) const {
-    return impl_->continuation_summary(continuation);
-}
-
 ReleaseResult Program::release_shared_prefix(SharedPrefixHandle&& shared) noexcept {
     return impl_->release_shared_prefix(std::move(shared));
 }
@@ -767,6 +745,33 @@ std::optional<std::uint32_t> Program::hybrid_prefetch(const PreparedPrompt& prom
 std::uint32_t Program::hybrid_prefetch_room() const noexcept {
     return impl_->hybrid_prefetch_room();
 }
+
+void Program::set_branch_handoff(BranchHandoff observer) {
+    impl_->set_branch_handoff(std::move(observer));
+}
+
+SessionSnapshot Program::resident_branch(std::uint32_t lane, std::string_view binding) {
+    return impl_->resident_branch(lane, binding);
+}
+
+std::uint32_t Program::hybrid_lane_slot(std::uint32_t lane) const noexcept {
+    return impl_->hybrid_lane_slots_[lane];
+}
+
+SlotState Program::hybrid_slot_state(std::uint32_t lane) const {
+    return impl_->hybrid_slot_state(lane);
+}
+
+SessionSnapshot Program::save_branch(std::uint32_t lane, std::string_view binding) {
+    return impl_->save_branch(lane, binding);
+}
+
+SlotState Program::restore_branch(std::uint32_t lane, std::span<const std::uint8_t> bytes,
+                                  std::string_view binding) {
+    return impl_->restore_branch(lane, bytes, binding);
+}
+
+void Program::erase_branch(std::uint32_t lane) { impl_->erase_branch(lane); }
 
 HybridPrefixCacheStats Program::hybrid_stats() const noexcept { return impl_->hybrid_stats(); }
 
@@ -904,26 +909,6 @@ void Program::inject_graft(const PromptGraft& graft) {
     if (impl_->experts) { impl_->experts->check(); }
 }
 
-std::vector<Program::GraftCatalogEntry> Program::graft_catalog_entries() {
-    std::vector<GraftCatalogEntry> result;
-    for (const auto& [name, entry] : impl_->graft_prefix_slots) {
-        auto handle = detail::RuntimeContractAccess::make_shared_prefix(
-            impl_.get(), entry.slot_index, entry.generation);
-        const auto& shared = impl_->shared_prefix_states[entry.slot_index];
-        auto summary = impl_->shared_prefix_summary(shared);
-        result.push_back({name, std::move(handle), summary});
-    }
-    return result;
-}
-
-void Program::set_graft_rm_slot(const std::string& name, std::uint32_t rm_slot) {
-    impl_->graft_rm_catalog_slots[name] = rm_slot;
-}
-
-} // namespace ninfer::models::qwen3_5
-
-namespace ninfer::models::qwen3_5 {
-
 CaptureAssessment::CaptureAssessment()
     : implementation(std::make_shared<detail::CaptureAssessmentImpl>()) {}
 
@@ -957,10 +942,6 @@ const runtime::IdentityMaterializationAssessment&
 AdmissionCandidate::identity_assessment() const noexcept {
     static const runtime::IdentityMaterializationAssessment empty;
     return impl_ != nullptr ? impl_->identity_assessment : empty;
-}
-
-std::optional<std::uint32_t> AdmissionCandidate::graft_shared_slot() const noexcept {
-    return impl_ != nullptr ? impl_->graft_shared_slot_index : std::nullopt;
 }
 
 } // namespace ninfer::models::qwen3_5

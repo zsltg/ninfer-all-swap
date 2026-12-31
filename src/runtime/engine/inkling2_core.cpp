@@ -185,7 +185,8 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
             "(convert with --components text,eagle3)");
     }
     inspect.complete();
-    install_device_route_profile_for(options, device, reader.directory());
+    const auto cache_rates = install_device_route_profile_for(
+        options, device, reader.directory(), CacheProbe::Images);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     models::inkling2::LoadOptions load{.artifact            = options.artifact_path,
                                        .experts_per_token   = hybrid.experts_per_token,
@@ -245,6 +246,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                                 geometry.num_hidden_layers, options.lora_adapters, *steering);
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Inkling2Instance>(Inkling2Instance{
+        .cache_rates = cache_rates,
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
             model->resources(), {.chat_template_path       = options.chat_template_path,
@@ -273,6 +275,8 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs           = resolve_cuda_graphs(options);
+    executor.allow_eager_on_oom = options.cuda_graph_mode == CudaGraphMode::Auto;
+    executor.kv_transforms = options.kv_transforms;
     executor.kv_cache      = options.kv_cache;
     executor.paged_kv_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.loop_kv       = options.loop_kv;
