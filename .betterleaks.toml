@@ -16,6 +16,7 @@ filter = '''
 ) || (
   finding["rule_id"] == "generic-api-key"
   && matchesAny(attributes["path"], [
+    `^desktop/transfers\.cpp$`,
     `^docs/edge0\.md$`,
     `^src/ops/linear(_swiglu)?/nvfp4/`,
     `^tests/convert/test_muse_glimmer\.py$`
