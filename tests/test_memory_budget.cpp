@@ -2635,29 +2635,80 @@ void test_upstream_merge_load_estimates() {
         check_exact_and_short(make_dflash2_dir(1025), dflash2_opts, 516ULL * kMiB,
                               "5 local DFlash2 layers (window 1025 padded to 1152) -> 516 MiB");
 
-        // DSpine standalone drafter: sliding_window 8192, block_size 16, 5 layers, 8 heads dim 128.
+        // DSpine standalone drafter: valid config matching models::dspine::read_config (sliding_window
+        // 8192, block_size 16, 5 layers, 8 KV heads dim 128, target hidden 5120 / 64 layers).
         // At max_context=2000 -> ring_capacity=2048 (+40 MiB/image -> 47 slabs -> 564 MiB).
         // At max_context=4000 -> ring_capacity=4096 (+80 MiB/image -> 57 slabs -> 684 MiB).
         const std::filesystem::path ext_dspine = tmp_root / "dspine_drafter.ninfer";
-        write_minimal_v3(ext_dspine, {{"dspine",
-                                       {{"num_hidden_layers", 5},
-                                        {"num_key_value_heads", 8},
-                                        {"head_dim", 128},
-                                        {"sliding_window", 8192},
-                                        {"block_size", 16}}}});
-        EngineOptions dspine_opts            = split3;
-        dspine_opts.speculative.backend      = SpeculativeBackend::DSpine;
-        dspine_opts.speculative.draft_model  = ext_dspine.string();
-        dspine_opts.max_context                 = 2000;
+        const artifact::Json valid_dspine_cfg  = {
+            {"architectures", artifact::Json::array({"DSpineDraftModel"})},
+            {"model_type", "qwen3"},
+            {"hidden_size", 5120},
+            {"intermediate_size", 17408},
+            {"num_hidden_layers", 5},
+            {"num_attention_heads", 32},
+            {"num_key_value_heads", 8},
+            {"head_dim", 128},
+            {"max_position_embeddings", 32768},
+            {"vocab_size", 151936},
+            {"num_target_layers", 64},
+            {"block_size", 16},
+            {"sliding_window", 8192},
+            {"rms_norm_eps", 1e-6},
+            {"rope_parameters", {{"rope_theta", 1e7}}},
+            {"layer_types",
+             artifact::Json::array({"sliding_attention", "sliding_attention",
+                                    "sliding_attention", "sliding_attention",
+                                    "sliding_attention"})},
+            {"dspine_config",
+             {{"target_layer_ids", artifact::Json::array({0, 15, 31, 47, 63})},
+              {"mask_token_id", 0},
+              {"code_size", 256},
+              {"rank", 64},
+              {"head_top_k", 16},
+              {"bridge_eps", 1e-6}}},
+        };
+        write_minimal_v3(ext_dspine, {{"dspine", valid_dspine_cfg}});
+        EngineOptions dspine_opts           = split3;
+        dspine_opts.speculative.backend     = SpeculativeBackend::DSpine;
+        dspine_opts.speculative.draft_model = ext_dspine.string();
+        dspine_opts.max_context             = 2000;
         check_exact_and_short(base_dir, dspine_opts, 564ULL * kMiB,
                               "DSpine external drafter (max_context 2000 -> ring 2048) -> 564 MiB");
         dspine_opts.max_context = 4000;
         check_exact_and_short(base_dir, dspine_opts, 684ULL * kMiB,
                               "DSpine external drafter (max_context 4000 -> ring 4096) -> 684 MiB");
 
-        // Missing external DSpine drafter must propagate a read error (both with and without
-        // split host limits) instead of silently falling back to the base model's estimate.
+        // Readable standalone DSpine file with an invalid configuration (missing architecture /
+        // malformed schema) must be rejected by the estimator just as the loader rejects it.
+        const std::filesystem::path bad_dspine = tmp_root / "dspine_invalid.ninfer";
+        write_minimal_v3(bad_dspine, {{"dspine",
+                                       {{"num_hidden_layers", 5},
+                                        {"num_key_value_heads", 8},
+                                        {"head_dim", 128},
+                                        {"sliding_window", 8192},
+                                        {"block_size", 16}}}});
+        EngineOptions bad_dspine_opts           = dspine_opts;
+        bad_dspine_opts.speculative.draft_model = bad_dspine.string();
+        bool invalid_dspine_threw               = false;
+        try {
+            (void)estimate_artifact_load(bad_dspine_opts, base_dir);
+        } catch (const std::exception&) { invalid_dspine_threw = true; }
+        expect(invalid_dspine_threw,
+               "readable DSpine file with invalid configuration must be rejected");
+
+        // Missing external DSpine drafter must propagate a read error even if the target artifact
+        // contains an embedded 'dspine' object (the loader always reads --draft-model).
         std::filesystem::remove(ext_dspine);
+        artifact::Directory target_with_empty_dspine = base_dir;
+        target_with_empty_dspine.components["dspine"].config = artifact::Json::object();
+        bool missing_dspine_embedded_threw                   = false;
+        try {
+            (void)estimate_artifact_load(dspine_opts, target_with_empty_dspine);
+        } catch (const std::exception&) { missing_dspine_embedded_threw = true; }
+        expect(missing_dspine_embedded_threw,
+               "missing external DSpine drafter must throw even when target has embedded dspine");
+
         bool missing_dspine_split_threw = false;
         try {
             (void)estimate_artifact_load(dspine_opts, base_dir);

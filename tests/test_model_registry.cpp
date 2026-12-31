@@ -10,6 +10,7 @@
 // and a busy or failed copy is passed over.
 
 #include "artifact/framing.h"
+#include "models/dspine/config.h"
 #include "ninfer/engine.h"
 #include "product/launch_config/launch_config.h"
 #include "serve/generation_service.h"
@@ -4769,14 +4770,47 @@ int main() {
                 reg.unload("ext-model");
             }
 
-            // Missing external DSpine drafter: must fail estimation without evicting a resident
-            // model, background failure must not poison/reuse a stale estimate, and restoring the
-            // file must allow retry.
+            // Background failure key isolation & invalid/missing external DSpine drafter:
+            // enable policy.background_estimate so the worker thread actually runs, gate the
+            // worker before it scans dspine-model, verify it records one background failure and
+            // skips the failed key on subsequent scans without overwriting the old estimate key,
+            // verify foreground acquire() retries and fails (leaving resident loaded) for both
+            // invalid-config and missing drafter files, and verify restoring a valid drafter
+            // allows retry and loads dspine-model.
             {
                 const std::filesystem::path main_art   = root / "dspine-main.ninfer";
                 const std::filesystem::path dspine_art = root / "dspine-drafter.ninfer";
                 { std::ofstream(main_art) << "main"; }
-                { std::ofstream(dspine_art, std::ios::binary) << std::string(512, 'd'); }
+                const nlohmann::json valid_dspine_cfg = {
+                    {"architectures", nlohmann::json::array({"DSpineDraftModel"})},
+                    {"model_type", "qwen3"},
+                    {"hidden_size", 5120},
+                    {"intermediate_size", 17408},
+                    {"num_hidden_layers", 5},
+                    {"num_attention_heads", 32},
+                    {"num_key_value_heads", 8},
+                    {"head_dim", 128},
+                    {"max_position_embeddings", 32768},
+                    {"vocab_size", 151936},
+                    {"num_target_layers", 64},
+                    {"block_size", 16},
+                    {"sliding_window", 8192},
+                    {"rms_norm_eps", 1e-6},
+                    {"rope_parameters", {{"rope_theta", 1e7}}},
+                    {"layer_types",
+                     nlohmann::json::array({"sliding_attention", "sliding_attention",
+                                            "sliding_attention", "sliding_attention",
+                                            "sliding_attention"})},
+                    {"dspine_config",
+                     {{"target_layer_ids", nlohmann::json::array({0, 15, 31, 47, 63})},
+                      {"mask_token_id", 0},
+                      {"code_size", 256},
+                      {"rank", 64},
+                      {"head_top_k", 16},
+                      {"bridge_eps", 1e-6}}},
+                };
+                write_minimal_v3_artifact(dspine_art, {{"dspine", valid_dspine_cfg}},
+                                          nlohmann::json::object());
 
                 ModelDefinition resident = model("resident");
                 resident.options.artifact_path = main_art.string();
@@ -4790,12 +4824,18 @@ int main() {
                 mem.free_vram[0] = 24 * kGiB;
                 mem.free_ram     = 32 * kGiB;
                 Journal journal;
-                std::atomic<int> dspine_est_calls{0};
-                std::atomic<int> dspine_est_failures{0};
+                std::mutex gate_mu;
+                std::condition_variable gate_cv;
+                bool bg_entered_resident = false;
+                bool allow_bg_continue   = false;
+                const std::thread::id main_tid = std::this_thread::get_id();
+                std::atomic<int> dspine_bg_failures{0};
+                std::atomic<int> dspine_fg_failures{0};
 
                 RegistryPolicy policy;
-                policy.models_max   = 0;
-                policy.memory_aware = true;
+                policy.models_max          = 0;
+                policy.memory_aware        = true;
+                policy.background_estimate = true;
                 ModelRegistry reg(
                     {resident, dspine_def}, policy,
                     [&](const ModelDefinition& d) {
@@ -4811,11 +4851,24 @@ int main() {
                     {.probe     = [&](const auto& devs) { return mem.probe(devs); },
                      .estimator = [&](const ModelDefinition& d,
                                       std::optional<ninfer::EngineMemoryBudget> budget) {
+                         const bool is_bg = std::this_thread::get_id() != main_tid;
+                         if (is_bg && d.id == "resident") {
+                             std::unique_lock lk(gate_mu);
+                             bg_entered_resident = true;
+                             gate_cv.notify_all();
+                             gate_cv.wait(lk, [&] { return allow_bg_continue; });
+                         }
                          if (d.id == "dspine-model") {
-                             dspine_est_calls.fetch_add(1);
-                             if (!std::filesystem::exists(dspine_art)) {
-                                 dspine_est_failures.fetch_add(1);
-                                 throw std::runtime_error("missing DSpine drafter");
+                             try {
+                                 (void)ninfer::models::dspine::read_config(dspine_art);
+                             } catch (...) {
+                                 if (is_bg) {
+                                     dspine_bg_failures.fetch_add(1);
+                                     gate_cv.notify_all();
+                                 } else {
+                                     dspine_fg_failures.fetch_add(1);
+                                 }
+                                 throw;
                              }
                          }
                          const std::map<std::string, SimModelSpec> specs{
@@ -4828,40 +4881,79 @@ int main() {
                          return sim_estimator(specs)(d, std::move(budget));
                      }});
 
-                // Seed a valid estimate for dspine-model, unload it, then load resident (16 GiB).
+                // Wait until the background worker starts scanning resident (parked before
+                // dspine-model).
+                {
+                    std::unique_lock lk(gate_mu);
+                    const bool started = gate_cv.wait_for(
+                        lk, std::chrono::seconds(2), [&] { return bg_entered_resident; });
+                    expect(started, "background estimate worker must start when enabled");
+                }
+
+                // Seed a valid estimate for dspine-model (K1), unload it, then load resident.
                 { auto l = reg.acquire("dspine-model"); }
                 reg.unload("dspine-model");
                 { auto l = reg.acquire("resident"); }
 
-                // Delete the DSpine drafter file; let background estimation fail once on the new
-                // key without spinning, then request dspine-model in the foreground.
-                std::filesystem::remove(dspine_art);
-                for (int i = 0; i < 40 && dspine_est_failures.load() == 0; ++i) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                // Replace the standalone DSpine file with a readable file whose config is invalid
+                // (missing architecture), then release the background worker so it scans
+                // dspine-model on the new key (K2) and records one background failure.
+                write_minimal_v3_artifact(
+                    dspine_art,
+                    {{"dspine", {{"num_hidden_layers", 5}, {"sliding_window", 8192}}}},
+                    nlohmann::json::object());
+                {
+                    std::lock_guard lk(gate_mu);
+                    allow_bg_continue = true;
                 }
-                const int failures_after_bg = dspine_est_failures.load();
-                std::this_thread::sleep_for(std::chrono::milliseconds(80));
-                expect(dspine_est_failures.load() == failures_after_bg,
-                       "background estimator must not spin on a missing drafter file");
+                gate_cv.notify_all();
 
+                {
+                    std::unique_lock lk(gate_mu);
+                    const bool got_bg_fail = gate_cv.wait_for(
+                        lk, std::chrono::seconds(2),
+                        [&] { return dspine_bg_failures.load() >= 1; });
+                    expect(got_bg_fail && dspine_bg_failures.load() == 1,
+                           "background worker must record exactly one failure on invalid drafter");
+                }
+                // Give the worker time to run another scan pass; it must skip the failed key.
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                expect(dspine_bg_failures.load() == 1,
+                       "background worker must skip the failed key without spinning");
+
+                // Foreground acquire() must NOT reuse the stale K1 estimate; it must retry
+                // estimation, fail, and leave resident loaded.
+                bool invalid_failed = false;
+                try {
+                    auto l = reg.acquire("dspine-model");
+                } catch (const ModelLoadFailed&) { invalid_failed = true; }
+                expect(invalid_failed && dspine_fg_failures.load() == 1,
+                       "invalid DSpine drafter must fail foreground retry without reusing stale estimate");
+                const auto st_res_invalid = reg.status("resident");
+                expect(st_res_invalid && st_res_invalid->state == ModelState::Loaded,
+                       "resident model must stay loaded when competing DSpine drafter is invalid");
+
+                // Deleting the file completely also fails foreground retry and preserves resident.
+                std::filesystem::remove(dspine_art);
                 bool missing_failed = false;
                 try {
                     auto l = reg.acquire("dspine-model");
                 } catch (const ModelLoadFailed&) { missing_failed = true; }
-                expect(missing_failed,
-                       "missing DSpine drafter must fail foreground load without reusing stale estimate");
-                const auto st_res = reg.status("resident");
-                expect(st_res && st_res->state == ModelState::Loaded,
+                expect(missing_failed && dspine_fg_failures.load() == 2,
+                       "missing DSpine drafter must fail foreground load");
+                const auto st_res_missing = reg.status("resident");
+                expect(st_res_missing && st_res_missing->state == ModelState::Loaded,
                        "resident model must stay loaded when competing DSpine drafter is missing");
 
-                // Restoring the DSpine file changes the key and allows retry (evicting resident).
-                { std::ofstream(dspine_art, std::ios::binary) << std::string(1024, 'r'); }
+                // Restoring a valid standalone DSpine file changes the key and allows retry.
+                write_minimal_v3_artifact(dspine_art, {{"dspine", valid_dspine_cfg}},
+                                          nlohmann::json::object());
                 { auto l = reg.acquire("dspine-model"); }
                 const auto st_dspine = reg.status("dspine-model");
                 const auto st_res2   = reg.status("resident");
                 expect(st_dspine && st_dspine->state == ModelState::Loaded &&
                            st_res2 && st_res2->state == ModelState::Unloaded,
-                       "restoring DSpine drafter file allows retry and loads model");
+                       "restoring valid DSpine drafter file allows retry and loads model");
             }
 
             std::filesystem::remove_all(root);

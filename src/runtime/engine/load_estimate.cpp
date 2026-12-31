@@ -3,6 +3,7 @@
 #include "artifact/reader.h"
 #include "core/paged_kv_storage.h"
 #include "core/sealed_kv.h"
+#include "models/dspine/config.h"
 #include "models/mistral5/stage_plan.h"
 #include "models/qwen3_5/program/prefix/hybrid_host_slab.h"
 #include "runtime/contract/draft_round.h"
@@ -579,25 +580,14 @@ resolve_qwen35_visit_counts(const artifact::Directory& directory, const artifact
     return {full_visits, linear_visits};
 }
 
-// Read the DSpine drafter configuration from an embedded component or external --draft-model
-// artifact, propagating read/format errors so router admission fails before evicting another model.
-std::optional<artifact::Json> read_dspine_config(const artifact::Directory& directory,
-                                                 const EngineOptions& options) {
+// Read the standalone external DSpine drafter configuration using the loader's exact parser,
+// propagating read and schema errors so router admission fails before evicting another model.
+std::optional<models::dspine::Config> read_dspine_config(const EngineOptions& options) {
     if (options.speculative.backend != SpeculativeBackend::DSpine) { return std::nullopt; }
-    if (const auto it = directory.components.find("dspine");
-        it != directory.components.end() && it->second.config.is_object()) {
-        return it->second.config;
-    }
     if (options.speculative.draft_model.empty()) {
         throw std::invalid_argument("--spec dspine requires --draft-model");
     }
-    const artifact::Reader drafter(options.speculative.draft_model);
-    const auto it = drafter.directory().components.find("dspine");
-    if (it == drafter.directory().components.end() || !it->second.config.is_object()) {
-        throw artifact::ArtifactError("DSpine drafter artifact has no 'dspine' component: " +
-                                      options.speculative.draft_model);
-    }
-    return it->second.config;
+    return models::dspine::read_config(options.speculative.draft_model);
 }
 
 struct Qwen35HybridHostSlabGeometry {
@@ -610,7 +600,8 @@ struct Qwen35HybridHostSlabGeometry {
 Qwen35HybridHostSlabGeometry
 estimate_qwen35_hybrid_host_slab_geometry(const artifact::Directory& directory,
                                           const artifact::Json& text_cfg,
-                                          const EngineOptions& options) {
+                                          const EngineOptions& options,
+                                          const std::optional<models::dspine::Config>& dspine_cfg) {
     constexpr std::uint64_t kHostAlignment = 256ULL;
     const auto align256 = [](std::uint64_t bytes) noexcept -> std::uint64_t {
         return (sat_add(bytes, kHostAlignment - 1ULL) / kHostAlignment) * kHostAlignment;
@@ -697,24 +688,17 @@ estimate_qwen35_hybrid_host_slab_geometry(const artifact::Directory& directory,
                 };
             }
         }
-    } else if (options.speculative.backend == SpeculativeBackend::DSpine) {
-        if (const std::optional<artifact::Json> dcfg = read_dspine_config(directory, options)) {
-            const std::uint64_t d_layers = json_u64(*dcfg, "num_hidden_layers", 0);
-            const std::uint64_t d_heads  = json_u64(*dcfg, "num_key_value_heads", kv_heads);
-            const std::uint64_t d_dim    = json_u64(*dcfg, "head_dim", head_dim);
-            const std::uint64_t d_window = json_u64(*dcfg, "sliding_window", 0);
-            const std::uint64_t d_block  = json_u64(*dcfg, "block_size", 16);
-            if (d_layers > 0 && d_window > 0 && d_heads > 0 && d_dim > 0) {
-                const std::uint32_t ring = models::qwen3_5::detail::dspine_ring_capacity(
-                    static_cast<std::uint32_t>(d_window), static_cast<std::uint32_t>(d_block),
-                    options.max_context);
-                dflash_local = models::qwen3_5::detail::HybridStateImageGeometry::DFlashLocal{
-                    .layers   = static_cast<std::uint32_t>(d_layers),
-                    .capacity = ring,
-                    .kv_heads = static_cast<std::uint32_t>(d_heads),
-                    .head_dim = static_cast<std::uint32_t>(d_dim),
-                };
-            }
+    } else if (dspine_cfg) {
+        if (dspine_cfg->num_hidden_layers > 0 && dspine_cfg->sliding_window > 0 &&
+            dspine_cfg->num_key_value_heads > 0 && dspine_cfg->head_dim > 0) {
+            const std::uint32_t ring =
+                models::dspine::ring_capacity(*dspine_cfg, options.max_context);
+            dflash_local = models::qwen3_5::detail::HybridStateImageGeometry::DFlashLocal{
+                .layers   = dspine_cfg->num_hidden_layers,
+                .capacity = ring,
+                .kv_heads = dspine_cfg->num_key_value_heads,
+                .head_dim = dspine_cfg->head_dim,
+            };
         }
     }
 
@@ -1704,10 +1688,18 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
     const bool multi_model_sizing =
         options.memory_budget && options.memory_budget->multi_model_sizing;
 
-    // Validate external DSpine drafter availability up front so missing or corrupt drafter files
-    // fail during estimation rather than after the router evicts a resident model.
-    if (options.speculative.backend == SpeculativeBackend::DSpine) {
-        (void)read_dspine_config(directory, options);
+    // Validate external DSpine drafter once up front with the loader's exact parser so missing or
+    // malformed drafter files fail during estimation rather than after evicting a resident model.
+    const std::optional<models::dspine::Config> dspine_cfg = read_dspine_config(options);
+    if (dspine_cfg) {
+        const auto text_it = directory.components.find("text");
+        if (text_it != directory.components.end() && text_it->second.config.is_object()) {
+            const auto& cfg          = text_it->second.config;
+            const std::uint64_t h    = json_u64(cfg, "hidden_size", dspine_cfg->hidden_size);
+            const std::uint64_t v    = json_u64(cfg, "vocab_size", dspine_cfg->vocab_size);
+            const std::uint64_t l    = json_u64(cfg, "num_hidden_layers", dspine_cfg->num_target_layers);
+            models::dspine::check_target(*dspine_cfg, h, v, l, out.architecture);
+        }
     }
 
     // Classify each object from v3 parameter bindings and use auxiliaries when present so opaque
@@ -2025,7 +2017,8 @@ LoadMemoryEstimate estimate_artifact_load(EngineOptions resolved_options,
                 out.host.kv_cache_bytes = 0;
             } else {
                 const Qwen35HybridHostSlabGeometry layout =
-                    estimate_qwen35_hybrid_host_slab_geometry(directory, text_cfg, options);
+                    estimate_qwen35_hybrid_host_slab_geometry(directory, text_cfg, options,
+                                                              dspine_cfg);
                 if (layout.slab_bytes > 0) {
                     const std::uint32_t slabs = models::qwen3_5::detail::hybrid_host_slab_count(
                         layout.slab_bytes, layout.image_slabs, qwen35_host_limits->kv_bytes,

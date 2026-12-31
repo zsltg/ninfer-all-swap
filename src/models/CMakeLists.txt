@@ -1,8 +1,12 @@
 # Immutable loading and mutable execution have separate compile owners.
+add_library(ninfer_dspine_config STATIC dspine/config.cpp)
+ninfer_internal_includes(ninfer_dspine_config)
+target_link_libraries(ninfer_dspine_config PUBLIC ninfer_artifact)
+
 add_library(ninfer_model_loading STATIC registry.cpp expert_parallel.cpp expert_banks.cpp
   expert_pinning.cpp expert_profile.cpp proposal_rows.cpp)
 ninfer_internal_includes(ninfer_model_loading)
-target_link_libraries(ninfer_model_loading PUBLIC ninfer_artifact ninfer_text ninfer_ops)
+target_link_libraries(ninfer_model_loading PUBLIC ninfer_artifact ninfer_dspine_config ninfer_text ninfer_ops)
 if(WIN32)
   target_link_libraries(ninfer_model_loading PRIVATE onecore) # PrefetchVirtualMemory
 endif()

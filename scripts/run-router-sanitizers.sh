@@ -35,6 +35,7 @@ common_srcs=(
   src/core/dtype.cpp
   src/core/tensor.cpp
   src/core/weight_view.cpp
+  src/models/dspine/config.cpp
   src/product/launch_config/launch_config.cpp
   src/runtime/engine/load_estimate.cpp
   src/runtime/engine/public_types.cpp
