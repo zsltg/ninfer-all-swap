@@ -17,6 +17,9 @@ namespace ninfer::runtime {
 
 [[nodiscard]] EngineOptions normalize_engine_options(EngineOptions options);
 
+// Prepare, validate, and apply router host-expert budget caps to EngineOptions for Engine load.
+[[nodiscard]] EngineOptions prepare_engine_options_for_load(EngineOptions options);
+
 enum class CacheProbe { None, Images, Causal };
 
 // Install routes before resource planning. Return the primary device's measured transfer rates.

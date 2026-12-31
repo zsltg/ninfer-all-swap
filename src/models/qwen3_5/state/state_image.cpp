@@ -1,4 +1,5 @@
 #include "models/qwen3_5/state/state_image.h"
+#include "models/qwen3_5/program/prefix/hybrid_host_slab.h"
 
 #include "core/device.h"
 #include "core/host_copy.h"
@@ -13,7 +14,7 @@
 namespace ninfer::models::qwen3_5 {
 namespace {
 
-constexpr std::size_t kStateImageAlignment = 256;
+constexpr std::size_t kStateImageAlignment = detail::kStateImageHostAlignment;
 
 std::size_t checked_mul(std::size_t left, std::size_t right, const char* label) {
     if (right != 0 && left > std::numeric_limits<std::size_t>::max() / right) {
@@ -30,16 +31,7 @@ std::size_t checked_add(std::size_t left, std::size_t right, const char* label) 
 }
 
 std::uint32_t padded_dflash_capacity(std::uint32_t capacity) {
-    if (capacity == 0) {
-        throw std::invalid_argument("StateImage DFlash capacity must be positive");
-    }
-    constexpr std::uint64_t alignment = 128;
-    const std::uint64_t padded =
-        (static_cast<std::uint64_t>(capacity) + alignment - 1U) & ~(alignment - 1U);
-    if (padded > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
-        throw std::overflow_error("StateImage DFlash padded capacity exceeds int32");
-    }
-    return static_cast<std::uint32_t>(padded);
+    return detail::padded_dflash_local_capacity(capacity);
 }
 
 bool same_linear_spec(const LinearAttentionStatePoolSpec& left,

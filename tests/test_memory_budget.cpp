@@ -1,4 +1,6 @@
+#include "artifact/framing.h"
 #include "models/mistral5/stage_plan.h"
+#include "models/qwen3_5/program/prefix/hybrid_host_slab.h"
 #include "runtime/contract/draft_round.h"
 #include "runtime/engine/load_estimate.h"
 #include "runtime/engine/memory_budget.h"
@@ -2454,6 +2456,206 @@ void test_upstream_merge_load_estimates() {
             check_fit_and_one_byte_short(mixed_opts, 46ULL * kMiB,
                                          "Qwen3.5 split host limits (3 images, 5 MiB KV -> 46 MiB)");
         }
+    }
+
+    // Looped Qwen3.5 visit counts (embedded and external adapters, 1 vs 3 passes, pass overrides)
+    // and drafter local K/V state (DFlash2 exact & padded windows, DSpine ring capacity).
+    {
+        auto write_minimal_v3 = [](const std::filesystem::path& path,
+                                   const artifact::Json& component_configs) {
+            std::filesystem::create_directories(path.parent_path());
+            constexpr std::uint64_t kPayloadBytes = 256;
+            artifact::Json components             = artifact::Json::object();
+            for (const auto& [name, cfg] : component_configs.items()) {
+                components[name] = {{"config", cfg}};
+            }
+            const artifact::Json objects = artifact::Json::array({{
+                {"id", "w"},
+                {"kind", "tensor"},
+                {"shape", {1, 128}},
+                {"format", "bf16"},
+                {"layout", "row_major"},
+                {"offset", 0},
+                {"bytes", kPayloadBytes},
+            }});
+            const artifact::Json root = {
+                {"components", std::move(components)},
+                {"objects", objects},
+                {"bindings", artifact::Json::object()},
+                {"uses", artifact::Json::array()},
+                {"files",
+                 artifact::Json::array({{{"path", nullptr}, {"payload_bytes", kPayloadBytes}}})}};
+            const std::string text = root.dump();
+            std::vector<char> header(artifact::kHeaderBytes, 0);
+            for (std::size_t i = 0; i < 8; ++i) {
+                header[i] = static_cast<char>(artifact::kEntryMagic[i]);
+            }
+            for (unsigned i = 0; i < 8; ++i) {
+                header[8 + i] = static_cast<char>((text.size() >> (8 * i)) & 255);
+            }
+            header[16]                 = 0x5a;
+            const std::size_t position = header.size() + text.size();
+            const std::size_t aligned =
+                (position + artifact::kPayloadAlignment - 1) / artifact::kPayloadAlignment *
+                artifact::kPayloadAlignment;
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out.write(header.data(), static_cast<std::streamsize>(header.size()));
+            out.write(text.data(), static_cast<std::streamsize>(text.size()));
+            const std::vector<char> pad(aligned - position + kPayloadBytes, 0);
+            out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+        };
+
+        auto make_64layer_qwen35 = [&]() {
+            artifact::Directory dir;
+            artifact::Component text;
+            text.config = artifact::Json{
+                {"architectures", artifact::Json::array({"Qwen3_5ForCausalLM"})},
+                {"num_hidden_layers", 64},
+                {"full_attention_interval", 4},
+                {"num_key_value_heads", 4},
+                {"num_attention_heads", 32},
+                {"head_dim", 256},
+                {"hidden_size", 5120},
+                {"linear_num_key_heads", 16},
+                {"linear_num_value_heads", 48},
+                {"linear_key_head_dim", 128},
+                {"linear_value_head_dim", 128},
+                {"linear_conv_kernel_dim", 4},
+            };
+            dir.components["text"] = text;
+            add_tensor(dir, "text/layers/0/self_attn/q_proj", "bf16", 512 * kMiB);
+            return dir;
+        };
+
+        auto check_exact_and_short = [&](const artifact::Directory& dir, const EngineOptions& opts,
+                                         std::uint64_t expected_kv, const char* label) {
+            const LoadMemoryEstimate probe = estimate_artifact_load(opts, dir);
+            expect(probe.host.kv_cache_bytes == expected_kv, label);
+
+            EngineMemoryBudget exact_ram;
+            exact_ram.devices        = {{.device = 0, .budget_bytes = 24 * kGiB}};
+            exact_ram.host_ram_bytes = probe.host.peak_ram_bytes;
+            expect(estimate_artifact_load(opts, dir, exact_ram).fits,
+                   (std::string(label) + " exact RAM fits").c_str());
+            EngineMemoryBudget short_ram = exact_ram;
+            short_ram.host_ram_bytes     = probe.host.peak_ram_bytes - 1ULL;
+            expect(!estimate_artifact_load(opts, dir, short_ram).fits,
+                   (std::string(label) + " 1-byte short RAM rejected").c_str());
+
+            EngineMemoryBudget exact_pin;
+            exact_pin.devices           = {{.device = 0, .budget_bytes = 24 * kGiB}};
+            exact_pin.host_pinned_bytes = probe.host.peak_pinned_bytes;
+            expect(estimate_artifact_load(opts, dir, exact_pin).fits,
+                   (std::string(label) + " exact pinned fits").c_str());
+            EngineMemoryBudget short_pin = exact_pin;
+            short_pin.host_pinned_bytes  = probe.host.peak_pinned_bytes - 1ULL;
+            expect(!estimate_artifact_load(opts, dir, short_pin).fits,
+                   (std::string(label) + " 1-byte short pinned rejected").c_str());
+        };
+
+        EngineOptions split3;
+        split3.device                    = 0;
+        split3.max_context               = 4096;
+        split3.max_concurrency           = 1;
+        split3.context_cache.enabled     = true;
+        split3.context_cache.mode        = ContextCacheMode::Hybrid;
+        split3.context_cache.host_limits = ContextCacheOptions::HostLimits{3U, 0ULL};
+
+        // Base 64-layer model: 16 full layers -> 4 MiB slab, 48 linear -> 37 slabs/image -> 444 MiB.
+        const artifact::Directory base_dir = make_64layer_qwen35();
+        check_exact_and_short(base_dir, split3, 444ULL * kMiB,
+                              "64-layer Qwen3.5 base (3 images, 0 KV) -> 444 MiB");
+
+        // Embedded loop adapter: 3 passes over layers 24..39 -> 24 full (6 MiB slab), 72 linear
+        // (37 slabs/image) -> 3 * 37 * 6 MiB = 666 MiB.
+        artifact::Directory emb_loop_dir = make_64layer_qwen35();
+        emb_loop_dir.components["loop"].config = artifact::Json{
+            {"core_layers", artifact::Json::array({24, 40})},
+            {"passes", 3},
+        };
+        check_exact_and_short(emb_loop_dir, split3, 666ULL * kMiB,
+                              "embedded 3-pass loop adapter -> 666 MiB");
+
+        // Pass override down to 1 pass -> 444 MiB.
+        EngineOptions override_1 = split3;
+        override_1.loop_depth.passes = 1;
+        check_exact_and_short(emb_loop_dir, override_1, 444ULL * kMiB,
+                              "embedded loop adapter overridden to 1 pass -> 444 MiB");
+
+        // Embedded 1-pass adapter overridden up to 3 passes -> 666 MiB.
+        artifact::Directory emb_loop1_dir = make_64layer_qwen35();
+        emb_loop1_dir.components["loop"].config = artifact::Json{
+            {"core_layers", artifact::Json::array({24, 40})},
+            {"passes", 1},
+        };
+        EngineOptions override_3 = split3;
+        override_3.loop_depth.passes = 3;
+        check_exact_and_short(emb_loop1_dir, override_3, 666ULL * kMiB,
+                              "embedded 1-pass adapter overridden to 3 passes -> 666 MiB");
+
+        // External --loop-adapter file with 3 passes and 1-pass override.
+        const std::filesystem::path tmp_root =
+            std::filesystem::temp_directory_path() / "ninfer_test_loop_and_dspine";
+        std::filesystem::remove_all(tmp_root);
+        const std::filesystem::path ext_loop = tmp_root / "loop_adapter.ninfer";
+        write_minimal_v3(ext_loop,
+                         {{"loop",
+                           {{"core_layers", artifact::Json::array({24, 40})}, {"passes", 3}}}});
+        EngineOptions ext_loop_opts    = split3;
+        ext_loop_opts.loop_depth.adapter = ext_loop;
+        check_exact_and_short(base_dir, ext_loop_opts, 666ULL * kMiB,
+                              "external 3-pass --loop-adapter -> 666 MiB");
+        ext_loop_opts.loop_depth.passes = 1;
+        check_exact_and_short(base_dir, ext_loop_opts, 444ULL * kMiB,
+                              "external --loop-adapter overridden to 1 pass -> 444 MiB");
+
+        // 5 local DFlash2 layers, window 1024, 8 heads dim 128 -> +20 MiB/image -> 42 slabs -> 504 MiB.
+        auto make_dflash2_dir = [&](std::uint32_t window) {
+            artifact::Directory d = make_64layer_qwen35();
+            d.components["dflash2"].config = artifact::Json{
+                {"num_hidden_layers", 5},
+                {"num_key_value_heads", 8},
+                {"head_dim", 128},
+                {"sliding_window", window},
+                {"layer_types",
+                 artifact::Json::array({"sliding_attention", "sliding_attention",
+                                        "sliding_attention", "sliding_attention",
+                                        "sliding_attention"})},
+            };
+            return d;
+        };
+        EngineOptions dflash2_opts            = split3;
+        dflash2_opts.speculative.backend      = SpeculativeBackend::DFlash2;
+        dflash2_opts.speculative.draft_tokens = 16;
+        check_exact_and_short(make_dflash2_dir(1024), dflash2_opts, 504ULL * kMiB,
+                              "5 local DFlash2 layers (window 1024) -> 504 MiB");
+        // Window needing 128-position padding: 1000 -> 1024 (504 MiB), 1025 -> 1152 (516 MiB).
+        check_exact_and_short(make_dflash2_dir(1000), dflash2_opts, 504ULL * kMiB,
+                              "5 local DFlash2 layers (window 1000 padded to 1024) -> 504 MiB");
+        check_exact_and_short(make_dflash2_dir(1025), dflash2_opts, 516ULL * kMiB,
+                              "5 local DFlash2 layers (window 1025 padded to 1152) -> 516 MiB");
+
+        // DSpine standalone drafter: sliding_window 8192, block_size 16, 5 layers, 8 heads dim 128.
+        // At max_context=2000 -> ring_capacity=2048 (+40 MiB/image -> 47 slabs -> 564 MiB).
+        // At max_context=4000 -> ring_capacity=4096 (+80 MiB/image -> 57 slabs -> 684 MiB).
+        const std::filesystem::path ext_dspine = tmp_root / "dspine_drafter.ninfer";
+        write_minimal_v3(ext_dspine, {{"dspine",
+                                       {{"num_hidden_layers", 5},
+                                        {"num_key_value_heads", 8},
+                                        {"head_dim", 128},
+                                        {"sliding_window", 8192},
+                                        {"block_size", 16}}}});
+        EngineOptions dspine_opts            = split3;
+        dspine_opts.speculative.backend      = SpeculativeBackend::DSpine;
+        dspine_opts.speculative.draft_model  = ext_dspine.string();
+        dspine_opts.max_context                 = 2000;
+        check_exact_and_short(base_dir, dspine_opts, 564ULL * kMiB,
+                              "DSpine external drafter (max_context 2000 -> ring 2048) -> 564 MiB");
+        dspine_opts.max_context = 4000;
+        check_exact_and_short(base_dir, dspine_opts, 684ULL * kMiB,
+                              "DSpine external drafter (max_context 4000 -> ring 4096) -> 684 MiB");
+
+        std::filesystem::remove_all(tmp_root);
     }
 }
 

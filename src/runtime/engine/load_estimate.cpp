@@ -1,5 +1,6 @@
 #include "runtime/engine/load_estimate.h"
 
+#include "artifact/reader.h"
 #include "core/paged_kv_storage.h"
 #include "core/sealed_kv.h"
 #include "models/mistral5/stage_plan.h"
@@ -512,6 +513,72 @@ std::pair<std::uint64_t, std::uint64_t> count_layer_kinds(const artifact::Json& 
     return {layers, 0};
 }
 
+// Expand stored Qwen3.5 layers into (full_attention_visits, linear_attention_visits) when a loop
+// adapter is embedded or supplied via --loop-adapter, matching models/qwen3_5/config.cpp.
+std::pair<std::uint64_t, std::uint64_t>
+resolve_qwen35_visit_counts(const artifact::Directory& directory, const artifact::Json& text_cfg,
+                            const EngineOptions& options) {
+    const std::uint64_t stored_layers = json_u64(text_cfg, "num_hidden_layers", 1);
+    std::optional<artifact::Json> loop_cfg;
+    if (const auto it = directory.components.find("loop");
+        it != directory.components.end() && it->second.config.is_object()) {
+        loop_cfg = it->second.config;
+    } else if (!options.loop_depth.adapter.empty()) {
+        try {
+            const artifact::Reader adapter(options.loop_depth.adapter);
+            if (const auto it = adapter.directory().components.find("loop");
+                it != adapter.directory().components.end() && it->second.config.is_object()) {
+                loop_cfg = it->second.config;
+            }
+        } catch (const std::exception&) {}
+    }
+    if (!loop_cfg || !loop_cfg->contains("core_layers") ||
+        !loop_cfg->at("core_layers").is_array() || loop_cfg->at("core_layers").size() != 2) {
+        return count_layer_kinds(text_cfg, stored_layers, 4);
+    }
+    const auto& core = loop_cfg->at("core_layers");
+    if (!core[0].is_number_integer() || !core[1].is_number_integer() ||
+        core[0].get<std::int64_t>() < 0 || core[1].get<std::int64_t>() < 0) {
+        return count_layer_kinds(text_cfg, stored_layers, 4);
+    }
+    const std::uint64_t core_begin = static_cast<std::uint64_t>(core[0].get<std::int64_t>());
+    const std::uint64_t core_end   = static_cast<std::uint64_t>(core[1].get<std::int64_t>());
+    if (core_begin >= core_end || core_end > stored_layers) {
+        return count_layer_kinds(text_cfg, stored_layers, 4);
+    }
+    const std::uint64_t passes =
+        options.loop_depth.passes != 0 ? static_cast<std::uint64_t>(options.loop_depth.passes)
+                                       : json_u64(*loop_cfg, "passes", 1);
+    if (passes <= 1) { return count_layer_kinds(text_cfg, stored_layers, 4); }
+
+    const bool has_layer_types = text_cfg.is_object() && text_cfg.contains("layer_types") &&
+                                 text_cfg.at("layer_types").is_array() &&
+                                 text_cfg.at("layer_types").size() >= stored_layers;
+    const std::uint64_t interval = json_u64(text_cfg, "full_attention_interval", 4);
+    const auto is_full = [&](std::uint64_t layer) -> bool {
+        if (has_layer_types) {
+            const auto& entry = text_cfg.at("layer_types")[layer];
+            if (entry.is_string()) {
+                const std::string& kind = entry.get_ref<const std::string&>();
+                return kind == "full_attention" || kind == "sparse_attention";
+            }
+        }
+        return interval <= 1 || ((layer + 1ULL) % interval == 0ULL);
+    };
+
+    std::uint64_t full_visits   = 0;
+    std::uint64_t linear_visits = 0;
+    for (std::uint64_t layer = 0; layer < stored_layers; ++layer) {
+        const std::uint64_t weight = (layer >= core_begin && layer < core_end) ? passes : 1ULL;
+        if (is_full(layer)) {
+            full_visits = sat_add(full_visits, weight);
+        } else {
+            linear_visits = sat_add(linear_visits, weight);
+        }
+    }
+    return {full_visits, linear_visits};
+}
+
 struct Qwen35HybridHostSlabGeometry {
     std::size_t slab_bytes    = 0;
     std::uint32_t image_slabs = 0;
@@ -564,18 +631,19 @@ estimate_qwen35_hybrid_host_slab_geometry(const artifact::Directory& directory,
         return align256(raw);
     };
 
-    const std::uint64_t layers = json_u64(text_cfg, "num_hidden_layers", 1);
     const std::uint64_t kv_heads =
         json_u64(text_cfg, "num_key_value_heads", json_u64(text_cfg, "num_attention_heads", 1));
     const std::uint64_t head_dim = json_u64(text_cfg, "head_dim", 128);
     const std::uint64_t hidden   = json_u64(text_cfg, "hidden_size", 2048);
-    const auto [full_layers, linear_layers] = count_layer_kinds(text_cfg, layers, 4);
+    const auto [full_layers, linear_layers] =
+        resolve_qwen35_visit_counts(directory, text_cfg, options);
 
     const std::uint64_t text_stride =
         kv_page_stride(full_layers, kv_heads, head_dim, options.kv_cache);
     if (text_stride == 0) { return {}; }
 
     std::uint64_t backend_stride = 0;
+    std::optional<models::qwen3_5::detail::HybridStateImageGeometry::DFlashLocal> dflash_local;
     if (options.speculative.backend == SpeculativeBackend::Mtp &&
         directory.components.contains("mtp")) {
         backend_stride =
@@ -588,11 +656,56 @@ estimate_qwen35_hybrid_host_slab_geometry(const artifact::Directory& directory,
         if (it != directory.components.end()) {
             const auto& dcfg             = it->second.config;
             const std::uint64_t d_layers = json_u64(dcfg, "num_hidden_layers", 0);
-            const auto [d_full, _]       = count_layer_kinds(dcfg, d_layers, 1);
-            const std::uint64_t d_heads  = json_u64(dcfg, "num_key_value_heads", kv_heads);
-            const std::uint64_t d_dim    = json_u64(dcfg, "head_dim", head_dim);
+            const auto [d_full, d_local] =
+                (dcfg.is_object() && (!dcfg.contains("layer_types") || !dcfg.at("layer_types").is_array()) &&
+                 dcfg.contains("sliding_window"))
+                    ? std::pair<std::uint64_t, std::uint64_t>{0ULL, d_layers}
+                    : count_layer_kinds(dcfg, d_layers, 1);
+            const std::uint64_t d_heads = json_u64(dcfg, "num_key_value_heads", kv_heads);
+            const std::uint64_t d_dim   = json_u64(dcfg, "head_dim", head_dim);
             if (d_full > 0) {
                 backend_stride = kv_page_stride(d_full, d_heads, d_dim, KvCacheStorage::BFloat16);
+            }
+            const std::uint64_t d_window = json_u64(dcfg, "sliding_window", 0);
+            if (d_local > 0 && d_window > 0 && d_heads > 0 && d_dim > 0) {
+                dflash_local = models::qwen3_5::detail::HybridStateImageGeometry::DFlashLocal{
+                    .layers   = static_cast<std::uint32_t>(d_local),
+                    .capacity = static_cast<std::uint32_t>(d_window),
+                    .kv_heads = static_cast<std::uint32_t>(d_heads),
+                    .head_dim = static_cast<std::uint32_t>(d_dim),
+                };
+            }
+        }
+    } else if (options.speculative.backend == SpeculativeBackend::DSpine) {
+        std::optional<artifact::Json> dcfg;
+        if (const auto it = directory.components.find("dspine");
+            it != directory.components.end() && it->second.config.is_object()) {
+            dcfg = it->second.config;
+        } else if (!options.speculative.draft_model.empty()) {
+            try {
+                const artifact::Reader drafter(options.speculative.draft_model);
+                if (const auto it = drafter.directory().components.find("dspine");
+                    it != drafter.directory().components.end() && it->second.config.is_object()) {
+                    dcfg = it->second.config;
+                }
+            } catch (const std::exception&) {}
+        }
+        if (dcfg) {
+            const std::uint64_t d_layers = json_u64(*dcfg, "num_hidden_layers", 0);
+            const std::uint64_t d_heads  = json_u64(*dcfg, "num_key_value_heads", kv_heads);
+            const std::uint64_t d_dim    = json_u64(*dcfg, "head_dim", head_dim);
+            const std::uint64_t d_window = json_u64(*dcfg, "sliding_window", 0);
+            const std::uint64_t d_block  = json_u64(*dcfg, "block_size", 16);
+            if (d_layers > 0 && d_window > 0 && d_heads > 0 && d_dim > 0) {
+                const std::uint32_t ring = models::qwen3_5::detail::dspine_ring_capacity(
+                    static_cast<std::uint32_t>(d_window), static_cast<std::uint32_t>(d_block),
+                    options.max_context);
+                dflash_local = models::qwen3_5::detail::HybridStateImageGeometry::DFlashLocal{
+                    .layers   = static_cast<std::uint32_t>(d_layers),
+                    .capacity = ring,
+                    .kv_heads = static_cast<std::uint32_t>(d_heads),
+                    .head_dim = static_cast<std::uint32_t>(d_dim),
+                };
             }
         }
     }
@@ -604,7 +717,8 @@ estimate_qwen35_hybrid_host_slab_geometry(const artifact::Directory& directory,
     }
     slab_bytes = models::qwen3_5::detail::align_hybrid_host_slab(slab_bytes);
 
-    std::uint64_t image_cursor = 0;
+    models::qwen3_5::detail::HybridStateImageGeometry state_geom;
+    state_geom.linear_layers = static_cast<std::uint32_t>(linear_layers);
     if (linear_layers > 0) {
         const std::uint64_t v_heads = json_u64(text_cfg, "linear_num_value_heads", 32);
         const std::uint64_t k_heads =
@@ -612,27 +726,28 @@ estimate_qwen35_hybrid_host_slab_geometry(const artifact::Directory& directory,
         const std::uint64_t k_dim  = json_u64(text_cfg, "linear_key_head_dim", 128);
         const std::uint64_t v_dim  = json_u64(text_cfg, "linear_value_head_dim", 128);
         const std::uint64_t conv_k = json_u64(text_cfg, "linear_conv_kernel_dim", 4);
-        const std::uint64_t conv_width = conv_k > 1 ? conv_k - 1ULL : 0ULL;
-        const std::uint64_t conv_channels =
+        state_geom.conv_channels =
             sat_add(sat_mul(2ULL, sat_mul(k_heads, k_dim)), sat_mul(v_heads, v_dim));
-        const std::uint64_t conv_bytes =
-            sat_mul(linear_layers, sat_mul(sat_mul(conv_channels, conv_width), 2ULL));
-        const std::uint64_t state_elem = options.gdn_state_fp16 ? 2ULL : 4ULL;
-        const std::uint64_t rec_bytes =
-            sat_mul(linear_layers, sat_mul(sat_mul(k_dim, v_dim), sat_mul(v_heads, state_elem)));
-        image_cursor = sat_add(align256(image_cursor), conv_bytes);
-        image_cursor = sat_add(align256(image_cursor), rec_bytes);
+        state_geom.conv_width           = conv_k > 1 ? conv_k - 1ULL : 0ULL;
+        state_geom.conv_elem_bytes      = 2ULL;
+        state_geom.key_head_dim         = k_dim;
+        state_geom.value_head_dim       = v_dim;
+        state_geom.value_heads          = v_heads;
+        state_geom.recurrent_elem_bytes = options.gdn_state_fp16 ? 2ULL : 4ULL;
     }
-    image_cursor = sat_add(align256(image_cursor), sat_mul(hidden, 2ULL));
+    state_geom.hidden       = hidden;
+    state_geom.dflash_local = dflash_local;
     if (kv_storage_sealed(options.kv_cache) && full_layers > 0 &&
         head_dim <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) &&
         kv_heads <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
-        const std::uint64_t edge_role = static_cast<std::uint64_t>(sealed_kv_edge_role_bytes(
-            static_cast<std::int32_t>(head_dim), static_cast<std::int32_t>(kv_heads)));
-        image_cursor =
-            sat_add(align256(image_cursor), sat_mul(edge_role, sat_mul(2ULL, full_layers)));
+        state_geom.sealed_edges = models::qwen3_5::detail::HybridStateImageGeometry::SealedEdges{
+            .layers          = static_cast<std::uint32_t>(full_layers),
+            .edge_role_bytes = static_cast<std::uint64_t>(sealed_kv_edge_role_bytes(
+                static_cast<std::int32_t>(head_dim), static_cast<std::int32_t>(kv_heads))),
+        };
     }
-    const std::size_t image_bytes = static_cast<std::size_t>(align256(image_cursor));
+    const std::size_t image_bytes =
+        models::qwen3_5::detail::plan_state_image_host_bytes(state_geom);
     const std::uint32_t image_slabs =
         models::qwen3_5::detail::hybrid_host_image_slabs(image_bytes, slab_bytes);
     return {.slab_bytes = slab_bytes, .image_slabs = image_slabs};
@@ -673,7 +788,8 @@ FamilyKvAndState estimate_family_kv_and_state(std::string_view architecture,
     };
 
     if (is_qwen35_core(architecture)) {
-        const auto [full_layers, linear_layers] = count_layer_kinds(text_cfg, layers, 4);
+        const auto [full_layers, linear_layers] =
+            resolve_qwen35_visit_counts(directory, text_cfg, options);
         const std::uint64_t kv_per_tok =
             scale_elem(sat_mul(sat_mul(2ULL, full_layers), sat_mul(kv_heads, head_dim)));
         out.total_kv_bytes   = sat_mul(kv_per_tok, tokens);

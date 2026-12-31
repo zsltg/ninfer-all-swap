@@ -1003,7 +1003,10 @@ LoadMemoryEstimate estimate_prepared_load(EngineOptions resolved,
     std::vector<std::uint64_t> vmm_granules;
     vmm_granules.reserve(target_devices.size());
     for (const int ordinal : target_devices) {
-        const std::size_t g = vmm::granularity(ordinal);
+        std::size_t g = 0;
+        try {
+            g = vmm::granularity(ordinal);
+        } catch (const std::exception&) { g = 0; }
         if (g == 0) { vmm_ok = false; }
         vmm_granules.push_back(static_cast<std::uint64_t>(g));
     }
@@ -1329,41 +1332,12 @@ public:
                               std::unique_ptr<MuseGlimmerCore>>;
 
     explicit Impl(EngineOptions engine_options)
-        : options(prepared_engine_options(engine_options)),
+        : options(runtime::prepare_engine_options_for_load(engine_options)),
           device(initialize_device(options)),
           clock_floor(device.device_ids(), options.gpu_clock_floor_mhz) {
-        validate_prepared_family_options(options);
         report_gpu_clock_floor(options, clock_floor);
-        // Enforce router host RAM and pinned ceilings on optional PinnedOrFiles experts
-        // so overflow experts spill to disk rather than exceeding the admitted host budget.
-        if (options.memory_budget && options.expert_residency == ExpertResidency::Host &&
-            (options.memory_budget->host_ram_bytes || options.memory_budget->host_pinned_bytes)) {
-            const LoadMemoryEstimate est = estimate_prepared_load(options, std::nullopt);
-            const std::uint64_t non_elastic_ram =
-                est.host.peak_ram_bytes > est.host.elastic_ram_bytes
-                    ? est.host.peak_ram_bytes - est.host.elastic_ram_bytes
-                    : 0ULL;
-            const std::uint64_t non_elastic_pin =
-                est.host.peak_pinned_bytes > est.host.elastic_pinned_bytes
-                    ? est.host.peak_pinned_bytes - est.host.elastic_pinned_bytes
-                    : 0ULL;
-            std::uint64_t cap = options.hybrid_experts.host_bytes.value_or(
-                std::numeric_limits<std::uint64_t>::max());
-            if (options.memory_budget->host_ram_bytes) {
-                const std::uint64_t avail = *options.memory_budget->host_ram_bytes > non_elastic_ram
-                                                ? *options.memory_budget->host_ram_bytes - non_elastic_ram
-                                                : 0ULL;
-                cap = std::min(cap, avail);
-            }
-            if (options.memory_budget->host_pinned_bytes) {
-                const std::uint64_t avail =
-                    *options.memory_budget->host_pinned_bytes > non_elastic_pin
-                        ? *options.memory_budget->host_pinned_bytes - non_elastic_pin
-                        : 0ULL;
-                cap = std::min(cap, avail);
-            }
-            options.hybrid_experts.host_bytes        = cap;
-            engine_options.hybrid_experts.host_bytes = cap;
+        if (options.hybrid_experts.host_bytes) {
+            engine_options.hybrid_experts.host_bytes = options.hybrid_experts.host_bytes;
         }
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
         idle.enable(device.device_ids(), options.device_profile == "auto" && !options.suspend.enabled,
@@ -2456,6 +2430,46 @@ LoadMemoryEstimate Engine::estimate_load(EngineOptions options,
     validate_prepared_family_options(resolved);
     return estimate_prepared_load(std::move(resolved), std::move(budget));
 }
+
+namespace runtime {
+
+EngineOptions prepare_engine_options_for_load(EngineOptions engine_options) {
+    EngineOptions options = prepared_engine_options(std::move(engine_options));
+    validate_prepared_family_options(options);
+    // Enforce router host RAM and pinned ceilings on optional PinnedOrFiles experts
+    // so overflow experts spill to disk rather than exceeding the admitted host budget.
+    if (options.memory_budget && options.expert_residency == ExpertResidency::Host &&
+        (options.memory_budget->host_ram_bytes || options.memory_budget->host_pinned_bytes)) {
+        const LoadMemoryEstimate est = estimate_prepared_load(options, std::nullopt);
+        const std::uint64_t non_elastic_ram =
+            est.host.peak_ram_bytes > est.host.elastic_ram_bytes
+                ? est.host.peak_ram_bytes - est.host.elastic_ram_bytes
+                : 0ULL;
+        const std::uint64_t non_elastic_pin =
+            est.host.peak_pinned_bytes > est.host.elastic_pinned_bytes
+                ? est.host.peak_pinned_bytes - est.host.elastic_pinned_bytes
+                : 0ULL;
+        std::uint64_t cap = options.hybrid_experts.host_bytes.value_or(
+            std::numeric_limits<std::uint64_t>::max());
+        if (options.memory_budget->host_ram_bytes) {
+            const std::uint64_t avail = *options.memory_budget->host_ram_bytes > non_elastic_ram
+                                            ? *options.memory_budget->host_ram_bytes - non_elastic_ram
+                                            : 0ULL;
+            cap = std::min(cap, avail);
+        }
+        if (options.memory_budget->host_pinned_bytes) {
+            const std::uint64_t avail =
+                *options.memory_budget->host_pinned_bytes > non_elastic_pin
+                    ? *options.memory_budget->host_pinned_bytes - non_elastic_pin
+                    : 0ULL;
+            cap = std::min(cap, avail);
+        }
+        options.hybrid_experts.host_bytes = cap;
+    }
+    return options;
+}
+
+} // namespace runtime
 
 Engine::Engine(EngineOptions options) {
     // Opt out of Windows EcoQoS CPU/timer throttling before loading or spawning worker threads.
