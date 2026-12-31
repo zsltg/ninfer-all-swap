@@ -66,8 +66,13 @@ add("auto-resume", "switch", "on", "Resume a suspended model on request.", "Seve
 add("draft-gemv-order", "switch", "off", "Fixed DFlash2 single-token reduction order.", "Speculative decoding")
 add("config", "FILE", "unset", "INI or JSON files in order, one path per line.", "Network and identity")
 add("cuda-backend", "auto|12|13", "auto", "CUDA backend of the portable package.", "Graphs and device clocks")
+add("models-cache-dir", "DIR", "unset", "Shared disk prefix cache directory for router models without their own cache.", "Several models and model suspend")
+add("models-cache-gib-per-model", "N", "64", "Per-model disk prefix cache limit in GiB under --models-cache-dir.", "Several models and model suspend")
+add("models-load-concurrency", "N", "1", "Maximum concurrent cold model loads coordinated by the router.", "Several models and model suspend")
+add("models-ram-reserve-mib", "N", "unset", "Host RAM headroom in MiB reserved by the router for the OS.", "Several models and model suspend")
+add("models-vram-reserve-mib", "N", "unset", "Per-GPU VRAM headroom in MiB reserved by the router.", "Several models and model suspend")
 missing = switches | arguments
-missing -= options.keys() | {"vram-headroom-mib"}
+missing -= options.keys() | {"vram-headroom-mib", "no-model-suspend"}
 if missing:
     raise ValueError(f"Missing desktop argument metadata: {sorted(missing)}")
 catalog = (root / "catalog/models.json").read_bytes()
